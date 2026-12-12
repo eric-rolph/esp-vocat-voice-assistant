@@ -73,6 +73,7 @@ RealTimeAgent::RealTimeAgent()
             }
         }
     )
+    , ws_rx_accumulator_(JSON_ACCUMULATOR_MAX_SIZE)
 {
 }
 
@@ -92,6 +93,23 @@ bool RealTimeAgent::on_activate()
 {
     ESP_LOGI(TAG, "Activating RealTimeAgent (direct OpenAI connection)...");
 
+    auto free_buffers = [this]() {
+        if (base64_buf_) { heap_caps_free(base64_buf_); base64_buf_ = nullptr; }
+        if (decode_buf_) { heap_caps_free(decode_buf_); decode_buf_ = nullptr; }
+        if (json_send_buf_) { heap_caps_free(json_send_buf_); json_send_buf_ = nullptr; }
+    };
+    free_buffers();
+
+    // Validate API key before allocating buffers or opening a connection
+    std::string api_key;
+#ifdef CONFIG_EXAMPLE_AGENTS_REALTIME_API_KEY
+    api_key = CONFIG_EXAMPLE_AGENTS_REALTIME_API_KEY;
+#endif
+    if (api_key.empty() || api_key == "sk-proj-xxx") {
+        ESP_LOGE(TAG, "OpenAI API key is not configured! Set CONFIG_EXAMPLE_AGENTS_REALTIME_API_KEY via idf.py menuconfig.");
+        return false;
+    }
+
     // Allocate reusable buffers in PSRAM to avoid heap fragmentation
     base64_buf_size_ = BASE64_BUF_SIZE;
     base64_buf_ = (char *)heap_caps_malloc(base64_buf_size_, MALLOC_CAP_SPIRAM);
@@ -104,6 +122,7 @@ bool RealTimeAgent::on_activate()
     decode_buf_ = (uint8_t *)heap_caps_malloc(decode_buf_size_, MALLOC_CAP_SPIRAM);
     if (!decode_buf_) {
         ESP_LOGE(TAG, "Failed to allocate base64 decode buffer in PSRAM");
+        free_buffers();
         return false;
     }
 
@@ -111,6 +130,7 @@ bool RealTimeAgent::on_activate()
     json_send_buf_ = (char *)heap_caps_malloc(json_send_buf_size_, MALLOC_CAP_SPIRAM);
     if (!json_send_buf_) {
         ESP_LOGE(TAG, "Failed to allocate JSON send buffer in PSRAM");
+        free_buffers();
         return false;
     }
 
@@ -123,13 +143,7 @@ bool RealTimeAgent::on_activate()
 #endif
 
     // Build authorization headers (stored as member for lifetime)
-    auth_header_ = "Authorization: Bearer ";
-#ifdef CONFIG_EXAMPLE_AGENTS_REALTIME_API_KEY
-    auth_header_ += CONFIG_EXAMPLE_AGENTS_REALTIME_API_KEY;
-#else
-    auth_header_ += "sk-proj-xxx";
-#endif
-    auth_header_ += "\r\n";
+    auth_header_ = "Authorization: Bearer " + api_key + "\r\n";
 
     ESP_LOGI(TAG, "Connecting to: %s", ws_uri_.c_str());
     ESP_LOGI(TAG, "Free heap: %lu, PSRAM: %lu",
@@ -149,23 +163,29 @@ bool RealTimeAgent::on_activate()
     ws_client_ = esp_websocket_client_init(&ws_cfg);
     if (!ws_client_) {
         ESP_LOGE(TAG, "Failed to initialize WebSocket client");
+        free_buffers();
         return false;
     }
 
     esp_websocket_register_events(ws_client_, WEBSOCKET_EVENT_ANY, websocket_event_handler, this);
 
-    esp_timer_create_args_t timer_args = {
-        .callback = [](void* arg) {
-            RealTimeAgent* agent = (RealTimeAgent*)arg;
-            ESP_LOGI(TAG, "Playback timeout, resetting speaking state");
-            agent->reset_speaking_state();
-        },
-        .arg = this,
-        .dispatch_method = ESP_TIMER_TASK,
-        .name = "playback_timer",
-        .skip_unhandled_events = true
-    };
-    esp_timer_create(&timer_args, &playback_timer_);
+    if (!playback_timer_) {
+        esp_timer_create_args_t timer_args = {
+            .callback = [](void* arg) {
+                RealTimeAgent* agent = (RealTimeAgent*)arg;
+                ESP_LOGI(TAG, "Playback timeout, resetting speaking state");
+                agent->reset_speaking_state();
+            },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "playback_timer",
+            .skip_unhandled_events = true
+        };
+        if (esp_timer_create(&timer_args, &playback_timer_) != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to create playback timer");
+            playback_timer_ = nullptr;
+        }
+    }
 
     trigger_general_event(GeneralEvent::Activated);
     return true;
@@ -285,6 +305,9 @@ bool RealTimeAgent::encode_and_send_audio(const uint8_t *data, size_t len)
         // Silently drop — don't log here to avoid flooding the console
         return false;
     }
+    if (!data || len == 0 || !base64_buf_ || !json_send_buf_) {
+        return false;
+    }
 
     // Base64 encode the raw PCM data
     size_t b64_len = 0;
@@ -338,47 +361,46 @@ bool RealTimeAgent::on_websocket_event(int32_t event_id, void *event_data)
     case WEBSOCKET_EVENT_CONNECTED:
         ESP_LOGI(TAG, "WEBSOCKET_EVENT_CONNECTED to OpenAI Realtime API");
         is_ws_connected_ = true;
-        json_accumulator_.clear();
-        receiving_text_frame_ = false;
+        ws_rx_accumulator_.reset();
         // Send session configuration immediately after connection
         send_session_update();
         break;
     case WEBSOCKET_EVENT_DISCONNECTED:
-        ESP_LOGI(TAG, "WEBSOCKET_EVENT_DISCONNECTED");
+    case WEBSOCKET_EVENT_CLOSED:
+        ESP_LOGI(TAG, "%s",
+                 event_id == WEBSOCKET_EVENT_CLOSED ? "WEBSOCKET_EVENT_CLOSED"
+                                                    : "WEBSOCKET_EVENT_DISCONNECTED");
         is_ws_connected_ = false;
         session_configured_ = false;
-        json_accumulator_.clear();
-        receiving_text_frame_ = false;
+        ws_rx_accumulator_.reset();
         if (playback_timer_) {
             esp_timer_stop(playback_timer_);
         }
-        break;
-    case WEBSOCKET_EVENT_DATA:
-        if (data->op_code == 0x01 || (data->op_code == 0x00 && receiving_text_frame_)) {
-            // Start of a new text message resets any stale partial buffer
-            if (data->op_code == 0x01 && data->payload_offset == 0) {
-                json_accumulator_.clear();
-                receiving_text_frame_ = true;
-            }
-            // Accumulate fragmented text frames with an upper memory bound
-            if (data->data_ptr && data->data_len > 0) {
-                if (json_accumulator_.size() + (size_t)data->data_len > JSON_ACCUMULATOR_MAX_SIZE) {
-                    ESP_LOGW(TAG, "Dropping oversized WS text message (>%d bytes)", JSON_ACCUMULATOR_MAX_SIZE);
-                    json_accumulator_.clear();
-                    receiving_text_frame_ = false;
-                    break;
-                }
-                json_accumulator_.append(data->data_ptr, data->data_len);
-            }
-            // Process once the final fragment of the message has arrived
-            bool frame_complete = (data->payload_offset + data->data_len >= data->payload_len);
-            if (frame_complete && ws_event_is_fin(data, 0)) {
-                parse_server_message(json_accumulator_.c_str(), json_accumulator_.size());
-                json_accumulator_.clear();
-                receiving_text_frame_ = false;
-            }
+        if (is_speaking()) {
+            reset_speaking_state();
         }
         break;
+    case WEBSOCKET_EVENT_DATA: {
+        if (!data) {
+            break;
+        }
+        auto feed_result = ws_rx_accumulator_.feed(
+            data->op_code,
+            data->data_ptr,
+            data->data_len,
+            data->payload_offset,
+            data->payload_len,
+            ws_event_is_fin(data, 0)
+        );
+        if (feed_result == WsFrameFeedResult::Overflow) {
+            ESP_LOGW(TAG, "Dropping oversized WS text message (>%d bytes)", JSON_ACCUMULATOR_MAX_SIZE);
+        } else if (feed_result == WsFrameFeedResult::Complete) {
+            const std::string &payload = ws_rx_accumulator_.payload();
+            parse_server_message(payload.c_str(), payload.size());
+            ws_rx_accumulator_.clear_payload();
+        }
+        break;
+    }
     case WEBSOCKET_EVENT_ERROR: {
         ESP_LOGE(TAG, "WEBSOCKET_EVENT_ERROR");
         if (data) {
@@ -397,6 +419,10 @@ bool RealTimeAgent::on_websocket_event(int32_t event_id, void *event_data)
 
 bool RealTimeAgent::parse_server_message(const char *data, size_t len)
 {
+    if (!data || len == 0) {
+        return false;
+    }
+
     cJSON *root = cJSON_Parse(data);
     if (!root) {
         ESP_LOGW(TAG, "Failed to parse JSON (%d bytes)", (int)len);
@@ -417,7 +443,7 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
     else if (type_str == "response.audio.delta" || type_str == "response.output_audio.delta") {
         // Decode Base64 audio delta and feed to the audio decoder
         cJSON *delta = cJSON_GetObjectItem(root, "delta");
-        if (delta && delta->valuestring) {
+        if (delta && delta->valuestring && decode_buf_) {
             size_t b64_input_len = strlen(delta->valuestring);
             size_t decoded_len = 0;
 
@@ -447,20 +473,16 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
     }
     else if (type_str == "response.done") {
         uint64_t current_time = esp_timer_get_time() / 1000;
-        uint64_t total_duration_ms = (total_audio_bytes_ * 1000ULL) / (24000ULL * 2ULL);
-        uint64_t elapsed_ms = (current_time >= start_playback_time_) ? (current_time - start_playback_time_) : 0;
-        
-        uint64_t remaining_ms = (total_duration_ms > elapsed_ms) ? (total_duration_ms - elapsed_ms) : 0;
-        
-        // Add 500ms padding
-        uint64_t timer_delay_ms = remaining_ms + 500ULL;
-        
-        ESP_LOGI(TAG, "Response complete, duration: %llums, elapsed: %llums, remaining: %llums", 
-                 (unsigned long long)total_duration_ms, (unsigned long long)elapsed_ms, (unsigned long long)remaining_ms);
-                 
+        uint64_t timer_delay_ms = compute_playback_timer_delay_ms(
+            total_audio_bytes_, 24000, 2, start_playback_time_, current_time, 500ULL
+        );
+
+        ESP_LOGI(TAG, "Response complete, scheduling playback timer in %llums",
+                 (unsigned long long)timer_delay_ms);
+
         if (playback_timer_) {
             esp_timer_stop(playback_timer_);
-            esp_timer_start_once(playback_timer_, timer_delay_ms * 1000ULL);
+            esp_timer_start_once(playback_timer_, ms_to_us_saturating(timer_delay_ms));
         }
     }
     else if (type_str == "input_audio_buffer.speech_started") {

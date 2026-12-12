@@ -3,6 +3,7 @@
 #include "brookesia/agent_manager/base.hpp"
 #include "esp_websocket_client.h"
 #include "esp_timer.h"
+#include "realtime_protocol_utils.hpp"
 #include <string>
 
 namespace esp_brookesia::agent {
@@ -52,8 +53,7 @@ private:
     size_t json_send_buf_size_ = 0;
 
     // For accumulating fragmented WebSocket text frames
-    std::string json_accumulator_;
-    bool receiving_text_frame_ = false;
+    WsTextFrameAccumulator ws_rx_accumulator_;
 
     // Authorization header string (built once at activation, must outlive ws_client_)
     std::string ws_uri_;

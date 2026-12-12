@@ -10,20 +10,35 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   firmware-helpers-and-hygiene:
-    name: Audio Framing Unit Tests & Repo Hygiene
+    name: Audio & Protocol Unit Tests + Repo Hygiene (ASan + UBSan)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Compile & run C++ base64 audio codec unit tests
         run: |
-          g++ -std=c++17 -Wall -Wextra -I tests/mocks -I firmware/echoear_pio/src tests/test_base64.cpp -o test_base64
-          ./test_base64
-      - name: Validate Python scripts, emote JSON & secret hygiene
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I tests/mocks -I firmware/echoear_pio/src \
+            tests/test_base64.cpp -o /tmp/test_base64
+          /tmp/test_base64
+      - name: Compile & run C++ realtime protocol unit tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I firmware/echoear_brookesia/main/modules \
+            tests/test_realtime_protocol.cpp -o /tmp/test_realtime_protocol
+          /tmp/test_realtime_protocol
+      - name: Validate Python scripts, emote JSON, TLS defaults & secret hygiene
         run: |
           python - <<'PY'
           import json, pathlib, py_compile, re, sys
@@ -37,11 +52,18 @@ jobs:
               json.loads(jf.read_text(encoding="utf-8"))
               print("JSON OK:", jf)
 
+          for cfg in root.glob("firmware/**/sdkconfig.defaults*"):
+              txt = cfg.read_text(encoding="utf-8", errors="ignore")
+              if re.search(r"^\s*CONFIG_ESP_TLS_(INSECURE|SKIP_SERVER_CERT_VERIFY)\s*=\s*y\s*$", txt, re.M):
+                  print("ERROR: Insecure TLS override detected in", cfg)
+                  sys.exit(1)
+              print("TLS defaults OK:", cfg)
+
           secret_pat = re.compile(r"sk-(proj-)?[A-Za-z0-9_-]{24,}")
           for f in root.rglob("*"):
               if ".git" in f.parts or not f.is_file():
                   continue
-              if f.suffix in (".c", ".cpp", ".h", ".hpp", ".py", ".md", ".ini", ".yml", ".yaml", ".json"):
+              if f.suffix in (".c", ".cpp", ".h", ".hpp", ".py", ".md", ".ini", ".yml", ".yaml", ".json", ".defaults"):
                   txt = f.read_text(encoding="utf-8", errors="ignore")
                   if secret_pat.search(txt):
                       print("ERROR: Potential OpenAI API key detected in", f)
