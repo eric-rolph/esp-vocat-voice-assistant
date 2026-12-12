@@ -93,7 +93,7 @@ menu "Example Configuration"
     if EXAMPLE_AGENTS_ENABLE_REALTIME
         config EXAMPLE_AGENTS_REALTIME_API_KEY
             string "OpenAI API Key"
-            default "sk-proj-xxx"
+            default ""
             help
                 Your OpenAI API key for the Realtime API.
 
