@@ -114,5 +114,13 @@ menu "Example Configuration"
             default "You are a helpful assistant on a small IoT device. Keep responses concise."
             help
                 System prompt / instructions for the assistant.
+
+        config EXAMPLE_AGENTS_REALTIME_ENABLE_BARGE_IN
+            bool "Allow mic streaming during playback (server VAD barge-in)"
+            default y
+            help
+                Keep streaming microphone audio while the assistant is speaking when
+                hardware AEC (reference channel 'R' in mic layout) is active so OpenAI
+                server VAD can detect user barge-in.
     endif
 endmenu

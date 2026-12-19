@@ -6,10 +6,16 @@
 
 #include "realtime_protocol_utils.hpp"
 
+using esp_brookesia::agent::PlaybackWatchdog;
 using esp_brookesia::agent::WsFrameFeedResult;
 using esp_brookesia::agent::WsTextFrameAccumulator;
+using esp_brookesia::agent::compute_base64_decode_buf_size;
 using esp_brookesia::agent::compute_playback_timer_delay_ms;
+using esp_brookesia::agent::is_fatal_openai_error;
+using esp_brookesia::agent::is_fatal_ws_handshake_status;
+using esp_brookesia::agent::mic_layout_has_reference_channel;
 using esp_brookesia::agent::ms_to_us_saturating;
+using esp_brookesia::agent::should_drop_mic_while_speaking;
 
 static void test_ws_single_and_chunked_frames() {
   WsTextFrameAccumulator acc(64);
@@ -162,6 +168,162 @@ static void test_ms_to_us_saturating() {
   assert(ms_to_us_saturating(kMaxU64) == kMaxU64);
 }
 
+static void test_decode_buffer_sizing() {
+  // 128 KB JSON accumulator requires >= 98,304 decoded bytes
+  constexpr size_t kMaxJson = 128U * 1024U;
+  constexpr size_t kDecodeBuf = compute_base64_decode_buf_size(kMaxJson);
+  assert(kDecodeBuf >= 98304U);
+  assert(kDecodeBuf == 98560U);
+
+  // Non-multiple-of-4 size rounds accurately plus padding
+  assert(compute_base64_decode_buf_size(5U, 0U) == 3U);
+  assert(compute_base64_decode_buf_size(7U, 16U) == 21U);
+}
+
+static void test_playback_watchdog_normal_and_overlap() {
+  PlaybackWatchdog wd(PlaybackWatchdog::Config{24000, 2, 500ULL, 2000ULL});
+
+  // Response 1: 48,000 bytes (1000 ms) received at t=1000
+  auto d1 = wd.on_audio_delta(48000, 1000ULL, "resp_1");
+  assert(d1.started_speaking && d1.new_generation);
+  assert(d1.generation == 1);
+  assert(d1.watchdog_delay_ms == 2000ULL);
+  assert(wd.is_speaking());
+
+  // Subsequent delta in same response does not start a new generation
+  auto d1b = wd.on_audio_delta(48000, 1500ULL, "resp_1");
+  assert(!d1b.started_speaking && !d1b.new_generation);
+  assert(d1b.generation == 1);
+  assert(wd.total_audio_bytes() == 96000ULL); // 2000 ms total
+
+  // response.done at t=1500 -> remaining 1500 ms + 500 ms padding = 2000 ms (deadline t=3500)
+  auto done1 = wd.on_response_done(1500ULL, "resp_1");
+  assert(done1.should_schedule_timer);
+  assert(done1.generation == 1);
+  assert(done1.timer_delay_ms == 2000ULL);
+  assert(wd.timer_deadline_ms() == 3500ULL);
+
+  // Response 2 arrives at t=2000 BEFORE Response 1's timer fires!
+  // At t=2000, 1000 ms of Response 1 played (48,000 bytes), 48,000 bytes remain.
+  // Adding 48,000 bytes for Response 2 -> 96,000 bytes remaining from t=2000.
+  auto d2 = wd.on_audio_delta(48000, 2000ULL, "resp_2");
+  assert(!d2.started_speaking);
+  assert(d2.new_generation);
+  assert(d2.generation == 2);
+  assert(wd.total_audio_bytes() == 96000ULL);
+
+  // Stale Response 1 timer callback firing at t=3500 must NOT reset speaking
+  auto eval_stale_gen = wd.evaluate_timer_for_generation(1, 3500ULL);
+  assert(eval_stale_gen.action == PlaybackWatchdog::TimerOutcome::Action::Ignore);
+  // Early callback before gen2 deadline (t=4000) is also ignored
+  auto eval_early = wd.evaluate_timer(3500ULL);
+  assert(eval_early.action == PlaybackWatchdog::TimerOutcome::Action::Ignore);
+  assert(wd.is_speaking());
+
+  // Stale response.done for resp_1 must be ignored during resp_2
+  auto stale_done = wd.on_response_done(2100ULL, "resp_1");
+  assert(!stale_done.should_schedule_timer);
+
+  // Response 2 finishes at t=2500 -> remaining 1500 ms + 500 ms pad = 2000 ms (deadline t=4500)
+  auto done2 = wd.on_response_done(2500ULL, "resp_2");
+  assert(done2.should_schedule_timer);
+  assert(done2.generation == 2);
+  assert(done2.timer_delay_ms == 2000ULL);
+
+  // At t=4500, timer triggers clean reset
+  auto eval_done = wd.evaluate_timer_for_generation(2, 4500ULL);
+  assert(eval_done.action == PlaybackWatchdog::TimerOutcome::Action::ResetSpeaking);
+  assert(!eval_done.watchdog_expired);
+  assert(!wd.is_speaking());
+}
+
+static void test_playback_watchdog_lost_response_done_and_bargein() {
+  PlaybackWatchdog wd(PlaybackWatchdog::Config{24000, 2, 500ULL, 2000ULL});
+
+  // Case 1: response.done lost after normal short stream
+  assert(wd.on_audio_delta(24000, 1000ULL, "resp_lost").started_speaking); // 500ms audio
+  assert(wd.on_audio_delta(24000, 2500ULL, "resp_lost").generation == 1);  // another 500ms at t=2500
+
+  // Initial watchdog deadline was t=3000; at t=3000 only 500ms idle elapsed -> rearm 1500ms
+  auto r1 = wd.evaluate_timer(3000ULL);
+  assert(r1.action == PlaybackWatchdog::TimerOutcome::Action::Rearm);
+  assert(r1.delay_ms == 1500ULL);
+  assert(wd.is_speaking());
+
+  // At t=4500 (2000ms idle since last delta, audio drained) -> watchdog expires!
+  auto r2 = wd.evaluate_timer(4500ULL);
+  assert(r2.action == PlaybackWatchdog::TimerOutcome::Action::ResetSpeaking);
+  assert(r2.watchdog_expired);
+  assert(!wd.is_speaking());
+
+  // Case 2: Large burst (5000ms delivered in 500ms) with lost response.done
+  assert(wd.on_audio_delta(240000, 10000ULL, "resp_burst").started_speaking);
+  // Watchdog checks at t=12000: 2000ms idle elapsed, but 3000ms audio + 500ms pad remains!
+  auto r3 = wd.evaluate_timer(12000ULL);
+  assert(r3.action == PlaybackWatchdog::TimerOutcome::Action::Rearm);
+  assert(r3.delay_ms == 3500ULL);
+  // At t=15500: audio drained + idle satisfied -> resets
+  auto r4 = wd.evaluate_timer(15500ULL);
+  assert(r4.action == PlaybackWatchdog::TimerOutcome::Action::ResetSpeaking);
+  assert(r4.watchdog_expired);
+
+  // Case 3: Barge-in resets speaking and ignores subsequent stale response.done
+  assert(wd.on_audio_delta(48000, 20000ULL, "resp_barge").started_speaking);
+  wd.reset();
+  assert(!wd.is_speaking());
+  assert(!wd.on_response_done(20100ULL, "resp_barge").should_schedule_timer);
+  assert(wd.evaluate_timer(25000ULL).action == PlaybackWatchdog::TimerOutcome::Action::Ignore);
+}
+
+static void test_fatal_error_classification() {
+  assert(is_fatal_openai_error("authentication_error", ""));
+  assert(is_fatal_openai_error("permission_error", ""));
+  assert(is_fatal_openai_error("insufficient_quota", ""));
+  assert(is_fatal_openai_error("invalid_request_error", "invalid_api_key"));
+  assert(is_fatal_openai_error("invalid_request_error", "model_not_found"));
+  assert(is_fatal_openai_error("invalid_request_error", "billing_hard_limit_reached"));
+  assert(is_fatal_openai_error(
+      "invalid_request_error", "",
+      "The model 'gpt-4o-realtime-preview' does not exist or you do not have access to it."));
+  assert(is_fatal_openai_error("", "", "Incorrect API key provided"));
+
+  // Retryable / turn-level errors must NOT stop the client permanently
+  assert(!is_fatal_openai_error("server_error", "internal_error", "Temporary failure"));
+  assert(!is_fatal_openai_error("rate_limit_error", "rate_limit_exceeded", "Slow down"));
+  assert(!is_fatal_openai_error("invalid_request_error", "conversation_already_has_active_response"));
+  assert(!is_fatal_openai_error("invalid_request_error", "input_audio_buffer_commit_empty"));
+
+  // HTTP handshake status checks
+  assert(is_fatal_ws_handshake_status(401));
+  assert(is_fatal_ws_handshake_status(403));
+  assert(is_fatal_ws_handshake_status(404));
+  assert(!is_fatal_ws_handshake_status(0));
+  assert(!is_fatal_ws_handshake_status(429));
+  assert(!is_fatal_ws_handshake_status(502));
+  assert(!is_fatal_ws_handshake_status(503));
+}
+
+static void test_aec_and_bargein_mic_gating() {
+  assert(mic_layout_has_reference_channel("RMNN"));
+  assert(mic_layout_has_reference_channel("MR"));
+  assert(mic_layout_has_reference_channel("r"));
+  assert(!mic_layout_has_reference_channel("M"));
+  assert(!mic_layout_has_reference_channel("MN"));
+  assert(!mic_layout_has_reference_channel(""));
+
+  // Not speaking -> never drop mic frames
+  assert(!should_drop_mic_while_speaking(false, false, false));
+  assert(!should_drop_mic_while_speaking(false, true, true));
+
+  // Speaking with hardware AEC active AND barge-in enabled -> stream mic for server VAD barge-in
+  assert(!should_drop_mic_while_speaking(true, true, true));
+
+  // Speaking without hardware AEC OR with barge-in disabled -> drop mic to avoid feedback
+  assert(should_drop_mic_while_speaking(true, true, false));
+  assert(should_drop_mic_while_speaking(true, false, true));
+  assert(should_drop_mic_while_speaking(true, false, false));
+}
+
 int main() {
   test_ws_single_and_chunked_frames();
   test_ws_rfc6455_fragmented_message();
@@ -169,6 +331,11 @@ int main() {
   test_ws_invalid_and_stray_frames();
   test_playback_timer_delay();
   test_ms_to_us_saturating();
+  test_decode_buffer_sizing();
+  test_playback_watchdog_normal_and_overlap();
+  test_playback_watchdog_lost_response_done_and_bargein();
+  test_fatal_error_classification();
+  test_aec_and_bargein_mic_gating();
 
   std::cout << "C++ realtime protocol host unit tests passed!\n";
   return 0;

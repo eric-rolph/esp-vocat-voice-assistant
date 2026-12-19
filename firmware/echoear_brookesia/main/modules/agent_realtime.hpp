@@ -3,7 +3,11 @@
 #include "brookesia/agent_manager/base.hpp"
 #include "esp_websocket_client.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "realtime_protocol_utils.hpp"
+#include <atomic>
+#include <cstdint>
 #include <string>
 
 namespace esp_brookesia::agent {
@@ -17,6 +21,7 @@ public:
     }
 
     void reset_speaking_state() {
+        is_speaking_.store(false);
         set_speaking(false);
         set_listening(true);
     }
@@ -34,15 +39,26 @@ protected:
 
 private:
     static void websocket_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
+    static void playback_timer_callback(void *arg);
     bool on_websocket_event(int32_t event_id, void *event_data);
+    void on_playback_timer();
     bool parse_server_message(const char *data, size_t len);
     bool send_session_update();
     bool encode_and_send_audio(const uint8_t *data, size_t len);
+    void handle_fatal_error(const char *reason);
+    void free_psram_buffers();
 
     esp_websocket_client_handle_t ws_client_ = nullptr;
-    bool is_ws_connected_ = false;
-    bool session_configured_ = false;
-    uint64_t last_audio_recv_time_ = 0;
+    std::atomic<bool> is_ws_connected_{false};
+    std::atomic<bool> session_configured_{false};
+    std::atomic<bool> is_speaking_{false};
+    std::atomic<bool> is_active_{false};
+    std::atomic<bool> fatal_error_{false};
+    std::atomic<uint64_t> last_audio_recv_time_{0};
+
+    SemaphoreHandle_t ws_send_mutex_ = nullptr;
+    SemaphoreHandle_t playback_mutex_ = nullptr;
+    PlaybackWatchdog playback_watchdog_;
 
     // Reusable buffers allocated in PSRAM to avoid fragmentation
     char *base64_buf_ = nullptr;       // For Base64 encoding outgoing audio
@@ -58,8 +74,6 @@ private:
     // Authorization header string (built once at activation, must outlive ws_client_)
     std::string ws_uri_;
     std::string auth_header_;
-    uint64_t start_playback_time_ = 0;
-    uint64_t total_audio_bytes_ = 0;
 
     esp_timer_handle_t playback_timer_ = nullptr;
 };
