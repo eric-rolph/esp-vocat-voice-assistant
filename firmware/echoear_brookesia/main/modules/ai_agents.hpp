@@ -67,27 +67,27 @@ private:
 
     bool is_listening() const
     {
-        return is_listening_;
+        return is_listening_.load();
     }
 
     bool is_speaking() const
     {
-        return is_speaking_;
+        return is_speaking_.load();
     }
 
     bool is_suspended() const
     {
-        return is_suspended_;
+        return is_suspended_.load();
     }
 
     bool is_sleeping() const
     {
-        return is_sleeping_;
+        return is_sleeping_.load();
     }
 
     bool is_stopped() const
     {
-        return is_stopped_;
+        return is_stopped_.load();
     }
 
     bool is_inactive() const
@@ -97,7 +97,7 @@ private:
 
     bool is_wifi_connected() const
     {
-        return is_wifi_connected_;
+        return is_wifi_connected_.load();
     }
 
     static boost::json::object get_agent_coze_info();
@@ -108,12 +108,12 @@ private:
     uint32_t agent_restart_delay_s_ = 0;
     uint32_t coze_error_show_emote_delay_s_ = 0;
 
-    bool is_listening_ = false;
-    bool is_speaking_ = false;
-    bool is_suspended_ = false;
-    bool is_sleeping_ = false;
-    bool is_stopped_ = false;
-    bool is_wifi_connected_ = false;
+    std::atomic<bool> is_listening_{false};
+    std::atomic<bool> is_speaking_{false};
+    std::atomic<bool> is_suspended_{false};
+    std::atomic<bool> is_sleeping_{false};
+    std::atomic<bool> is_stopped_{false};
+    std::atomic<bool> is_wifi_connected_{false};
 
     // Keep service bindings to avoid frequent start and stop of services
     std::vector<esp_brookesia::service::ServiceBinding> service_bindings_;

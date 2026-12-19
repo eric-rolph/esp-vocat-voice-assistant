@@ -607,16 +607,16 @@ void AI_Agents::process_emote_when_speaking_status_changed()
                 EmoteHelper::FunctionId::SetEventMessage,
                 BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Speak)
             );
-            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "speaking");
         } else {
             if (!is_listening()) {
                 // Only hide event message when the agent is not listening
                 EmoteHelper::call_function_async(EmoteHelper::FunctionId::HideEventMessage);
             }
             if (is_listening()) {
-                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "listening");
             } else {
-                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "idle");
             }
         }
         is_speaking_ = is_speaking;
@@ -651,16 +651,16 @@ void AI_Agents::process_emote_when_listening_status_changed()
                 EmoteHelper::FunctionId::SetEventMessage,
                 BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Listen)
             );
-            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+            EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "listening");
         } else {
             if (!is_speaking()) {
                 // Only hide event message when the agent is not speaking
                 EmoteHelper::call_function_async(EmoteHelper::FunctionId::HideEventMessage);
             }
             if (is_speaking()) {
-                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "speaking");
             } else {
-                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
+                EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "idle");
             }
         }
         is_listening_ = is_listening;
@@ -779,8 +779,9 @@ void AI_Agents::process_emote_when_power_battery_state_changed()
         BROOKESIA_LOG_TRACE_GUARD();
         BROOKESIA_LOGD("Params: event_name(%1%), state(%2%)", event_name, state);
 
-        if (!is_inactive()) {
+        if (is_inactive()) {
             BROOKESIA_LOGD("Agent is inactive, skip");
+            return;
         }
 
         hal::PowerBatteryIface::State battery_state;
@@ -1053,7 +1054,7 @@ boost::json::object AI_Agents::get_agent_coze_info()
             .public_key = CONFIG_EXAMPLE_AGENTS_COZE_PUBLIC_KEY,
             .private_key = std::string(
                 coze_private_key_pem_start, coze_private_key_pem_end - coze_private_key_pem_start
-            ) + "\0",
+            ) + '\0',
         },
         .robots = {
 #if CONFIG_EXAMPLE_AGENTS_COZE_BOT1_ENABLE
