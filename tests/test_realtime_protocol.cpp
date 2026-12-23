@@ -284,7 +284,7 @@ static void test_fatal_error_classification() {
   assert(is_fatal_openai_error("invalid_request_error", "billing_hard_limit_reached"));
   assert(is_fatal_openai_error(
       "invalid_request_error", "",
-      "The model 'gpt-4o-realtime-preview' does not exist or you do not have access to it."));
+      "The model 'gpt-realtime-1.5' does not exist or you do not have access to it."));
   assert(is_fatal_openai_error("", "", "Incorrect API key provided"));
 
   // Retryable / turn-level errors must NOT stop the client permanently

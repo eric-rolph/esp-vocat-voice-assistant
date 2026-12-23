@@ -89,7 +89,7 @@ Runtime settings are configured via ESP-IDF's Kconfig system (`Kconfig.projbuild
 |---|---|---|
 | `CONFIG_EXAMPLE_AGENTS_ENABLE_REALTIME` | Enable RealTimeAgent | `y` |
 | `CONFIG_EXAMPLE_AGENTS_REALTIME_API_KEY` | OpenAI API key | Set in sdkconfig (gitignored) |
-| `CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL` | Model identifier | `gpt-4o-realtime-preview` |
+| `CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL` | Model identifier | `gpt-realtime-1.5` |
 | `CONFIG_EXAMPLE_AGENTS_REALTIME_VOICE` | TTS voice | `alloy` |
 | `CONFIG_EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT` | System instructions | Short IoT assistant prompt |
 | `CONFIG_EXAMPLE_AGENTS_ENABLE_XIAOZHI` | Enable Xiaozhi agent | `n` (MUST stay disabled) |
@@ -164,16 +164,12 @@ The ESP32-S3 with USB-Serial/JTAG does not respond to RTS/DTR toggle for reset. 
 
 ### What Needs Fixing 🔧
 
-1. **Model Access Error:** OpenAI returns `"The model 'gpt-4o-realtime-preview' does not exist or you do not have access to it."` — the model name needs to be updated to a valid GA model identifier. Check OpenAI's documentation for current model names. Possible fixes:
-   - `gpt-4o-realtime-preview-2024-12-17` (specific version)
-   - `gpt-4o-mini-realtime-preview` (cheaper option)
-   - Check the user's OpenAI account for which models are enabled
+1. **"Not connected" log spam:** After the server closes the connection (due to error), the audio pipeline keeps trying to send via `esp_websocket_client_send_text`, which logs errors. The guard in `encode_and_send_audio()` catches our code path, but the websocket library's internal reconnect loop may also trigger this. Consider adding `ws_cfg.disable_auto_reconnect = true` during error states.
 
-2. **"Not connected" log spam:** After the server closes the connection (due to error), the audio pipeline keeps trying to send via `esp_websocket_client_send_text`, which logs errors. The guard in `encode_and_send_audio()` catches our code path, but the websocket library's internal reconnect loop may also trigger this. Consider adding `ws_cfg.disable_auto_reconnect = true` during error states.
-
-3. **Display "listening" emoji:** The expression system reports `Not found:"listening"` — the animated emoji asset needs to be added to the SPIFFS partition or the emote name mapped to an existing one.
+2. **Display "listening" emoji:** The expression system reports `Not found:"listening"` — the animated emoji asset needs to be added to the SPIFFS partition or the emote name mapped to an existing one.
 
 ### Historical Issues (Resolved) ✅
+- **Retired model:** The old default, `gpt-4o-realtime-preview`, was shut down on 7 May 2026 and fails with `"The model ... does not exist or you do not have access to it."` The default is now `gpt-realtime-1.5`, the replacement named on [OpenAI's deprecations page](https://developers.openai.com/api/docs/deprecations). An existing `sdkconfig` keeps its old value, so change `CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL` there too.
 - **Beta header rejection:** `OpenAI-Beta: realtime=v1` header was required during beta but now causes `"The Realtime Beta API is no longer supported"`. Removed.
 - **Xiaozhi agent conflict:** When both Xiaozhi and RealTimeAgent were enabled, Xiaozhi auto-registered and consumed websocket resources, causing connection spam. Fixed by disabling `CONFIG_EXAMPLE_AGENTS_ENABLE_XIAOZHI` and `CONFIG_BROOKESIA_AGENT_XIAOZHI_ENABLE_AUTO_REGISTER`.
 - **String lifetime bug:** `ws_uri_` was originally a local variable in `on_activate()`, causing the `esp_websocket_client_config_t::uri` pointer to dangle. Fixed by making it a class member.
@@ -243,8 +239,8 @@ The WebSocket connection uses JSON text frames. Key message types:
 
 ### Server → Client
 - `session.created` / `session.updated` — session confirmation
-- `response.audio.delta` — Base64-encoded audio chunk (spoken response)
-- `response.audio.done` — end of audio stream
+- `response.output_audio.delta` — Base64-encoded audio chunk (spoken response)
+- `response.output_audio.done` — end of audio stream
 - `response.done` — full response complete
 - `input_audio_buffer.speech_started` — server VAD detected speech
 - `input_audio_buffer.speech_stopped` — server VAD detected silence
@@ -285,8 +281,8 @@ Headers: `Authorization: Bearer sk-proj-...`
 
 ## Next Steps (Priority Order)
 
-1. **Fix model name** — update `CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL` in sdkconfig to a valid model the user's account has access to
-2. **Verify end-to-end audio** — speak to device, confirm OpenAI responds with audio
+1. **Update old configs** — set `CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL` to `gpt-realtime-1.5` in any `sdkconfig` made before the default changed
+2. **Verify end-to-end audio** — speak to device, confirm OpenAI responds with audio from `gpt-realtime-1.5`
 3. **Fix display expressions** — map emote names to available animated assets
 4. **Add reconnection handling** — graceful reconnect after network drops
 5. **Git push working state** — commit and push once voice conversation works end-to-end
