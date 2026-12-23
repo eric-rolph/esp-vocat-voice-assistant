@@ -14,7 +14,7 @@ The board talks straight to OpenAI's Realtime API. You don't need a server or pr
 >
 > **Your API key is stored on the board** as part of the firmware. Use a separate key that you can revoke, and don't share the board or its `build` files.
 
-**Project status:** in the last notes from the real board, on 30 May 2026, it connected to OpenAI but the default model was refused, so a full conversation was still to be confirmed. OpenAI had shut that model down, so [choose a current one](#4-choose-your-settings). The code has changed since then, with no newer device test noted here.
+**Project status:** the firmware builds from a fresh download and now uses a current OpenAI model, but this version hasn't been tried on a real board yet. In the last notes from the board, on 30 May 2026, it connected to OpenAI, which refused the old default model. A full conversation is still to be confirmed.
 
 ## What you need
 
@@ -38,10 +38,11 @@ Espressif's [ESP-VoCat v1.2 user guide](https://docs.espressif.com/projects/esp-
 
 ### 1. Get the code and Espressif's framework
 
-The build looks for ESP-Brookesia in a folder right next to this one. Use its `release/v0.7` branch, because newer versions moved the parts this firmware needs.
+The build looks for ESP-Brookesia in a folder right next to this one. Use commit `1d1a735`, the version this firmware was last built with. The latest version has moved parts that this firmware needs.
 
 ```bash
-git clone -b release/v0.7 https://github.com/espressif/esp-brookesia.git
+git clone https://github.com/espressif/esp-brookesia.git
+git -C esp-brookesia checkout 1d1a735
 git clone https://github.com/eric-rolph/esp-vocat-voice-assistant.git
 cd esp-vocat-voice-assistant/firmware/echoear_brookesia
 ```
@@ -54,8 +55,9 @@ Run ESP-IDF's `export` script first, so that `idf.py` works.
 
 ```bash
 idf.py gen-bmgr-config -b esp_vocat_board_v1_2
-idf.py set-target esp32s3
 ```
+
+Do this once, before you choose your settings. For a v1.0 board, use `esp_vocat_board_v1_0` instead.
 
 ### 4. Choose your settings
 
@@ -68,12 +70,12 @@ Open **Example Configuration**. Under **Enable OpenAI Realtime agent**, set:
 | Setting | What to enter | Kconfig key |
 | --- | --- | --- |
 | **OpenAI API Key** | Your key. Required | `EXAMPLE_AGENTS_REALTIME_API_KEY` |
-| **Realtime model** | A current model. **You must change this** | `EXAMPLE_AGENTS_REALTIME_MODEL` |
+| **Realtime model** | Default `gpt-realtime-1.5` | `EXAMPLE_AGENTS_REALTIME_MODEL` |
 | **Voice** | Default `alloy` | `EXAMPLE_AGENTS_REALTIME_VOICE` |
 | **System prompt** | Default is a short prompt for a helpful, concise assistant | `EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT` |
 | **Allow mic streaming during playback** | On by default, so you can interrupt it. Turn it off if it interrupts itself | `EXAMPLE_AGENTS_REALTIME_ENABLE_BARGE_IN` |
 
-The default model, `gpt-4o-realtime-preview`, was [shut down on 7 May 2026](https://developers.openai.com/api/docs/deprecations). OpenAI names `gpt-realtime-1.5` as its replacement.
+**If you already have an `sdkconfig` from an earlier build, change the model yourself.** That file keeps the old default, `gpt-4o-realtime-preview`, which OpenAI [shut down on 7 May 2026](https://developers.openai.com/api/docs/deprecations).
 
 Then turn **off** the **Enable Xiaozhi agent** setting. It is on by default and competes for the connection.
 
@@ -89,7 +91,7 @@ idf.py -p COM4 flash
 python -m serial.tools.miniterm COM4 115200 --raw
 ```
 
-The last command shows the serial log.
+The last command shows the serial log. On Windows, you can run `.\build.ps1` instead of `idf.py build`.
 
 ### 6. Connect it to Wi-Fi
 
@@ -99,9 +101,9 @@ The first time it starts, the board opens its own Wi-Fi hotspot. The serial log 
 
 | What the serial log or build says | What to do |
 | --- | --- |
-| The build can't find a `brookesia_` component | Check that `esp-brookesia` is next to this repository and on `release/v0.7` |
+| The build can't find a `brookesia_` component | Check that `esp-brookesia` is next to this repository and on commit `1d1a735` |
 | `OpenAI API key is not configured!` | Set the key in `menuconfig`, then build and flash again |
-| `The model ... does not exist or you do not have access to it` | Choose a current model that your OpenAI account can use |
+| `The model ... does not exist or you do not have access to it` | Choose a current model that your OpenAI account can use. An older `sdkconfig` may still name the retired one |
 | `Fatal non-retryable OpenAI error` | OpenAI rejected the key, model, access or quota. The assistant stops on purpose so it doesn't keep retrying |
 | Many `Websocket client is not connected` lines | Check that the Xiaozhi agent is off |
 | Certificate or TLS errors | The board needs the right time. Check that your network allows internet time (NTP) |

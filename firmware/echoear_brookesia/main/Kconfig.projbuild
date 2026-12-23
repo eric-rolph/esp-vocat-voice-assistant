@@ -78,7 +78,7 @@ menu "Example Configuration"
 
         config EXAMPLE_AGENTS_OPENAI_MODEL
             string "Model"
-            default "gpt-4o-realtime-preview"
+            default "gpt-realtime-1.5"
     endif
 
     menuconfig EXAMPLE_AGENTS_ENABLE_XIAOZHI
@@ -99,15 +99,16 @@ menu "Example Configuration"
 
         config EXAMPLE_AGENTS_REALTIME_MODEL
             string "Realtime model"
-            default "gpt-4o-realtime-preview"
+            default "gpt-realtime-1.5"
             help
-                The OpenAI Realtime model to use (e.g. gpt-4o-realtime-preview).
+                The OpenAI Realtime model to use (e.g. gpt-realtime-1.5).
 
         config EXAMPLE_AGENTS_REALTIME_VOICE
             string "Voice"
             default "alloy"
             help
-                Voice for TTS output (alloy, echo, fable, onyx, nova, shimmer).
+                Voice for spoken output (alloy, ash, ballad, coral, echo, sage, shimmer,
+                verse, marin, cedar).
 
         config EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT
             string "System prompt"
@@ -123,4 +124,12 @@ menu "Example Configuration"
                 hardware AEC (reference channel 'R' in mic layout) is active so OpenAI
                 server VAD can detect user barge-in.
     endif
+
+    config CODEC_UAC_SUPPORT
+        bool "USB audio codec support (unused, keep disabled)"
+        default n
+        help
+            Only declared so that the project configures. The component manager reads the rules of
+            esp_codec_dev 2.0 pre-releases, which use this option, and stops if it isn't defined.
+            The esp_codec_dev 1.5 release that this firmware uses ignores it.
 endmenu

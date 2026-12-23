@@ -349,7 +349,7 @@ bool RealTimeAgent::on_activate()
 #ifdef CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL
     ws_uri_ += CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL;
 #else
-    ws_uri_ += "gpt-4o-realtime-preview";
+    ws_uri_ += "gpt-realtime-1.5";
 #endif
 
     // Build authorization headers (stored as member for lifetime)

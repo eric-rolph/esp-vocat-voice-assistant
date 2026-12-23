@@ -89,7 +89,7 @@ Runtime settings are configured via ESP-IDF's Kconfig system (`Kconfig.projbuild
 |---|---|---|
 | `CONFIG_EXAMPLE_AGENTS_ENABLE_REALTIME` | Enable RealTimeAgent | `y` |
 | `CONFIG_EXAMPLE_AGENTS_REALTIME_API_KEY` | OpenAI API key | Set in sdkconfig (gitignored) |
-| `CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL` | Model identifier | `gpt-4o-realtime-preview` |
+| `CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL` | Model identifier | `gpt-realtime-1.5` |
 | `CONFIG_EXAMPLE_AGENTS_REALTIME_VOICE` | TTS voice | `alloy` |
 | `CONFIG_EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT` | System instructions | Short IoT assistant prompt |
 | `CONFIG_EXAMPLE_AGENTS_ENABLE_XIAOZHI` | Enable Xiaozhi agent | `n` (MUST stay disabled) |
@@ -110,6 +110,7 @@ Runtime settings are configured via ESP-IDF's Kconfig system (`Kconfig.projbuild
 ### Prerequisites
 - **ESP-IDF v5.5** installed at `C:\Users\ericr\esp\esp-idf`
 - **Python 3.13+** with ESP-IDF virtual environment
+- **ESP-Brookesia** cloned next to this repository, at commit `1d1a735` (`main/idf_component.yml` points to `../esp-brookesia` relative to the repository root)
 - Board connected on `COM4`
 
 ### Build Commands
@@ -117,9 +118,11 @@ Runtime settings are configured via ESP-IDF's Kconfig system (`Kconfig.projbuild
 # Activate ESP-IDF environment
 & "C:\Users\ericr\esp\esp-idf\export.ps1"
 
-# Build
-cd C:\Users\ericr\echo-voice-gateway\firmware\echoear_brookesia
+# Build (run from the repository root)
+cd firmware\echoear_brookesia
+idf.py gen-bmgr-config -b esp_vocat_board_v1_2   # once per clone, before sdkconfig exists
 idf.py build
+# or let .\build.ps1 do all three steps
 
 # Flash (app partition only — fastest for iterating)
 python -m esptool --chip esp32s3 -p COM4 -b 460800 --before default_reset --after hard_reset write_flash --flash_mode dio --flash_size 16MB --flash_freq 80m 0xb0000 build\example_agent_chatbot.bin
@@ -164,16 +167,12 @@ The ESP32-S3 with USB-Serial/JTAG does not respond to RTS/DTR toggle for reset. 
 
 ### What Needs Fixing 🔧
 
-1. **Model Access Error:** OpenAI returns `"The model 'gpt-4o-realtime-preview' does not exist or you do not have access to it."` — the model name needs to be updated to a valid GA model identifier. Check OpenAI's documentation for current model names. Possible fixes:
-   - `gpt-4o-realtime-preview-2024-12-17` (specific version)
-   - `gpt-4o-mini-realtime-preview` (cheaper option)
-   - Check the user's OpenAI account for which models are enabled
+1. **"Not connected" log spam:** After the server closes the connection (due to error), the audio pipeline keeps trying to send via `esp_websocket_client_send_text`, which logs errors. The guard in `encode_and_send_audio()` catches our code path, but the websocket library's internal reconnect loop may also trigger this. Consider adding `ws_cfg.disable_auto_reconnect = true` during error states.
 
-2. **"Not connected" log spam:** After the server closes the connection (due to error), the audio pipeline keeps trying to send via `esp_websocket_client_send_text`, which logs errors. The guard in `encode_and_send_audio()` catches our code path, but the websocket library's internal reconnect loop may also trigger this. Consider adding `ws_cfg.disable_auto_reconnect = true` during error states.
-
-3. **Display "listening" emoji:** The expression system reports `Not found:"listening"` — the animated emoji asset needs to be added to the SPIFFS partition or the emote name mapped to an existing one.
+2. **Display "listening" emoji:** The expression system reports `Not found:"listening"` — the animated emoji asset needs to be added to the SPIFFS partition or the emote name mapped to an existing one.
 
 ### Historical Issues (Resolved) ✅
+- **Retired model:** The old default, `gpt-4o-realtime-preview`, was shut down on 7 May 2026 and fails with `"The model ... does not exist or you do not have access to it."` The default is now `gpt-realtime-1.5`, the replacement named on [OpenAI's deprecations page](https://developers.openai.com/api/docs/deprecations). An existing `sdkconfig` keeps its old value, so change `CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL` there too.
 - **Beta header rejection:** `OpenAI-Beta: realtime=v1` header was required during beta but now causes `"The Realtime Beta API is no longer supported"`. Removed.
 - **Xiaozhi agent conflict:** When both Xiaozhi and RealTimeAgent were enabled, Xiaozhi auto-registered and consumed websocket resources, causing connection spam. Fixed by disabling `CONFIG_EXAMPLE_AGENTS_ENABLE_XIAOZHI` and `CONFIG_BROOKESIA_AGENT_XIAOZHI_ENABLE_AUTO_REGISTER`.
 - **String lifetime bug:** `ws_uri_` was originally a local variable in `on_activate()`, causing the `esp_websocket_client_config_t::uri` pointer to dangle. Fixed by making it a class member.
@@ -215,11 +214,13 @@ During playback (`is_speaking() == true`), `on_encoder_data_ready()` discards al
 | `main/modules/ai_agents.cpp` | Agent initialization, Kconfig→agent wiring, emote handlers |
 | `main/Kconfig.projbuild` | Menu configuration for API key, model, voice, system prompt |
 | `main/CMakeLists.txt` | Build file — lists source files for compilation |
+| `main/idf_component.yml` | Component versions. Some are pinned because newer releases don't build with this ESP-Brookesia commit |
+| `emote_assets/emote.json` | Screen animation for each emotion, including `listening` and `speaking` |
 
 ### Framework Files (read, don't modify)
 | File | Purpose |
 |---|---|
-| `managed_components/espressif__esp_brookesia/` | Brookesia framework (agent base classes, services) |
+| `../esp-brookesia/` (next to the repository) | Brookesia framework (agent base classes, services) |
 | `managed_components/espressif__esp_websocket_client/` | WebSocket client library |
 | `main/modules/display/` | Display driver, LVGL screens, animated expressions |
 | `main/modules/wifi_provisioning.cpp` | Wi-Fi auto-connect logic |
@@ -243,8 +244,8 @@ The WebSocket connection uses JSON text frames. Key message types:
 
 ### Server → Client
 - `session.created` / `session.updated` — session confirmation
-- `response.audio.delta` — Base64-encoded audio chunk (spoken response)
-- `response.audio.done` — end of audio stream
+- `response.output_audio.delta` — Base64-encoded audio chunk (spoken response)
+- `response.output_audio.done` — end of audio stream
 - `response.done` — full response complete
 - `input_audio_buffer.speech_started` — server VAD detected speech
 - `input_audio_buffer.speech_stopped` — server VAD detected silence
@@ -285,8 +286,8 @@ Headers: `Authorization: Bearer sk-proj-...`
 
 ## Next Steps (Priority Order)
 
-1. **Fix model name** — update `CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL` in sdkconfig to a valid model the user's account has access to
-2. **Verify end-to-end audio** — speak to device, confirm OpenAI responds with audio
+1. **Update old configs** — set `CONFIG_EXAMPLE_AGENTS_REALTIME_MODEL` to `gpt-realtime-1.5` in any `sdkconfig` made before the default changed
+2. **Verify end-to-end audio** — speak to device, confirm OpenAI responds with audio from `gpt-realtime-1.5`
 3. **Fix display expressions** — map emote names to available animated assets
 4. **Add reconnection handling** — graceful reconnect after network drops
 5. **Git push working state** — commit and push once voice conversation works end-to-end
