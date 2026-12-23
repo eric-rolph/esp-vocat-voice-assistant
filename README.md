@@ -5,107 +5,130 @@
 [![API: OpenAI Realtime](https://img.shields.io/badge/OpenAI-Realtime%20WSS%20(No%20Proxy)-38bdf8)](firmware/echoear_brookesia/main/modules/agent_realtime.cpp)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34d399)](LICENSE)
 
-Direct-to-OpenAI **Realtime API** voice assistant running natively on an **ESP32-S3 (ESP-VoCat v1.2 / Echo Ear)** over TLS WebSocket — captures 24 kHz audio, streams directly to OpenAI with **no proxy server**, and plays back low-latency spoken responses with echo/self-interruption protection and circular display expressions.
+Firmware that turns Espressif's ESP-VoCat v1.2 board (also called Echo Ear) into a voice assistant. You talk to it, it answers through its own speaker, and its round screen shows matching expressions.
 
----
+The board talks straight to OpenAI's Realtime API. You don't need a server or proxy, but you do need Wi-Fi and an OpenAI API key.
 
-## Real-Time Audio & Turn-Taking Pipeline
+> [!IMPORTANT]
+> **This is not an offline assistant.** It starts sending microphone audio to OpenAI as soon as it connects, without waiting for a wake word. It stops sending while it is asleep, and "Hi, ESP" wakes it.
+>
+> **Your API key is stored on the board** as part of the firmware. Use a separate key that you can revoke, and don't share the board or its `build` files.
 
-```mermaid
-sequenceDiagram
-    participant Mic as Dual Mic Array (I2S)
-    participant AFE as ESP-AFE (AEC + Wake/VAD)
-    participant Agent as RealTimeAgent (PSRAM)
-    participant OAI as OpenAI Realtime API (WSS)
-    participant Spk as 3W Class-D Speaker & 360x360 LCD
+**Project status:** in the last notes from the real board, on 30 May 2026, it connected to OpenAI but the default model was refused, so a full conversation was still to be confirmed. OpenAI had shut that model down, so [choose a current one](#4-choose-your-settings). The code has changed since then, with no newer device test noted here.
 
-    Mic->>AFE: 24 kHz 16-bit mono PCM
-    AFE->>Agent: Clean speech frames (echo cancelled)
-    Agent->>OAI: input_audio_buffer.append (Base64 PCM over mbedTLS WSS)
-    Note over OAI: Server-side VAD detects end-of-turn
-    OAI-->>Agent: response.audio.delta (streaming PCM chunks)
-    Agent->>Spk: Base64 decode -> I2S playback + expression update
-    Note over Agent: Playback duration tracker gates mic to prevent self-interruption
-```
+## What you need
 
----
+- **ESP-VoCat v1.2.** Everything is on the board, so there is nothing to wire
+- A USB-C data cable
+- 2.4 GHz Wi-Fi
+- An OpenAI API key with Realtime API access
+- **ESP-IDF v5.5,** Espressif's build tools
 
-## Firmware Variants
+| On the board | Details |
+| --- | --- |
+| **Module** | ESP32-S3-WROOM-1-N16R16VA, with 16 MB flash and 16 MB octal PSRAM |
+| **Microphones** | Two `LMA3729T381-OY3S`, for echo cancellation, wake word and sound direction |
+| **Speaker** | 3 W, with a built-in Class-D I2S amplifier |
+| **Display** | 1.85-inch round touchscreen, 360×360, ST77916 over QSPI |
+| **Connections** | 2.4 GHz Wi-Fi 802.11 b/g/n, Bluetooth 5 LE, USB-C and a charger for a 3.7 V Li-ion battery |
 
-| Directory | Framework | Status | When to Use |
-|---|---|---|---|
-| [`firmware/echoear_brookesia/`](firmware/echoear_brookesia/) | **ESP-IDF 5.5 + ESP-Brookesia** | **Active / Recommended** | Full direct-to-OpenAI Realtime WSS, PSRAM audio buffers, circular 360×360 UI, wake word (`"Hi, ESP"`), and SNTP TLS cert validation. |
-| [`firmware/echoear_pio/`](firmware/echoear_pio/) | PlatformIO + Arduino | Experimental | Lightweight Arduino-framework port for rapid prototyping. |
-| [`firmware/echoear_proxy/`](firmware/echoear_proxy/) | ESP-IDF | Legacy | Earlier proxy-based WebSocket client (superseded by direct WSS in `echoear_brookesia`). |
-| [`server-micropython/`](server-micropython/) | Python | Optional Helper | Companion WebSocket relay used only with the legacy proxy firmware. |
+Espressif's [ESP-VoCat v1.2 user guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp-vocat/user_guide_v1.2.html) has the schematics and GPIO pins.
 
----
+## Build and flash
 
-## Hardware — ESP-VoCat v1.2
+### 1. Get the code and Espressif's framework
 
-| Subsystem | Specification |
-|---|---|
-| **MCU Module** | ESP32-S3-WROOM-1-N16R16VA (16 MB Flash, 16 MB Octal PSRAM) |
-| **Microphones** | Dual mic array (`LMA3729T381-OY3S`) for AEC, wake word & DOA |
-| **Speaker** | 3 W speaker + integrated Class-D I2S amplifier |
-| **Display** | 1.85" circular QSPI touchscreen (360×360, ST77916) |
-| **Connectivity** | 2.4 GHz Wi-Fi 802.11 b/g/n + Bluetooth 5 LE, USB-C + 3.7 V Li-ion charger |
-| **Audio Format** | 24 kHz, 16-bit signed mono PCM (bidirectional) |
-
-> See the [official ESP-VoCat v1.2 User Guide](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp-vocat/user_guide_v1.2.html) for schematics and GPIO pin assignments, and [AGENTS.md](AGENTS.md) for AI-assisted firmware development notes.
-
----
-
-## Quick Start (`echoear_brookesia`)
-
-### Prerequisites
-- **ESP-IDF v5.5**
-- **ESP-VoCat v1.2** (or compatible ESP32-S3 with PSRAM + I2S audio)
-- **OpenAI API key** with Realtime API access
-- 2.4 GHz Wi-Fi network
-
-### Build & Flash
+The build looks for ESP-Brookesia in a folder right next to this one. Use its `release/v0.7` branch, because newer versions moved the parts this firmware needs.
 
 ```bash
+git clone -b release/v0.7 https://github.com/espressif/esp-brookesia.git
 git clone https://github.com/eric-rolph/esp-vocat-voice-assistant.git
 cd esp-vocat-voice-assistant/firmware/echoear_brookesia
+```
 
-# Configure Wi-Fi, OpenAI API key, model & voice via menuconfig (stored in gitignored sdkconfig)
+### 2. Open an ESP-IDF terminal
+
+Run ESP-IDF's `export` script first, so that `idf.py` works.
+
+### 3. Select the board
+
+```bash
+idf.py gen-bmgr-config -b esp_vocat_board_v1_2
+idf.py set-target esp32s3
+```
+
+### 4. Choose your settings
+
+```bash
 idf.py menuconfig
+```
 
-# Build & flash
+Open **Example Configuration**. Under **Enable OpenAI Realtime agent**, set:
+
+| Setting | What to enter | Kconfig key |
+| --- | --- | --- |
+| **OpenAI API Key** | Your key. Required | `EXAMPLE_AGENTS_REALTIME_API_KEY` |
+| **Realtime model** | A current model. **You must change this** | `EXAMPLE_AGENTS_REALTIME_MODEL` |
+| **Voice** | Default `alloy` | `EXAMPLE_AGENTS_REALTIME_VOICE` |
+| **System prompt** | Default is a short prompt for a helpful, concise assistant | `EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT` |
+| **Allow mic streaming during playback** | On by default, so you can interrupt it. Turn it off if it interrupts itself | `EXAMPLE_AGENTS_REALTIME_ENABLE_BARGE_IN` |
+
+The default model, `gpt-4o-realtime-preview`, was [shut down on 7 May 2026](https://developers.openai.com/api/docs/deprecations). OpenAI names `gpt-realtime-1.5` as its replacement.
+
+Then turn **off** the **Enable Xiaozhi agent** setting. It is on by default and competes for the connection.
+
+These settings, including your key, are saved in `sdkconfig`. Git ignores that file. Never commit it.
+
+### 5. Build and flash
+
+Replace `COM4` with your own port.
+
+```bash
 idf.py build
 idf.py -p COM4 flash
-
-# Serial monitor
 python -m serial.tools.miniterm COM4 115200 --raw
 ```
 
-### Menuconfig Options
+The last command shows the serial log.
 
-| Setting | Kconfig Key | Default |
-|---|---|---|
-| OpenAI API Key | `EXAMPLE_AGENTS_REALTIME_API_KEY` | *(required — never commit `sdkconfig`)* |
-| Model | `EXAMPLE_AGENTS_REALTIME_MODEL` | `gpt-4o-realtime-preview` |
-| Voice | `EXAMPLE_AGENTS_REALTIME_VOICE` | `alloy` |
-| System Prompt | `EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT` | Short IoT assistant |
+### 6. Connect it to Wi-Fi
 
----
+The first time it starts, the board opens its own Wi-Fi hotspot. The serial log shows the hotspot's name and password. Join it from your phone, then enter your home Wi-Fi details on the page it opens. The board remembers them.
 
-## Project Structure
+## If something goes wrong
 
-```text
-esp-vocat-voice-assistant/
-├── firmware/
-│   ├── echoear_brookesia/    # Active ESP-IDF 5.5 + ESP-Brookesia direct-WSS firmware
-│   ├── echoear_pio/          # PlatformIO / Arduino experimental port
-│   └── echoear_proxy/        # Legacy proxy client
-├── server-micropython/       # Optional legacy relay server
-├── tools/pdm_diagnostics/    # PDM microphone test scripts
-├── tests/                    # C++17 unit tests for audio Base64 framing
-└── AGENTS.md                 # AI agent development guide
-```
+| What the serial log or build says | What to do |
+| --- | --- |
+| The build can't find a `brookesia_` component | Check that `esp-brookesia` is next to this repository and on `release/v0.7` |
+| `OpenAI API key is not configured!` | Set the key in `menuconfig`, then build and flash again |
+| `The model ... does not exist or you do not have access to it` | Choose a current model that your OpenAI account can use |
+| `Fatal non-retryable OpenAI error` | OpenAI rejected the key, model, access or quota. The assistant stops on purpose so it doesn't keep retrying |
+| Many `Websocket client is not connected` lines | Check that the Xiaozhi agent is off |
+| Certificate or TLS errors | The board needs the right time. Check that your network allows internet time (NTP) |
+
+[AGENTS.md](AGENTS.md) has deeper debugging notes, written for AI coding assistants. Some of its paths and hardware details are from an earlier setup.
+
+## How it works
+
+1. The board cancels echo from its own speaker and cleans up the microphone sound.
+2. It sends the audio to OpenAI over an encrypted WebSocket (TLS), as 24 kHz, 16-bit mono PCM in Base64.
+3. OpenAI's server decides when you have finished talking.
+4. The reply comes back in small audio pieces, which the board plays as they arrive while the screen changes expression.
+
+By default the microphone stays on while it talks, so you can interrupt it. With that setting off, the firmware ignores the microphone until playback ends. The large audio buffers are in PSRAM, and the server's certificate is checked against the clock set over SNTP.
+
+## What is in this repository
+
+| Folder | What it is |
+| --- | --- |
+| [`firmware/echoear_brookesia/`](firmware/echoear_brookesia/) | **The one to use.** ESP-IDF 5.5 and ESP-Brookesia, based on Espressif's chatbot example. The README inside is Espressif's own |
+| [`firmware/echoear_pio/`](firmware/echoear_pio/) | Experimental PlatformIO and Arduino port. It needs a relay server |
+| [`firmware/echoear_proxy/`](firmware/echoear_proxy/) | Legacy ESP-IDF client. It also needs a relay server |
+| `firmware/src/` | Early push-to-talk code for the M5Stack Atom Echo |
+| [`server-micropython/`](server-micropython/) | Placeholder for the relay server. Its `app.py` is empty |
+| `tests/` | C++ tests for audio Base64 and the Realtime message handling |
+| `tools/pdm_diagnostics/` | PDM microphone test scripts |
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License. See [LICENSE](LICENSE).
