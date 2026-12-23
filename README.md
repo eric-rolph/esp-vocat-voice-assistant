@@ -67,8 +67,14 @@ sequenceDiagram
 ### Build & Flash
 
 ```bash
+# The firmware uses ESP-Brookesia from a folder next to this repository
+git clone https://github.com/espressif/esp-brookesia.git
+git -C esp-brookesia checkout 1d1a735
 git clone https://github.com/eric-rolph/esp-vocat-voice-assistant.git
 cd esp-vocat-voice-assistant/firmware/echoear_brookesia
+
+# Select the board (once per clone; use esp_vocat_board_v1_0 for a v1.0 board)
+idf.py gen-bmgr-config -b esp_vocat_board_v1_2
 
 # Configure Wi-Fi, OpenAI API key, model & voice via menuconfig (stored in gitignored sdkconfig)
 idf.py menuconfig

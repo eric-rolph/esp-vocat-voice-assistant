@@ -110,6 +110,7 @@ Runtime settings are configured via ESP-IDF's Kconfig system (`Kconfig.projbuild
 ### Prerequisites
 - **ESP-IDF v5.5** installed at `C:\Users\ericr\esp\esp-idf`
 - **Python 3.13+** with ESP-IDF virtual environment
+- **ESP-Brookesia** cloned next to this repository, at commit `1d1a735` (`main/idf_component.yml` points to `../esp-brookesia` relative to the repository root)
 - Board connected on `COM4`
 
 ### Build Commands
@@ -117,9 +118,11 @@ Runtime settings are configured via ESP-IDF's Kconfig system (`Kconfig.projbuild
 # Activate ESP-IDF environment
 & "C:\Users\ericr\esp\esp-idf\export.ps1"
 
-# Build
-cd C:\Users\ericr\echo-voice-gateway\firmware\echoear_brookesia
+# Build (run from the repository root)
+cd firmware\echoear_brookesia
+idf.py gen-bmgr-config -b esp_vocat_board_v1_2   # once per clone, before sdkconfig exists
 idf.py build
+# or let .\build.ps1 do all three steps
 
 # Flash (app partition only — fastest for iterating)
 python -m esptool --chip esp32s3 -p COM4 -b 460800 --before default_reset --after hard_reset write_flash --flash_mode dio --flash_size 16MB --flash_freq 80m 0xb0000 build\example_agent_chatbot.bin
@@ -215,11 +218,13 @@ During playback (`is_speaking() == true`), `on_encoder_data_ready()` discards al
 | `main/modules/ai_agents.cpp` | Agent initialization, Kconfig→agent wiring, emote handlers |
 | `main/Kconfig.projbuild` | Menu configuration for API key, model, voice, system prompt |
 | `main/CMakeLists.txt` | Build file — lists source files for compilation |
+| `main/idf_component.yml` | Component versions. Some are pinned because newer releases don't build with this ESP-Brookesia commit |
+| `emote_assets/emote.json` | Screen animation for each emotion, including `listening` and `speaking` |
 
 ### Framework Files (read, don't modify)
 | File | Purpose |
 |---|---|
-| `managed_components/espressif__esp_brookesia/` | Brookesia framework (agent base classes, services) |
+| `../esp-brookesia/` (next to the repository) | Brookesia framework (agent base classes, services) |
 | `managed_components/espressif__esp_websocket_client/` | WebSocket client library |
 | `main/modules/display/` | Display driver, LVGL screens, animated expressions |
 | `main/modules/wifi_provisioning.cpp` | Wi-Fi auto-connect logic |
