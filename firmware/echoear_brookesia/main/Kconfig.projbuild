@@ -124,4 +124,12 @@ menu "Example Configuration"
                 hardware AEC (reference channel 'R' in mic layout) is active so OpenAI
                 server VAD can detect user barge-in.
     endif
+
+    config CODEC_UAC_SUPPORT
+        bool "USB audio codec support (unused, keep disabled)"
+        default n
+        help
+            Only declared so that the project configures. The component manager reads the rules of
+            esp_codec_dev 2.0 pre-releases, which use this option, and stops if it isn't defined.
+            The esp_codec_dev 1.5 release that this firmware uses ignores it.
 endmenu

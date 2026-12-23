@@ -74,7 +74,18 @@ if (NOT RESOLUTION IN_LIST SUPPORTED_RESOLUTIONS)
 endif()
 message(STATUS "Asset Resolution: ${RESOLUTION}")
 set(ASSETS_FILE "${CMAKE_BINARY_DIR}/${ASSETS_BIN_NAME}.bin")
-build_speaker_assets_bin(${ASSETS_BIN_NAME} ${RESOLUTION} ${ASSETS_FILE} ${CONFIG_MMAP_FILE_NAME_LENGTH})
+
+# Use this project's emote.json, which adds "listening" and "speaking", with the layout from
+# esp_emote_assets. The component supplies everything else (animations, icons, font, wake word model).
+get_component_path("esp_emote_assets" EMOTE_ASSETS_PATH)
+set(EMOTE_OVERLAY_PATH "${CMAKE_BINARY_DIR}/emote_assets")
+set(EMOTE_OVERLAY_JSON "${EMOTE_OVERLAY_PATH}/${RESOLUTION}/emote.json")
+configure_file("${CMAKE_CURRENT_LIST_DIR}/../emote_assets/emote.json" "${EMOTE_OVERLAY_JSON}" COPYONLY)
+configure_file("${EMOTE_ASSETS_PATH}/${RESOLUTION}/layout.json"
+    "${EMOTE_OVERLAY_PATH}/${RESOLUTION}/layout.json" COPYONLY)
+build_speaker_assets_bin(${ASSETS_BIN_NAME} ${RESOLUTION} ${ASSETS_FILE} ${CONFIG_MMAP_FILE_NAME_LENGTH}
+    ${EMOTE_OVERLAY_PATH})
+add_custom_command(OUTPUT ${ASSETS_FILE} APPEND DEPENDS ${EMOTE_OVERLAY_JSON})
 message(STATUS "Generated emote assets: ${ASSETS_FILE} -> ${ASSETS_PARTITION_NAME} partition")
 esptool_py_flash_to_partition(flash ${ASSETS_PARTITION_NAME} "${ASSETS_FILE}")
 
