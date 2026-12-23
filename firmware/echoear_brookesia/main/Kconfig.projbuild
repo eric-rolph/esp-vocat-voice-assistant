@@ -78,7 +78,7 @@ menu "Example Configuration"
 
         config EXAMPLE_AGENTS_OPENAI_MODEL
             string "Model"
-            default "gpt-4o-realtime-preview"
+            default "gpt-realtime-1.5"
     endif
 
     menuconfig EXAMPLE_AGENTS_ENABLE_XIAOZHI
@@ -99,15 +99,16 @@ menu "Example Configuration"
 
         config EXAMPLE_AGENTS_REALTIME_MODEL
             string "Realtime model"
-            default "gpt-4o-realtime-preview"
+            default "gpt-realtime-1.5"
             help
-                The OpenAI Realtime model to use (e.g. gpt-4o-realtime-preview).
+                The OpenAI Realtime model to use (e.g. gpt-realtime-1.5).
 
         config EXAMPLE_AGENTS_REALTIME_VOICE
             string "Voice"
             default "alloy"
             help
-                Voice for TTS output (alloy, echo, fable, onyx, nova, shimmer).
+                Voice for spoken output (alloy, ash, ballad, coral, echo, sage, shimmer,
+                verse, marin, cedar).
 
         config EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT
             string "System prompt"

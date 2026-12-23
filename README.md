@@ -23,7 +23,7 @@ sequenceDiagram
     AFE->>Agent: Clean speech frames (echo cancelled)
     Agent->>OAI: input_audio_buffer.append (Base64 PCM over mbedTLS WSS)
     Note over OAI: Server-side VAD detects end-of-turn
-    OAI-->>Agent: response.audio.delta (streaming PCM chunks)
+    OAI-->>Agent: response.output_audio.delta (streaming PCM chunks)
     Agent->>Spk: Base64 decode -> I2S playback + expression update
     Note over Agent: Playback duration tracker gates mic to prevent self-interruption
 ```
@@ -86,7 +86,7 @@ python -m serial.tools.miniterm COM4 115200 --raw
 | Setting | Kconfig Key | Default |
 |---|---|---|
 | OpenAI API Key | `EXAMPLE_AGENTS_REALTIME_API_KEY` | *(required — never commit `sdkconfig`)* |
-| Model | `EXAMPLE_AGENTS_REALTIME_MODEL` | `gpt-4o-realtime-preview` |
+| Model | `EXAMPLE_AGENTS_REALTIME_MODEL` | `gpt-realtime-1.5` |
 | Voice | `EXAMPLE_AGENTS_REALTIME_VOICE` | `alloy` |
 | System Prompt | `EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT` | Short IoT assistant |
 
