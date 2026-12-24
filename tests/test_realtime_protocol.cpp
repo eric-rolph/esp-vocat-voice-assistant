@@ -378,12 +378,19 @@ static void test_idle_sleep_timer() {
   assert(!timer.poll_should_sleep(409999, false));
   assert(timer.poll_should_sleep(410000, false));
 
-  // Disarm stops triggering and ignores note_activity.
+  // Disarm stops triggering and ignores note_activity (e.g. session.updated on reconnect while asleep).
   timer.arm(500000);
   timer.disarm();
   assert(!timer.is_armed());
   timer.note_activity(500100);
   assert(!timer.poll_should_sleep(900000, false));
+
+  // Clearing busy after a disconnect mid-speech lets the full timeout elapse and fire cleanly once.
+  timer.arm(600000);
+  assert(!timer.poll_should_sleep(650000, true));
+  assert(!timer.poll_should_sleep(739999, false));
+  assert(timer.poll_should_sleep(740000, false));
+  assert(!timer.poll_should_sleep(800000, false));
 
   // Clock skew (now_ms < last_activity_ms) returns false without underflow.
   timer.arm(50000);

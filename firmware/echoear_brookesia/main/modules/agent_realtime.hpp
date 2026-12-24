@@ -34,7 +34,9 @@ public:
     void reset_speaking_state() {
         is_speaking_.store(false);
         set_speaking(false);
-        set_listening(true);
+        if (!is_sleeping_.load()) {
+            set_listening(true);
+        }
     }
 
     // Tells the assistant what somebody does with the board, so that it can mention it. It doesn't answer to this.

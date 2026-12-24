@@ -134,8 +134,8 @@ extern "C" void app_main(void)
             .task_scheduler = backend_scheduler,
             .thread_idle_cpu_usage_threshold = 1,
             .thread_stack_usage_threshold = 128,
-            .mem_internal_largest_free_threshold = 10 * 1024,
-            .mem_internal_free_percent_threshold = 10,
+            .mem_internal_largest_free_threshold = 8 * 1024,
+            .mem_internal_free_percent_threshold = 5,
             .mem_external_largest_free_threshold = 500 * 1024,
             .mem_external_free_percent_threshold = 20,
         });
