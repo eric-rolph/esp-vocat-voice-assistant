@@ -1,0 +1,335 @@
+#include "face_player.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include "sdkconfig.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_lv_adapter.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+namespace {
+
+constexpr const char *TAG = "Face";
+constexpr int BAND_ROWS = 6;  // one transfer to the screen
+constexpr int BANDS = FACE_H / BAND_ROWS;
+constexpr int BUFFERS = 3;  // one for each core and one on its way to the screen
+constexpr size_t BUFFER_BYTES = FACE_W * BAND_ROWS * sizeof(uint16_t);
+constexpr uint32_t FRAME_MS = 33;
+constexpr uint32_t SPEED_FRAMES = 300;  // how often the log says how fast it draws
+constexpr uint32_t STACK_BYTES = 4608;
+// Internal memory is scarce: connecting to OpenAI alone needs a free block of 16 KB.
+constexpr uint32_t STACK_CAPS = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+static_assert(FACE_H % BAND_ROWS == 0);
+static_assert(FACE_THREADS == 2);
+
+struct Rows {
+    uint16_t *pixels;
+    int band;
+};
+
+uint64_t now_ms()
+{
+    return static_cast<uint64_t>(esp_timer_get_time() / 1000);
+}
+
+} // namespace
+
+bool FacePlayer::start(const Config &config)
+{
+#if CONFIG_EXAMPLE_LIVE_FACE
+    if (is_available_.load()) {
+        return true;
+    }
+    if (config.h_res != FACE_W || config.v_res != FACE_H || !config.is_spi || !config.lvgl_display) {
+        ESP_LOGI(TAG, "The live face needs a 360 x 360 SPI screen, so this board keeps the animated emotes");
+        return false;
+    }
+    config_ = config;
+
+    free_rows_ = xQueueCreate(BUFFERS, sizeof(uint16_t *));
+    ready_rows_ = xQueueCreate(BUFFERS, sizeof(Rows));
+    help_done_ = xSemaphoreCreateBinary();
+    if (!free_rows_ || !ready_rows_ || !help_done_) {
+        ESP_LOGE(TAG, "Not enough memory for the face");
+        return false;
+    }
+    for (int i = 0; i < BUFFERS; i++) {
+        auto *pixels = static_cast<uint16_t *>(heap_caps_malloc(BUFFER_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+        if (!pixels) {
+            ESP_LOGE(TAG, "Not enough memory for the face's rows");
+            return false;
+        }
+        xQueueSend(static_cast<QueueHandle_t>(free_rows_), &pixels, 0);
+    }
+
+    face_init(esp_random());
+    face_coat(CONFIG_EXAMPLE_LIVE_FACE_COAT);
+    TaskHandle_t helper = nullptr;
+    const int other_core = portNUM_PROCESSORS > 1 ? 1 - config.core_id : config.core_id;
+    if (xTaskCreatePinnedToCore(send_task, "FaceSend", 2560, this, 4, nullptr, config.core_id) != pdPASS ||
+            xTaskCreatePinnedToCoreWithCaps(
+                help_task, "FaceHelp", STACK_BYTES, this, 2, &helper, other_core, STACK_CAPS
+            ) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start the face's tasks");
+        return false;
+    }
+    help_task_ = helper;
+    if (xTaskCreatePinnedToCoreWithCaps(
+                draw_task, "FaceDraw", STACK_BYTES, this, 2, nullptr, config.core_id, STACK_CAPS
+            ) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start the face's drawing task");
+        return false;
+    }
+    is_available_.store(true);
+    ESP_LOGI(TAG, "Ready");
+    return true;
+#else
+    (void)config;
+    return false;
+#endif
+}
+
+void FacePlayer::show()
+{
+    if (is_available_.load() && !is_shown_.exchange(true)) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        mind_.touch(now_ms());
+        ESP_LOGI(TAG, "Shown");
+    }
+}
+
+void FacePlayer::hide()
+{
+    if (is_shown_.exchange(false)) {
+        ESP_LOGI(TAG, "Hidden");
+    }
+}
+
+bool FacePlayer::is_visible() const
+{
+    return is_shown_.load() && esp_lv_adapter_get_dummy_draw_enabled(static_cast<lv_display_t *>(config_.lvgl_display));
+}
+
+bool FacePlayer::feel(std::string_view name)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return mind_.feel(name, now_ms());
+}
+
+void FacePlayer::person_talks(bool talks)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    mind_.person_talks(talks, now_ms());
+}
+
+void FacePlayer::hear(const uint8_t *pcm, size_t size)
+{
+    if (!is_shown_.load() || !pcm || size < 8) {
+        return;
+    }
+    float energy = 0;
+    size_t count = 0;
+    for (size_t i = 0; i + 1 < size; i += 8, count++) {
+        const auto v = static_cast<float>(static_cast<int16_t>(pcm[i] | (pcm[i + 1] << 8)));
+        energy += v * v;
+    }
+    const float decibels = 10.0F * std::log10(energy / static_cast<float>(count) + 1.0F);
+    const std::lock_guard<std::mutex> lock(mutex_);
+    mind_.hear(std::clamp((decibels - 42.0F) / 30.0F, 0.0F, 1.0F));
+}
+
+void FacePlayer::voice(const uint8_t *pcm, size_t size)
+{
+    if (!is_available_.load()) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(mutex_);
+    mind_.voice(pcm, size, now_ms());
+}
+
+void FacePlayer::quiet()
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    mind_.quiet();
+}
+
+void FacePlayer::reset()
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    mind_.reset();
+}
+
+void FacePlayer::speaks(bool speaks)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    mind_.speaks(speaks, now_ms());
+}
+
+void FacePlayer::rest(bool rests)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    mind_.rest(rests, now_ms());
+}
+
+void FacePlayer::touch_down(int x, int y)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    is_touched_ = true;
+    touch_x_ = x;
+    touch_y_ = y;
+    mind_.touch(now_ms());
+}
+
+void FacePlayer::touch_move(int x, int y)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    pet_ += std::hypot(static_cast<float>(x - touch_x_), static_cast<float>(y - touch_y_)) / 260.0F;
+    touch_x_ = x;
+    touch_y_ = y;
+    mind_.touch(now_ms());
+}
+
+void FacePlayer::touch_up(bool is_tap)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    is_touched_ = false;
+    if (is_tap) {
+        poked_ = true;
+        mind_.poke(now_ms());
+    }
+}
+
+void FacePlayer::draw_bands(int thread)
+{
+    int band;
+    while ((band = next_band_.fetch_add(1)) < BANDS) {
+        Rows rows{nullptr, band};
+        xQueueReceive(static_cast<QueueHandle_t>(free_rows_), &rows.pixels, portMAX_DELAY);
+        face_rows_on(thread, band * BAND_ROWS, (band + 1) * BAND_ROWS, rows.pixels);
+        xQueueSend(static_cast<QueueHandle_t>(ready_rows_), &rows, portMAX_DELAY);
+    }
+}
+
+void FacePlayer::help_task(void *arg)
+{
+    auto *self = static_cast<FacePlayer *>(arg);
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        self->draw_bands(1);
+        xSemaphoreGive(static_cast<SemaphoreHandle_t>(self->help_done_));
+    }
+}
+
+void FacePlayer::send_task(void *arg)
+{
+    auto *self = static_cast<FacePlayer *>(arg);
+    auto *display = static_cast<lv_display_t *>(self->config_.lvgl_display);
+    Rows rows{};
+    while (true) {
+        xQueueReceive(static_cast<QueueHandle_t>(self->ready_rows_), &rows, portMAX_DELAY);
+        if (self->is_visible()) {
+            const int y = rows.band * BAND_ROWS;
+            esp_lv_adapter_dummy_draw_blit(display, 0, y, FACE_W, y + BAND_ROWS, rows.pixels, true);
+        }
+        xQueueSend(static_cast<QueueHandle_t>(self->free_rows_), &rows.pixels, portMAX_DELAY);
+    }
+}
+
+void FacePlayer::draw_task(void *arg)
+{
+    auto *self = static_cast<FacePlayer *>(arg);
+    int64_t last_us = esp_timer_get_time();
+    int64_t since_us = 0;
+    uint32_t frames = 0;
+    uint32_t drawing_ms = 0;
+    while (true) {
+        const int64_t start_us = esp_timer_get_time();
+        if (!self->is_visible()) {
+            last_us = start_us;
+            frames = 0;
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        const uint64_t now = now_ms();
+        FaceMind::Look look;
+        float pet = 0;
+        bool poked = false;
+        bool is_talking = false;
+        {
+            const std::lock_guard<std::mutex> lock(self->mutex_);
+            look = self->mind_.look(now);
+            is_talking = self->mind_.is_talking(now);
+            std::swap(pet, self->pet_);
+            std::swap(poked, self->poked_);
+            face_look(self->touch_x_ / 180.0F - 1.0F, self->touch_y_ / 180.0F - 1.0F, self->is_touched_);
+        }
+        face_expression(look.expression);
+        face_talk(look.talk, look.shape);
+        face_hear(look.hear);
+        if (pet > 0) {
+            face_pet(pet);
+        }
+        if (poked) {
+            face_poke();
+        }
+        face_step(static_cast<float>(start_us - last_us) / 1.0e6F);
+        last_us = start_us;
+        face_prepare();
+
+        self->next_band_.store(0);
+        xTaskNotifyGive(static_cast<TaskHandle_t>(self->help_task_));
+        self->draw_bands(0);
+        xSemaphoreTake(static_cast<SemaphoreHandle_t>(self->help_done_), portMAX_DELAY);
+
+        self->follow_mouth(is_talking ? face_mouth() : -1.0F, now);
+        const auto spent_ms = static_cast<uint32_t>((esp_timer_get_time() - start_us) / 1000);
+        if (frames++ == 0) {
+            since_us = start_us;
+            drawing_ms = 0;
+        }
+        drawing_ms += spent_ms;
+        if (frames == SPEED_FRAMES) {
+            ESP_LOGI(TAG, "%.0f frames a second, %d ms to draw one",
+                     static_cast<float>(frames) * 1.0e6F / static_cast<float>(esp_timer_get_time() - since_us),
+                     static_cast<int>(drawing_ms / frames));
+            frames = 0;
+        }
+        // Always leave some time to other tasks.
+        vTaskDelay(pdMS_TO_TICKS(spent_ms + 2 < FRAME_MS ? FRAME_MS - spent_ms : 2));
+    }
+}
+
+// Writes to the log how the mouth moved, because a log can't show the screen.
+void FacePlayer::follow_mouth(float open, uint64_t now)
+{
+    if (open < 0) {
+        if (frames_ > 0) {
+            const float seconds = std::max(0.001F, static_cast<float>(now - talk_start_ms_) / 1000.0F);
+            ESP_LOGI(TAG, "Spoke for %.1f s: the mouth opened %d times, up to %d pixels, at %.0f frames a second",
+                     seconds, openings_, static_cast<int>(widest_), static_cast<float>(frames_) / seconds);
+            frames_ = 0;
+        }
+        return;
+    }
+    if (frames_++ == 0) {
+        talk_start_ms_ = now;
+        openings_ = 0;
+        widest_ = 0;
+        mouth_is_open_ = false;
+    }
+    widest_ = std::max(widest_, open);
+    if (!mouth_is_open_ && open > 11.0F) {
+        mouth_is_open_ = true;
+        openings_++;
+    } else if (mouth_is_open_ && open < 7.0F) {
+        mouth_is_open_ = false;
+    }
+}

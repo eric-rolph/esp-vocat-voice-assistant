@@ -1,0 +1,55 @@
+// A live kitten face for a round 360 x 360 screen. See face.c.
+#pragma once
+#include <stdint.h>
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#ifndef FACE_SCALE
+#define FACE_SCALE 1
+#endif
+#define FACE_W (360 * FACE_SCALE)
+#define FACE_H (360 * FACE_SCALE)
+#define FACE_COATS 3
+#define FACE_THREADS 2  // how many threads may draw at the same time
+#ifndef FACE_SWAP_BYTES
+#define FACE_SWAP_BYTES 0  // 1 for screens that want the high byte first
+#endif
+#ifdef ESP_PLATFORM
+#define FACE_FAR EXT_RAM_BSS_ATTR  // the largest tables go to PSRAM
+#else
+#define FACE_FAR
+#endif
+
+enum {
+    FACE_NEUTRAL, FACE_HAPPY, FACE_GIGGLING, FACE_LOVING, FACE_SHY, FACE_EXCITED, FACE_PROUD, FACE_SMUG,
+    FACE_WINKING, FACE_SILLY, FACE_YUMMY, FACE_SURPRISED, FACE_CURIOUS, FACE_THINKING, FACE_CONFUSED, FACE_DIZZY,
+    FACE_SLEEPY, FACE_ASLEEP, FACE_SAD, FACE_CRYING, FACE_WORRIED, FACE_GRUMPY, FACE_LISTENING, FACE_YAWNING,
+    FACE_EXPRESSIONS
+};
+
+void face_init(uint32_t seed);
+void face_expression(int expression);
+int face_current(void);
+void face_coat(int coat);
+void face_talk(float level, float shape);  // 0 to 1: loudness of its voice, and round (0) to wide (1)
+void face_hear(float level);               // 0 to 1: loudness of the person talking
+void face_look(float x, float y, int on);  // -1 to 1: something to follow with its eyes
+void face_pet(float amount);
+void face_poke(void);
+
+void face_step(float seconds);  // move on
+void face_prepare(void);        // work out the shapes of this moment
+void face_rows(int y0, int y1, uint16_t *rgb565);  // draw rows y0 to y1 - 1
+void face_rows_on(int thread, int y0, int y1, uint16_t *rgb565);  // the same, from several threads
+float face_mouth(void);  // how far its mouth is open now, in pixels
+int face_shapes(void);
+int face_points(void);
+
+#ifdef __cplusplus
+}
+#endif

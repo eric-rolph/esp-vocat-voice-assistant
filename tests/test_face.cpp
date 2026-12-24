@@ -1,0 +1,181 @@
+// The face: does the mouth follow the voice, and does it show the right feeling at the right time?
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+#include "face/face_mind.hpp"
+
+namespace {
+
+std::vector<uint8_t> tone(float hz, float loud, int ms)
+{
+    std::vector<uint8_t> out;
+    for (int i = 0; i < 24 * ms; i++) {
+        const auto v = static_cast<int16_t>(loud * std::sin(2 * 3.14159265F * hz * static_cast<float>(i) / 24000.0F));
+        out.push_back(static_cast<uint8_t>(v & 255));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 255));
+    }
+    return out;
+}
+
+void test_mouth_follows_the_voice()
+{
+    VoiceMouth mouth;
+    assert(!mouth.is_talking(0) && mouth.at(0).level == 0);
+
+    // 200 ms of sound, 200 ms of silence, 200 ms of sound, handed over at once in uneven pieces.
+    auto sound = tone(300, 8000, 200);
+    const auto silence = tone(300, 0, 200);
+    const auto again = tone(300, 8000, 200);
+    sound.insert(sound.end(), silence.begin(), silence.end());
+    sound.insert(sound.end(), again.begin(), again.end());
+    for (size_t at = 0; at < sound.size(); at += 777) {
+        mouth.push(sound.data() + at, std::min<size_t>(777, sound.size() - at), 1000);
+    }
+    const uint64_t start = 1000 + VoiceMouth::Config{}.start_delay_ms;
+    assert(mouth.at(1000).level == 0);          // not heard yet
+    assert(mouth.at(start + 80).level > 0.8F);  // open
+    assert(mouth.at(start + 280).level == 0);   // closed in the pause
+    assert(mouth.at(start + 480).level > 0.8F);
+    assert(mouth.is_talking(start + 590) && !mouth.is_talking(start + 610));
+
+    // More sound in time joins on. Sound after a gap starts again.
+    mouth.push(again.data(), again.size(), start + 500);
+    assert(mouth.is_talking(start + 790) && !mouth.is_talking(start + 810));
+    mouth.push(again.data(), again.size(), start + 5000);
+    assert(mouth.at(start + 5000).level == 0 && mouth.is_talking(start + 5200));
+    mouth.stop();
+    assert(!mouth.is_talking(start + 5200) && mouth.at(start + 5200).level == 0);
+}
+
+void test_mouth_shape()
+{
+    VoiceMouth round, wide;
+    const auto low = tone(300, 8000, 200), high = tone(1800, 8000, 200);
+    round.push(low.data(), low.size(), 0);
+    wide.push(high.data(), high.size(), 0);
+    assert(round.at(200).shape < 0.35F && wide.at(200).shape > 0.65F);
+}
+
+void test_long_answers_stay_within_bounds()
+{
+    VoiceMouth::Config config;
+    config.max_entries = 10;
+    VoiceMouth mouth(config);
+    const auto sound = tone(300, 8000, 1000);
+    mouth.push(sound.data(), sound.size(), 0);
+    assert(mouth.is_talking(config.start_delay_ms + 190) && !mouth.is_talking(config.start_delay_ms + 210));
+}
+
+void test_feelings()
+{
+    FaceMind mind;
+    uint64_t now = 100000;
+    mind.touch(now);
+    assert(mind.look(now).expression == FACE_NEUTRAL);
+    mind.person_talks(true, now);
+    mind.hear(0.7F);
+    assert(mind.look(now + 100).expression == FACE_LISTENING && mind.look(now + 100).hear > 0.6F);
+    mind.person_talks(false, now + 1000);
+    assert(mind.look(now + 1100).expression == FACE_THINKING && mind.look(now + 1100).hear == 0);
+
+    assert(!mind.feel("hungry for JSON", now + 1200) && mind.feel("loving", now + 1200));
+    const auto sound = tone(300, 8000, 1000);
+    mind.voice(sound.data(), sound.size(), now + 1300);
+    const auto look = mind.look(now + 1600);
+    assert(look.expression == FACE_LOVING && look.talk > 0.8F);
+    assert(mind.look(now + 3000).expression == FACE_LOVING && mind.look(now + 3000).talk == 0);
+    assert(mind.look(now + 3000 + FaceMind::KEEP_MS).expression != FACE_LOVING);
+
+    // Interrupted: the mouth closes at once.
+    mind.voice(sound.data(), sound.size(), now + 20000);
+    assert(mind.look(now + 20300).talk > 0.8F);
+    mind.quiet();
+    mind.person_talks(true, now + 20310);
+    assert(mind.look(now + 20320).talk == 0 && mind.look(now + 20320).expression == FACE_LISTENING);
+    mind.person_talks(false, now + 21000);
+
+    // No answer comes: stop thinking, get sleepy, yawn, fall asleep. A voice wakes it with a start.
+    assert(mind.look(now + 21000 + FaceMind::THINK_MS).expression != FACE_THINKING);
+    assert(mind.look(now + 21000 + FaceMind::SLEEPY_MS).expression == FACE_SLEEPY);
+    assert(mind.look(now + 21000 + FaceMind::YAWN_MS).expression == FACE_YAWNING);
+    assert(mind.look(now + 21000 + FaceMind::ASLEEP_MS).expression == FACE_ASLEEP);
+    now += 200000;
+    mind.person_talks(true, now);
+    assert(mind.look(now + 100).expression == FACE_SURPRISED && mind.look(now + 700).expression == FACE_LISTENING);
+}
+
+void test_agents_without_sound_still_move_the_mouth()
+{
+    FaceMind mind;
+    mind.speaks(true, 1000);
+    float most = 0, least = 1;
+    for (uint64_t t = 1000; t < 6000; t += 33) {
+        const auto look = mind.look(t);
+        most = std::max(most, look.talk);
+        least = std::min(least, look.talk);
+        assert(look.talk >= 0 && look.talk <= 1);
+    }
+    assert(most > 0.6F && least < 0.1F);
+    mind.speaks(false, 6000);
+    assert(mind.look(6100).talk == 0);
+}
+
+void test_pokes()
+{
+    FaceMind mind;
+    mind.poke(1000);
+    assert(mind.look(1100).expression == FACE_NEUTRAL);
+    mind.poke(1500);
+    assert(mind.look(1600).expression == FACE_GRUMPY);
+    mind.poke(2000);
+    mind.poke(2500);
+    assert(mind.look(2600).expression == FACE_DIZZY && mind.look(6000).expression == FACE_NEUTRAL);
+}
+
+// The drawn mouth itself, for every feeling: open while it talks, shut in a pause.
+void test_drawn_mouth_moves()
+{
+    static uint16_t rows[FACE_W * 20];
+    for (int expression = 0; expression < FACE_EXPRESSIONS; expression++) {
+        face_init(7);
+        face_expression(expression);
+        for (int i = 0; i < 90; i++) {
+            face_step(1 / 30.0F);
+        }
+        float loud = 0, pause = 0;
+        for (int i = 0; i < 60; i++) {
+            const bool sound = i / 10 % 2 == 0;
+            face_talk(sound ? 1.0F : 0.03F, 0.5F);
+            face_step(1 / 30.0F);
+            face_prepare();
+            for (int y = 0; y < FACE_H; y += 20) {
+                face_rows(y, y + 20, rows);
+            }
+            if (i % 10 == 9) {
+                (sound ? loud : pause) = face_mouth();
+            }
+        }
+        if (!(loud > 18 && pause < 6)) {
+            std::printf("expression %d: loud %.1f, pause %.1f\n", expression, loud, pause);
+            assert(false);
+        }
+        face_talk(0, 0.5F);
+    }
+}
+
+} // namespace
+
+int main()
+{
+    test_mouth_follows_the_voice();
+    test_mouth_shape();
+    test_long_answers_stay_within_bounds();
+    test_feelings();
+    test_agents_without_sound_still_move_the_mouth();
+    test_pokes();
+    test_drawn_mouth_moves();
+    std::printf("All face tests passed\n");
+    return 0;
+}

@@ -18,6 +18,7 @@
 #include "brookesia/hal_interface.hpp"
 #include "screens/settings.hpp"
 #include "screens/emote.hpp"
+#include "modules/face/face_player.hpp"
 #include "display.hpp"
 
 using namespace esp_brookesia;
@@ -73,16 +74,43 @@ bool Display::start(const Config &config)
     BROOKESIA_CHECK_FALSE_RETURN(
         start_expression_emote(config.emote_task_core), false, "Failed to start expression emote"
     );
+    if (EmoteHelper::is_available()) {
+        hal::DisplayPanelIface::DriverSpecific panel_driver_specific;
+        BROOKESIA_CHECK_FALSE_RETURN(
+            display_iface_->get_driver_specific(panel_driver_specific), false, "Failed to get driver specific"
+        );
+        FacePlayer::get_instance().start({
+            .lvgl_display = lvgl_display_,
+            .h_res = display_iface_->get_info().h_res,
+            .v_res = display_iface_->get_info().v_res,
+            .is_spi = (panel_driver_specific.bus_type == hal::DisplayPanelIface::BusType::Generic),
+            .core_id = config.emote_task_core,
+        });
+    }
     BROOKESIA_CHECK_FALSE_RETURN(start_ui_state_machine(), false, "Failed to start UI state machine");
 
     if (touch_iface_) {
         // Start gesture detection
         BROOKESIA_CHECK_FALSE_RETURN(start_gesture(config.gesture_thread_config), false, "Failed to start gesture");
+        // The face reacts to touches that start on it. Swipes from the edge still open the settings.
+        auto is_face_touched = [](const GestureInfo & info) {
+            return (info.start_area == static_cast<uint8_t>(GestureArea::Center)) &&
+                   FacePlayer::get_instance().is_visible();
+        };
+        connect_gesture_press_signal([is_face_touched](const GestureInfo & info) {
+            if (is_face_touched(info)) {
+                FacePlayer::get_instance().touch_down(info.start_x, info.start_y);
+            }
+        });
         // Monitor pressing event
-        auto pressing_slot = [this](const GestureInfo & info) {
+        auto pressing_slot = [this, is_face_touched](const GestureInfo & info) {
             // BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
             if (is_ui_state_action_triggered_) {
+                return;
+            }
+            if (is_face_touched(info)) {
+                FacePlayer::get_instance().touch_move(info.stop_x, info.stop_y);
                 return;
             }
 
@@ -105,12 +133,15 @@ bool Display::start(const Config &config)
             ui_state_gesture_pressing_connection_.connected(), false, "Failed to connect gesture pressing signal"
         );
         // Monitor release event
-        auto release_slot = [this](const GestureInfo & info) {
+        auto release_slot = [this, is_face_touched](const GestureInfo & info) {
             BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
             // BROOKESIA_LOGI("Gesture release: %1%", info);
 
             is_ui_state_action_triggered_ = false;
+            FacePlayer::get_instance().touch_up(
+                is_face_touched(info) && info.flags_short_duration && (info.distance_px < 14.0F)
+            );
         };
         ui_state_gesture_release_connection_ = connect_gesture_release_signal(release_slot);
         BROOKESIA_CHECK_FALSE_RETURN(
@@ -290,6 +321,9 @@ bool Display::start_expression_emote(int core_id)
         });
 
         if (!esp_lv_adapter_get_dummy_draw_enabled(reinterpret_cast<lv_display_t *>(lvgl_display_))) {
+            return;
+        }
+        if (FacePlayer::get_instance().is_shown()) {
             return;
         }
 

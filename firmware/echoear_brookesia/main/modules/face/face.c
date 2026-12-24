@@ -1,0 +1,950 @@
+// A live kitten face for a round 360 x 360 screen.
+//
+// Everything is drawn from shapes, a few rows at a time, with no picture files. Each
+// expression is a pose (a set of numbers), and springs move the face between poses.
+// Plain C without libraries, so the same file builds for the board and for a browser.
+#include "face.h"
+
+#ifndef FACE_SCALE
+#define FACE_SCALE 1  // the browser preview draws at twice the board's resolution
+#endif
+#define W FACE_W
+#define H FACE_H
+#define SUB 4  // sub-rows per row, for smooth edges
+#define PI 3.14159265f
+
+typedef struct { float x, y; } pt;
+
+// ---------------------------------------------------------------- small maths
+
+static float fabs_(float v) { return v < 0 ? -v : v; }
+static float min_(float a, float b) { return a < b ? a : b; }
+static float max_(float a, float b) { return a > b ? a : b; }
+static float clamp_(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+static float mix_(float a, float b, float t) { return a + (b - a) * t; }
+static float sqrt_(float v) { return v <= 0 ? 0 : __builtin_sqrtf(v); }
+static float smooth_(float t) { t = clamp_(t, 0, 1); return t * t * (3 - 2 * t); }
+
+static float sin_(float x)
+{
+    x *= 1.0f / (2 * PI);
+    x -= (float)(int)x;
+    if (x > 0.5f) x -= 1; else if (x < -0.5f) x += 1;
+    float y = 8 * x - 16 * x * fabs_(x);
+    return y + 0.225f * (y * fabs_(y) - y);
+}
+static float cos_(float x) { return sin_(x + PI / 2); }
+
+static uint32_t rng = 0x2545F491;
+static float rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (float)(rng >> 8) / 16777216.0f; }
+static float rnd2(float lo, float hi) { return lo + (hi - lo) * rnd(); }
+
+// ---------------------------------------------------------------- shapes
+
+enum { FILL, MASK_SET, MASK_MUL };
+enum { SOLID, VERTICAL, RADIAL };
+
+typedef struct {
+    uint16_t first, count;
+    uint8_t op, mask, paint;
+    float alpha, alpha1;
+    uint32_t c0, c1;
+    float gx, gy, gr, gq, inv;  // gradient: centre, radius, height / width, 1 / size
+    int16_t al;                 // alpha, 0 to 256
+    float y0, y1;
+} shape_t;
+
+#define MAX_PTS 2600
+#define MAX_SHAPES 110
+FACE_FAR static pt pts[MAX_PTS];
+static int npts;
+FACE_FAR static shape_t shapes[MAX_SHAPES];
+static int nshapes;
+static int across[W];      // how far each column is from the middle
+static uint32_t fur[257];  // fur colour by distance from the middle
+
+typedef struct { float a, b, c, d, e, f; } mat_t;
+static mat_t M;
+
+static void m_reset(void) { M = (mat_t){ FACE_SCALE, 0, 0, FACE_SCALE, 0, 0 }; }
+static void m_move(float x, float y) { M.e += M.a * x + M.c * y; M.f += M.b * x + M.d * y; }
+static void m_scale(float x, float y) { M.a *= x; M.b *= x; M.c *= y; M.d *= y; }
+static void m_turn(float r)
+{
+    float s = sin_(r), c = cos_(r);
+    mat_t o = M;
+    M.a = o.a * c + o.c * s; M.b = o.b * c + o.d * s;
+    M.c = o.c * c - o.a * s; M.d = o.d * c - o.b * s;
+}
+
+static shape_t *cur;
+static void begin(void)
+{
+    if (nshapes >= MAX_SHAPES) nshapes = MAX_SHAPES - 1;
+    cur = &shapes[nshapes];
+    *cur = (shape_t){ .first = (uint16_t)npts, .alpha = 1, .alpha1 = -1, .y0 = 1e9f, .y1 = -1e9f };
+}
+static void v(float x, float y)
+{
+    if (npts >= MAX_PTS) return;
+    pt p = { M.a * x + M.c * y + M.e, M.b * x + M.d * y + M.f };
+    pts[npts++] = p;
+    cur->y0 = min_(cur->y0, p.y);
+    cur->y1 = max_(cur->y1, p.y);
+}
+static shape_t *end(uint32_t color, float alpha, int mask)
+{
+    cur->count = (uint16_t)(npts - cur->first);
+    cur->c0 = cur->c1 = color;
+    cur->alpha = alpha;
+    cur->mask = (uint8_t)mask;
+    if (alpha <= 0.004f || cur->count < 3) { npts = cur->first; static shape_t none; none = *cur; return &none; }
+    nshapes++;
+    return cur;
+}
+static void vertical(shape_t *s, uint32_t c1, float top, float bottom)
+{
+    s->paint = VERTICAL; s->c1 = c1;
+    s->gy = M.d * top + M.f; s->gr = max_(M.d * (bottom - top), 0.01f);
+}
+static void radial(shape_t *s, uint32_t c1, float alpha1, float x, float y, float rx, float ry)
+{
+    s->paint = RADIAL; s->c1 = c1; s->alpha1 = alpha1;
+    s->gx = M.a * x + M.c * y + M.e; s->gy = M.b * x + M.d * y + M.f;
+    float k = sqrt_(M.a * M.a + M.b * M.b);
+    s->gr = max_(rx * k, 0.01f); s->gq = rx / max_(ry, 0.01f);
+}
+
+static void oval(float x, float y, float rx, float ry, float square, int n)
+{
+    for (int i = 0; i < n; i++) {
+        float t = 2 * PI * i / n, c = cos_(t), s = sin_(t), k = 1 + square * 4 * c * c * s * s;
+        v(x + rx * c * k, y + ry * s * k);
+    }
+}
+static void curve(pt a, pt b, pt c, pt d, int n)  // adds n points, without the last one
+{
+    for (int i = 0; i < n; i++) {
+        float t = (float)i / n, u = 1 - t;
+        float p = u * u * u, q = 3 * u * u * t, r = 3 * u * t * t, s = t * t * t;
+        v(p * a.x + q * b.x + r * c.x + s * d.x, p * a.y + q * b.y + r * c.y + s * d.y);
+    }
+}
+// A line with round ends, w0 wide at its start, wm in the middle and w1 at its end.
+static void stroke(const pt *p, int n, float w0, float wm, float w1)
+{
+    static pt nrm[40];
+    if (n > 40) n = 40;
+    for (int i = 0; i < n; i++) {
+        pt a = p[i ? i - 1 : 0], b = p[i < n - 1 ? i + 1 : n - 1];
+        float dx = b.x - a.x, dy = b.y - a.y, l = sqrt_(dx * dx + dy * dy);
+        if (l < 1e-4f) l = 1e-4f;
+        nrm[i] = (pt){ -dy / l, dx / l };
+    }
+#define WIDTH(i) (0.5f * ((i) * 2 < n - 1 ? mix_(w0, wm, (i) * 2.0f / (n - 1)) : mix_(wm, w1, (i) * 2.0f / (n - 1) - 1)))
+    for (int i = 0; i < n; i++) { float w = WIDTH(i); v(p[i].x + nrm[i].x * w, p[i].y + nrm[i].y * w); }
+    for (int k = 1; k < 6; k++) {
+        float a = PI * k / 6, c = cos_(a), s = sin_(a), w = w1 * 0.5f;
+        pt m = nrm[n - 1];
+        v(p[n - 1].x + (m.x * c + m.y * s) * w, p[n - 1].y + (m.y * c - m.x * s) * w);
+    }
+    for (int i = n - 1; i >= 0; i--) { float w = WIDTH(i); v(p[i].x - nrm[i].x * w, p[i].y - nrm[i].y * w); }
+    for (int k = 1; k < 6; k++) {
+        float a = PI * k / 6, c = cos_(a), s = sin_(a), w = w0 * 0.5f;
+        pt m = nrm[0];
+        v(p[0].x - (m.x * c + m.y * s) * w, p[0].y - (m.y * c - m.x * s) * w);
+    }
+}
+static void heart(float x, float y, float r)
+{
+    curve((pt){ x, y + r }, (pt){ x - r * 0.5f, y + r * 0.55f }, (pt){ x - r * 1.12f, y + r * 0.1f }, (pt){ x - r, y - r * 0.38f }, 7);
+    curve((pt){ x - r, y - r * 0.38f }, (pt){ x - r * 0.9f, y - r * 0.95f }, (pt){ x - r * 0.18f, y - r * 0.98f }, (pt){ x, y - r * 0.42f }, 7);
+    curve((pt){ x, y - r * 0.42f }, (pt){ x + r * 0.18f, y - r * 0.98f }, (pt){ x + r * 0.9f, y - r * 0.95f }, (pt){ x + r, y - r * 0.38f }, 7);
+    curve((pt){ x + r, y - r * 0.38f }, (pt){ x + r * 1.12f, y + r * 0.1f }, (pt){ x + r * 0.5f, y + r * 0.55f }, (pt){ x, y + r }, 7);
+}
+static void star(float x, float y, float r, float inner, int arms, float turn)
+{
+    for (int i = 0; i < arms * 2; i++) {
+        float a = PI * i / arms - PI / 2 + turn, k = i & 1 ? r * inner : r;
+        v(x + cos_(a) * k, y + sin_(a) * k);
+    }
+}
+static void drop(float x, float y, float r)
+{
+    curve((pt){ x, y - r * 1.7f }, (pt){ x + r * 0.35f, y - r * 0.8f }, (pt){ x + r, y - r * 0.4f }, (pt){ x + r, y + r * 0.15f }, 6);
+    curve((pt){ x + r, y + r * 0.15f }, (pt){ x + r, y + r * 1.25f }, (pt){ x - r, y + r * 1.25f }, (pt){ x - r, y + r * 0.15f }, 10);
+    curve((pt){ x - r, y + r * 0.15f }, (pt){ x - r, y - r * 0.4f }, (pt){ x - r * 0.35f, y - r * 0.8f }, (pt){ x, y - r * 1.7f }, 6);
+}
+
+// ---------------------------------------------------------------- looks
+
+typedef struct {
+    uint32_t mid, edge, muzzle, stripe, liner, white, white1, iris0, iris1, glow, pupil, nose, nose1, blush, line, whisker, chalk, spark;
+    float muzzle_a, stripe_a;
+} coat_t;
+
+static const coat_t coats[FACE_COATS] = {
+    // Apricot
+    { 0xFFC68A, 0xF7924A, 0xFFF1DC, 0xE07A33, 0x3B1D1A, 0xFFFFFF, 0xDCE6F2, 0x0B4B52, 0x37D6B4, 0xB8FFE0, 0x0A1F26,
+      0xFF7F8E, 0xE4566E, 0xFF5E62, 0x5A2A22, 0xFFF6E8, 0xFFFFFF, 0xFFF3A6, 0.95f, 0.75f },
+    // Midnight
+    { 0x5563B4, 0x1C2458, 0x8E9BDD, 0x7886D6, 0x0A0D28, 0xF4FAFF, 0xB9C9F0, 0x6A2A00, 0xFFB52E, 0xFFF0A0, 0x140A12,
+      0xFF8FA8, 0xD9597C, 0xFF5D8F, 0x0A0D28, 0xC9D3FF, 0xFFFFFF, 0xFFF3A6, 0.75f, 0.70f },
+    // Blossom
+    { 0xFFF3F4, 0xF6B9CB, 0xFFFFFF, 0xEE9DB8, 0x4A2140, 0xFFFFFF, 0xE2DDF3, 0x35247C, 0x8C8BFF, 0xDCD6FF, 0x1B1033,
+      0xFF8AA5, 0xE85F86, 0xFF6F9C, 0x6A2C4D, 0xE7A3BB, 0xD0487F, 0xFFB52E, 0.90f, 0.70f },
+};
+
+// ---------------------------------------------------------------- poses
+
+typedef struct {
+    float lidL, lidR;      // upper lids: 0 open, 1 closed
+    float lowL, lowR;      // lower lids: 0 down, 1 up
+    float arc;             // closed-eye curve: above 0 smiling, below 0 sleeping
+    float slant;           // above 0 cross, below 0 worried
+    float eye, pupil;      // sizes
+    float gx, gy;          // where it looks, -1 to 1
+    float browY, browA, browL, browR, brow;  // height, angle, extra height per side, strength
+    float mw, mo, ms, mr, mx;  // mouth: half width, opening, smile, roundness, sideways
+    float tongue, fang;
+    float blush, tear, shine;
+    float roll, x, y, squash;  // head
+    float heart, star, spiral; // eye pictures
+    float whisk;
+} pose_t;
+#define NPARAM ((int)(sizeof(pose_t) / sizeof(float)))
+
+static const pose_t REST = { .eye = 1, .pupil = 1, .arc = -0.25f, .brow = 0.55f, .mw = 25, .ms = 0.45f, .blush = 0.30f, .fang = 1, .shine = 0.2f };
+
+static pose_t pose_for(int e)
+{
+    pose_t p = REST;
+    switch (e) {
+    case FACE_HAPPY:     p.lowL = p.lowR = 0.40f; p.arc = 0.75f; p.ms = 1; p.mw = 29; p.mo = 12; p.blush = 0.7f; p.browY = -7; break;
+    case FACE_GIGGLING:  p.lidL = p.lidR = p.lowL = p.lowR = 1; p.arc = 0.85f; p.ms = 1; p.mw = 32; p.mo = 25; p.blush = 0.95f; p.browY = -9; break;
+    case FACE_LOVING:    p.eye = 1.08f; p.heart = 1; p.ms = 1; p.mw = 28; p.mo = 9; p.blush = 1; p.browY = -9; p.browA = -0.15f; break;
+    case FACE_SHY:       p.lidL = p.lidR = 0.30f; p.lowL = p.lowR = 0.15f; p.gx = -0.75f; p.gy = 0.55f; p.ms = 0.5f; p.mw = 17; p.blush = 1.25f; p.roll = -0.10f; p.browA = -0.35f; p.brow = 0.8f; p.y = 4; p.pupil = 1.08f; break;
+    case FACE_EXCITED:   p.eye = 1.14f; p.star = 1; p.ms = 1; p.mw = 32; p.mo = 24; p.blush = 0.8f; p.browY = -14; break;
+    case FACE_PROUD:     p.lidL = p.lidR = p.lowL = p.lowR = 1; p.arc = 0.30f; p.ms = 1.1f; p.mw = 30; p.blush = 0.6f; p.y = -8; p.browY = -8; p.browA = 0.12f; break;
+    case FACE_SMUG:      p.lidL = p.lidR = 0.46f; p.lowL = p.lowR = 0.20f; p.arc = 0.1f; p.gx = 0.55f; p.gy = 0.05f; p.ms = 1; p.mw = 26; p.mx = 5; p.browL = 3; p.browR = -12; p.brow = 0.95f; p.roll = 0.05f; break;
+    case FACE_WINKING:   p.lidR = p.lowR = 1; p.arc = 0.75f; p.lowL = 0.12f; p.ms = 1.1f; p.mw = 29; p.mo = 7; p.blush = 0.7f; p.roll = 0.09f; p.browL = -9; p.browR = 3; break;
+    case FACE_SILLY:     p.lidL = p.lowL = 1; p.arc = 0.75f; p.eye = 1.05f; p.ms = 1; p.mw = 27; p.tongue = 1.15f; p.blush = 0.7f; p.roll = -0.12f; p.browR = -12; break;
+    case FACE_YUMMY:     p.lidL = p.lidR = p.lowL = p.lowR = 1; p.arc = 0.6f; p.ms = 1; p.mw = 29; p.tongue = 0.62f; p.mx = 6; p.blush = 0.9f; break;
+    case FACE_SURPRISED: p.eye = 1.17f; p.pupil = 0.74f; p.browY = -20; p.brow = 0.8f; p.ms = 0; p.mw = 15; p.mo = 27; p.mr = 1; p.fang = 0; p.y = -5; p.whisk = -1; break;
+    case FACE_CURIOUS:   p.eye = 1.10f; p.pupil = 1.16f; p.browL = -11; p.browR = 2; p.brow = 0.85f; p.roll = 0.14f; p.mw = 17; p.ms = 0.4f; p.gy = -0.15f; break;
+    case FACE_THINKING:  p.lidL = 0.12f; p.lidR = 0.30f; p.lowL = p.lowR = 0.12f; p.gx = 0.72f; p.gy = -0.85f; p.browL = -9; p.browR = 5; p.brow = 0.9f; p.mw = 13; p.ms = 0.05f; p.mx = -7; p.roll = -0.06f; break;
+    case FACE_CONFUSED:  p.lidL = 0.34f; p.browL = 0; p.browR = -13; p.brow = 0.95f; p.browA = -0.08f; p.mw = 18; p.ms = -0.45f; p.mx = 5; p.roll = 0.12f; p.gx = -0.2f; break;
+    case FACE_DIZZY:     p.eye = 1.05f; p.spiral = 1; p.browA = -0.35f; p.brow = 0.8f; p.mw = 21; p.mo = 13; p.ms = -0.3f; break;
+    case FACE_SLEEPY:    p.lidL = 0.60f; p.lidR = 0.68f; p.lowL = p.lowR = 0.06f; p.gy = 0.45f; p.mw = 17; p.ms = 0.15f; p.browY = 4; p.y = 5; p.roll = 0.05f; break;
+    case FACE_ASLEEP:    p.lidL = p.lidR = 1; p.lowL = p.lowR = 1; p.arc = -0.55f; p.mw = 15; p.ms = 0.35f; p.y = 9; p.roll = 0.09f; p.brow = 0.35f; p.blush = 0.5f; break;
+    case FACE_SAD:       p.lidL = p.lidR = 0.16f; p.slant = -0.95f; p.eye = 1.05f; p.pupil = 1.14f; p.gy = 0.45f; p.browA = -0.62f; p.brow = 1; p.browY = -3; p.mw = 19; p.ms = -1; p.y = 6; p.shine = 1; p.tear = 0.35f; p.whisk = 1; break;
+    case FACE_CRYING:    p.lidL = p.lidR = 0.30f; p.lowL = p.lowR = 0.18f; p.slant = -1.1f; p.pupil = 1.1f; p.browA = -0.75f; p.brow = 1; p.mw = 22; p.mo = 19; p.ms = -1.1f; p.shine = 1; p.tear = 1; p.blush = 0.9f; p.y = 6; p.whisk = 1; break;
+    case FACE_WORRIED:   p.slant = -0.55f; p.eye = 1.06f; p.pupil = 0.84f; p.browA = -0.55f; p.brow = 1; p.browY = -6; p.mw = 19; p.ms = -0.55f; p.shine = 0.7f; p.gx = -0.25f; break;
+    case FACE_GRUMPY:    p.lidL = p.lidR = 0.30f; p.lowL = p.lowR = 0.16f; p.slant = 1.15f; p.pupil = 0.92f; p.browA = 0.62f; p.brow = 1; p.browY = 5; p.mw = 19; p.ms = -0.95f; p.blush = 0.9f; p.whisk = -0.6f; break;
+    case FACE_LISTENING: p.eye = 1.09f; p.pupil = 1.12f; p.browY = -8; p.mw = 20; p.ms = 0.65f; p.roll = 0.07f; p.gy = -0.08f; break;
+    case FACE_YAWNING:   p.lidL = p.lidR = p.lowL = p.lowR = 1; p.arc = 0.35f; p.mw = 24; p.mo = 46; p.mr = 0.85f; p.ms = 0; p.browY = -12; p.browA = -0.2f; p.y = -6; p.tear = 0.3f; break;
+    default: break;
+    }
+    return p;
+}
+
+// ---------------------------------------------------------------- state
+
+typedef struct { uint8_t kind; float x, y, vx, vy, age, life, size, rot, vr; } bit_t;
+enum { B_NONE, B_HEART, B_STAR, B_ZED, B_NOTE, B_TEAR, B_ASK, B_BANG };
+#define MAX_BITS 14
+
+static struct {
+    pose_t now, vel;
+    int expr, coat;
+    float t, since;             // seconds since the start and since the last change
+    float blink, blink_in;      // blink progress and time to the next one
+    float look_in, lookx, looky;
+    float talk, shape, talk_s, shape_s;   // loudness and mouth shape of the voice
+    float speak;                          // 1 while it speaks, and through short pauses
+    float hear, hear_s;                   // loudness of the person talking
+    float fx, fy; int follow;             // finger or face to follow
+    float pet, poke, bit_in;
+    bit_t bits[MAX_BITS];
+} S;
+
+static void add_bit(int kind, float x, float y, float vx, float vy, float life, float size, float vr)
+{
+    for (int i = 0; i < MAX_BITS; i++) {
+        if (S.bits[i].kind) continue;
+        S.bits[i] = (bit_t){ (uint8_t)kind, x, y, vx, vy, 0, life, size, rnd2(-0.25f, 0.25f), vr };
+        return;
+    }
+}
+
+void face_init(uint32_t seed)
+{
+    rng = seed | 1;
+    int coat = S.coat;
+    __builtin_memset(&S, 0, sizeof S);
+    S.coat = coat;
+    S.now = pose_for(FACE_NEUTRAL);
+    S.blink_in = 1.2f;
+    S.look_in = 1.5f;
+}
+void face_expression(int e)
+{
+    if (e < 0 || e >= FACE_EXPRESSIONS || e == S.expr) return;
+    int was = S.expr;
+    S.expr = e;
+    S.since = 0;
+    S.bit_in = 0.15f;
+    // A quick blink hides the swap between eye pictures, as in hand-drawn animation.
+    if (e == FACE_LOVING || e == FACE_EXCITED || e == FACE_DIZZY || was == FACE_LOVING || was == FACE_EXCITED || was == FACE_DIZZY) S.blink = 0.001f;
+    if (e == FACE_SURPRISED) { S.vel.y = -150; S.vel.squash = 1.2f; add_bit(B_BANG, 292, 92, 0, -8, 0.9f, 15, 0); }
+    if (e == FACE_CURIOUS || e == FACE_CONFUSED) add_bit(B_ASK, 292, 88, 0, -9, 1.5f, 15, 0);
+    if (e == FACE_EXCITED || e == FACE_HAPPY || e == FACE_GIGGLING) S.vel.squash = -0.9f;
+}
+int face_current(void) { return S.expr; }
+void face_coat(int c) { if (c >= 0 && c < FACE_COATS) S.coat = c; }
+void face_talk(float level, float shape) { S.talk = clamp_(level, 0, 1); S.shape = clamp_(shape, 0, 1); }
+void face_hear(float level) { S.hear = clamp_(level, 0, 1); }
+void face_look(float x, float y, int on) { S.fx = clamp_(x, -1, 1); S.fy = clamp_(y, -1, 1); S.follow = on; }
+void face_pet(float amount) { S.pet = min_(S.pet + amount, 1.6f); }
+void face_poke(void) { S.poke = 1; S.vel.squash = 1.9f; S.vel.y = 40; }
+
+// ---------------------------------------------------------------- movement
+
+static void spring(float *x, float *vel, float target, float w, float z, float dt)
+{
+    *vel += (w * w * (target - *x) - 2 * z * w * *vel) * dt;
+    *x += *vel * dt;
+}
+
+void face_step(float dt)
+{
+    dt = clamp_(dt, 0, 0.1f);
+    S.t += dt;
+    S.since += dt;
+    float t = S.t;
+    int petted = S.pet > 0.45f, e = petted ? FACE_PROUD : S.expr;
+    pose_t p = pose_for(e);
+
+    S.pet = max_(0, S.pet - dt * 0.55f);
+    S.poke = max_(0, S.poke - dt * 2.4f);
+    S.talk_s += (S.talk - S.talk_s) * min_(1, dt * 26);
+    S.shape_s += (S.shape - S.shape_s) * min_(1, dt * 18);
+    S.hear_s += (S.hear - S.hear_s) * min_(1, dt * 12);
+    S.speak = S.talk > 0.02f ? 2.6f : max_(0, S.speak - dt * 1.6f);
+
+    // Eyes never stay still: small glances, or following a finger.
+    S.look_in -= dt;
+    if (S.look_in < 0) {
+        int calm = e == FACE_NEUTRAL || e == FACE_CURIOUS;
+        S.look_in = rnd2(0.7f, calm ? 2.8f : 2.0f);
+        float r = calm && rnd() < 0.4f ? 0.75f : 0.13f;
+        S.lookx = rnd2(-r, r); S.looky = rnd2(-r, r) * 0.6f;
+    }
+    if (S.follow) { p.gx = S.fx; p.gy = S.fy; p.roll += S.fx * 0.05f; p.x += S.fx * 7; p.y += S.fy * 5; }
+    else { p.gx = clamp_(p.gx + S.lookx, -1, 1); p.gy = clamp_(p.gy + S.looky, -1, 1); p.x += p.gx * 5; p.y += p.gy * 3; }
+
+    // Breathing, slower and deeper when asleep.
+    float slow = e == FACE_ASLEEP ? 1.5f : e == FACE_SLEEPY ? 1.9f : 2.5f, deep = e == FACE_ASLEEP ? 2.6f : 1.3f;
+    p.y += sin_(t * slow) * deep;
+    p.squash += sin_(t * slow + 0.6f) * 0.006f * deep;
+
+    switch (e) {
+    case FACE_GIGGLING:  p.y += fabs_(sin_(t * 13)) * -7; p.roll += sin_(t * 6.5f) * 0.045f; p.mo += sin_(t * 26) * 4; break;
+    case FACE_LOVING:    p.eye += sin_(t * 7.5f) * 0.05f; p.roll += sin_(t * 2.2f) * 0.05f; break;
+    case FACE_EXCITED:   p.y += fabs_(sin_(t * 8)) * -8; p.roll += sin_(t * 4) * 0.03f; break;
+    case FACE_PROUD:     if (petted) { p.y = 3 + sin_(t * 2.5f) * 2; p.roll = sin_(t * 3.1f) * 0.06f; p.arc = 0.55f; p.blush = 1; p.x += sin_(t * 62) * 0.7f; } break;
+    case FACE_YUMMY:     p.mx = sin_(t * 4.2f) * 13; p.roll += sin_(t * 4.2f) * 0.03f; break;
+    case FACE_SILLY:     p.tongue += sin_(t * 9) * 0.14f; break;
+    case FACE_DIZZY:     p.roll += sin_(t * 3.4f) * 0.13f; p.x += cos_(t * 3.4f) * 8; p.ms += sin_(t * 5) * 0.3f; break;
+    case FACE_SLEEPY: {  // nods off, then catches itself
+        float n = S.since * 0.24f; n -= (float)(int)n;
+        float d = n < 0.8f ? smooth_(n / 0.8f) : 1 - smooth_((n - 0.8f) / 0.07f);
+        p.y += d * 13; p.lidL += d * 0.36f; p.lidR += d * 0.32f; p.roll += d * 0.06f; break; }
+    case FACE_CRYING:    p.y += sin_(t * 15) * 1.6f; p.mo += sin_(t * 15) * 3; break;
+    case FACE_SAD:       p.mx += sin_(t * 19) * 0.8f; break;
+    case FACE_WORRIED:   p.x += sin_(t * 40) * 0.8f; p.gx += sin_(t * 2.6f) * 0.5f; break;
+    case FACE_GRUMPY:    p.y += S.since < 0.5f ? 5 : 0; break;
+    case FACE_LISTENING: p.y -= S.hear_s * 5; p.pupil += S.hear_s * 0.10f; p.roll += sin_(t * 1.1f) * 0.03f; break;
+    case FACE_THINKING:  p.gx += sin_(t * 0.9f) * 0.25f; break;
+    case FACE_YAWNING:   if (S.since > 1.7f) { p.mo = 3; p.mr = 0; p.lidL = p.lidR = 0.5f; } break;
+    default: break;
+    }
+
+    // Lip sync: loudness opens the mouth, brightness of the sound widens or rounds it.
+    // Between words the mouth closes, even if the feeling comes with an open smile.
+    float speak = min_(1, S.speak);
+    if (speak > 0) {
+        float a = S.talk_s, wide = S.shape_s - 0.5f;
+        p.mo = mix_(p.mo, a * (p.mr > 0.5f ? 28 : 32), speak);
+        p.mw = p.mw * mix_(1, 0.92f, speak) + (wide * 12 - 2) * a;
+        p.mr = clamp_(mix_(p.mr, 0, speak * 0.6f) + max_(0, -wide) * 1.6f * a, 0, 1);
+        p.ms *= 1 - 0.2f * speak;
+        p.tongue *= 1 - 0.8f * speak;
+        p.y -= a * 3.4f;
+        p.browY -= a * 5;
+        p.roll += sin_(t * 2.3f) * 0.03f * a;
+    }
+    if (S.poke > 0) { p.lidL = p.lidR = p.lowL = p.lowR = 1; p.arc = 0.2f; p.browA = -0.3f; p.browY = 6; }
+
+    // Blinks, sometimes two in a row. Squinting and closed eyes don't need them.
+    if (S.blink > 0) {
+        S.blink += dt;
+        if (S.blink > 0.27f) S.blink = 0;
+    } else if ((S.blink_in -= dt) < 0) {
+        S.blink = 0.001f;
+        S.blink_in = rnd() < 0.18f ? 0.30f : rnd2(1.8f, 5.2f);
+    }
+
+    static const uint8_t group[NPARAM] = { 0,0,0,0,0,0, 1,1, 2,2, 3,3,3,3,3, 4,4,4,4,4,4,4, 5,5,5, 6,6,6,7, 8,8,8, 6 };
+    static const float freq[9] = { 24, 17, 34, 17, 26, 7, 11, 19, 20 }, damp[9] = { 0.85f, 0.55f, 0.95f, 0.55f, 0.72f, 1, 0.55f, 0.32f, 0.62f };
+    float *x = (float *)&S.now, *vel = (float *)&S.vel; const float *to = (const float *)&p;
+    int n = (int)(dt * 240) + 1;
+    for (int k = 0; k < n; k++)
+        for (int i = 0; i < NPARAM; i++) spring(&x[i], &vel[i], to[i], freq[group[i]], damp[group[i]], dt / n);
+
+    // Hearts, stars, tears and other small things that float off.
+    S.bit_in -= dt;
+    if (S.bit_in < 0) {
+        float side = rnd() < 0.5f ? -1 : 1;
+        S.bit_in = 0.5f;
+        if (petted) { add_bit(B_HEART, 180 + side * rnd2(70, 120), 110, side * 6, -34, 1.5f, rnd2(9, 14), 0); S.bit_in = 0.42f; }
+        else switch (e) {
+        case FACE_LOVING:  add_bit(B_HEART, 180 + side * rnd2(60, 128), rnd2(100, 150), side * 8, -38, 1.7f, rnd2(9, 17), side * 0.3f); S.bit_in = 0.34f; break;
+        case FACE_EXCITED: add_bit(B_STAR, 180 + side * rnd2(80, 140), rnd2(60, 240), side * 14, -14, 0.9f, rnd2(9, 17), side * 1.6f); S.bit_in = 0.2f; break;
+        case FACE_PROUD:   add_bit(B_STAR, 180 + side * rnd2(95, 135), rnd2(70, 130), 0, -8, 1.0f, rnd2(10, 16), 0.8f); S.bit_in = 0.6f; break;
+        case FACE_HAPPY:   if (S.since < 2.5f) add_bit(B_NOTE, 180 + side * rnd2(95, 125), 120, side * 9, -32, 1.6f, 13, side * 0.3f); S.bit_in = 0.75f; break;
+        case FACE_ASLEEP:  add_bit(B_ZED, 246, 104, 15, -25, 2.8f, 9, 0.12f); S.bit_in = 1.2f; break;
+        case FACE_CRYING:  add_bit(B_TEAR, 180 + side * 84, 206, side * 7, 30, 0.95f, 8, 0); S.bit_in = 0.24f; break;
+        default: break;
+        }
+    }
+    for (int i = 0; i < MAX_BITS; i++) {
+        bit_t *b = &S.bits[i];
+        if (!b->kind) continue;
+        b->age += dt;
+        if (b->age > b->life) { b->kind = B_NONE; continue; }
+        if (b->kind == B_TEAR) b->vy += 190 * dt;
+        if (b->kind == B_ZED) b->size += 6 * dt;
+        b->x += (b->vx + (b->kind == B_HEART || b->kind == B_ZED ? sin_(t * 3 + i) * 12 : 0)) * dt;
+        b->y += b->vy * dt;
+        b->rot += b->vr * dt;
+    }
+}
+
+// ---------------------------------------------------------------- drawing the face
+
+static float blink_now(void)
+{
+    if (S.blink <= 0) return 0;
+    float b = S.blink;
+    return b < 0.08f ? smooth_(b / 0.08f) : b < 0.12f ? 1 : 1 - smooth_((b - 0.12f) / 0.15f);
+}
+
+static void lids(float a, float h, float side, float lid, float low, float grow)
+{
+    const pose_t *p = &S.now;
+    enum { N = 15 };
+    float top[N], bot[N];
+    for (int i = 0; i < N; i++) {
+        float u = -1.25f + 2.5f * i / (N - 1), tilt = p->slant * -u * side * h * 0.30f;
+        float shut = h * (0.18f + p->arc * (u * u - 0.55f) * 0.62f);
+        float open = 1 - lid, cheek = low * (1 - low) * 1.6f * (1 - u * u * 0.8f) * h * max_(0, p->arc);
+        top[i] = mix_(-h * 1.14f, shut + tilt * 0.4f, lid) + (tilt + h * 0.26f * min_(1, fabs_(p->slant))) * open;
+        bot[i] = mix_(h * 1.14f, shut + tilt * 0.4f, low) - cheek;
+        if (top[i] > bot[i]) top[i] = bot[i] = (top[i] + bot[i]) * 0.5f;
+    }
+    for (int i = 0; i < N; i++) v(a * (-1.25f + 2.5f * i / (N - 1)), top[i] - grow);
+    for (int i = N - 1; i >= 0; i--) v(a * (-1.25f + 2.5f * i / (N - 1)), bot[i] + grow * 0.75f);
+}
+
+#define EX 69
+#define EY 168
+static void eye(int side, const coat_t *c)
+{
+    const pose_t *p = &S.now;
+    float b = blink_now(), yaw = p->gx * 0.05f;
+    float lid = clamp_(side < 0 ? p->lidL : p->lidR, 0, 1), low = clamp_(side < 0 ? p->lowL : p->lowR, 0, 1);
+    lid = max_(lid, b); low = max_(low, b);
+    float a = 48 * p->eye * (1 - side * yaw), h = 57 * p->eye;
+    mat_t keep = M;
+    m_move(180 + side * EX, EY);
+    m_turn(side * 0.05f);
+
+    // Eyelid, then a dark liner that also becomes the line of a closed eye.
+    begin(); oval(0, 0, a + 3, h + 3, 0.05f, 40); end(c->edge, 0.13f * smooth_(max_(lid, low * 0.6f) * 2), 0);
+    begin(); oval(0, -1.8f, a + 4.6f, h + 5.4f, 0.05f, 40); shape_t *s = end(0, 1, 1); s->op = MASK_SET;
+    begin(); lids(a, h, side, lid, low, 5.4f); s = end(0, 1, 1); s->op = MASK_MUL;
+    begin(); oval(0, -1.8f, a + 4.6f, h + 5.4f, 0.05f, 40); end(c->liner, 1, 1);
+    for (int i = 0; i < 2; i++) {
+        float u = 0.80f + i * 0.13f, shut = 0.18f + p->arc * (u * u - 0.55f) * 0.62f, y = mix_(-sqrt_(1 - u * u) * 1.02f, shut, lid) * h, x = side * u * a;
+        float lift = mix_(1, p->arc > 0 ? 0.5f : -0.5f, lid);
+        pt l[3] = { { x, y }, { x + side * 7, y - (4 - i) * lift }, { x + side * 12, y - (10 - i * 4) * lift } };
+        begin(); stroke(l, 3, 6, 4.4f, 1.6f); end(c->liner, 1, 0);
+    }
+
+    begin(); oval(0, 0, a, h, 0.05f, 40); s = end(0, 1, 2); s->op = MASK_SET;
+    begin(); lids(a, h, side, lid, low, 0); s = end(0, 1, 2); s->op = MASK_MUL;
+    begin(); oval(0, 0, a, h, 0.05f, 40); s = end(c->white1, 1, 2); vertical(s, c->white, -h, h * 0.2f);
+
+    float pic = clamp_(max_(p->heart, max_(p->star, p->spiral)), 0, 1);
+    float ix = p->gx * 11 - side * 3, iy = p->gy * 12 + 2, r = 41 * p->eye * (1 - pic * 0.999f), wob = p->shine * sin_(S.t * 9 + side) * 1.6f;
+    if (r > 2) {
+        begin(); oval(ix, iy, r, r * 1.10f, 0, 36); end(c->pupil, 1, 2);
+        begin(); oval(ix, iy, r - 3.2f, r * 1.10f - 3.2f, 0, 36); s = end(c->iris0, 1, 2); vertical(s, c->iris1, iy - r * 0.75f, iy + r * 0.95f);
+        begin(); oval(ix, iy + r * 0.62f, r * 0.66f, r * 0.42f, 0, 24); s = end(c->glow, 0.85f, 2); radial(s, c->glow, 0, ix, iy + r * 0.70f, r * 0.66f, r * 0.42f);
+        float q = clamp_(p->pupil, 0.4f, 1.5f) * r * 0.53f;
+        begin(); oval(ix, iy - 1, q, q * 1.16f, 0, 30); end(c->pupil, 1, 2);
+        float hx = ix - r * 0.34f - p->gx * 3, hy = iy - r * 0.42f - p->gy * 3;
+        begin(); oval(hx, hy + wob, r * 0.30f, r * 0.34f, 0, 24); end(0xFFFFFF, 0.97f, 2);
+        begin(); oval(ix + r * 0.40f, iy + r * 0.40f - wob, r * 0.13f, r * 0.14f, 0, 16); end(0xFFFFFF, 0.92f, 2);
+        begin(); oval(ix + r * 0.10f, iy + r * 0.68f, r * 0.07f, r * 0.07f, 0, 12); end(0xFFFFFF, 0.8f, 2);
+        if (p->shine > 0.4f) { begin(); oval(ix - r * 0.42f, iy + r * 0.42f + wob, r * 0.15f, r * 0.11f, 0, 14); end(0xFFFFFF, 0.85f * p->shine, 2); }
+    }
+    if (p->heart > 0.05f) {
+        float k = 36 * p->eye * p->heart;
+        begin(); heart(0, 4, k + 3); end(0xB3123F, 1, 2);
+        begin(); heart(0, 4, k); s = end(0xFF6B93, 1, 2); vertical(s, 0xF0245C, -k * 0.7f, k);
+        begin(); oval(-k * 0.45f, -k * 0.28f, k * 0.20f, k * 0.24f, 0, 16); end(0xFFFFFF, 0.95f, 2);
+        begin(); oval(k * 0.50f, -k * 0.02f, k * 0.09f, k * 0.10f, 0, 12); end(0xFFFFFF, 0.8f, 2);
+    }
+    if (p->star > 0.05f) {
+        float k = 44 * p->eye * p->star, turn = sin_(S.t * 3 + side) * 0.14f;
+        begin(); oval(0, 2, k * 0.98f, k * 1.06f, 0, 36); s = end(c->iris0, 1, 2); vertical(s, c->iris1, -k, k);
+        begin(); star(0, 2, k * 0.98f, 0.52f, 5, turn); end(0xE88A00, 1, 2);
+        begin(); star(0, 2, k * 0.84f, 0.53f, 5, turn); s = end(0xFFF7B8, 1, 2); vertical(s, 0xFFC526, -k * 0.6f, k * 0.7f);
+        begin(); oval(-k * 0.40f, -k * 0.46f, k * 0.15f, k * 0.17f, 0, 14); end(0xFFFFFF, 0.95f, 2);
+    }
+    if (p->spiral > 0.05f) {
+        pt line[36];
+        for (int i = 0; i < 36; i++) {
+            float q = i / 35.0f, g = q * 4.6f * PI - S.t * 7 * side, d = 3 + q * 36 * p->eye * p->spiral;
+            line[i] = (pt){ cos_(g) * d, 2 + sin_(g) * d };
+        }
+        begin(); stroke(line, 36, 5, 6, 5); end(c->liner, 1, 2);
+    }
+    if (p->tear > 0.03f) {  // water gathering at the lower lid
+        float ty = h * (1.08f - p->tear * 0.34f) + sin_(S.t * 4 + side) * 1.2f;
+        begin(); oval(0, ty + h * 0.32f, a * 1.05f, h * 0.36f, 0, 28); end(0x9FDDFF, 0.72f, 2);
+        begin(); oval(-a * 0.25f, ty + h * 0.05f, a * 0.24f, h * 0.05f, 0, 14); end(0xFFFFFF, 0.9f, 2);
+    }
+    M = keep;
+
+    // Brow
+    float up = p->browY + (side < 0 ? p->browL : p->browR) - (p->eye - 1) * 40;
+    float bx = 180 + side * (EX + 1), by = EY - 75 + up;
+    pt q[9];
+    for (int i = 0; i < 9; i++) {
+        float u = -1 + i / 4.0f;
+        q[i] = (pt){ bx + u * 21, by + u * u * 5 + -u * side * p->browA * 15 };
+    }
+    begin(); stroke(q, 9, side < 0 ? 4 : 8, 8, side < 0 ? 8 : 4); end(c->stripe, clamp_(p->brow, 0, 1), 0);
+}
+
+static float mouth_top(float u, float open)
+{
+    const pose_t *p = &S.now;
+    float w = fabs_(u), smile = p->ms;
+    float cat = 7.5f * sin_(PI * w) * (smile > 0 ? 1 : 1 + smile * 0.75f) - smile * 9 * u * u;
+    float round = -open * 0.5f * sqrt_(1 - min_(1, u * u)) + open * 0.36f;
+    return mix_(cat, round, clamp_(p->mr, 0, 1));
+}
+
+static void mouth(const coat_t *c)
+{
+    const pose_t *p = &S.now;
+    float w = max_(p->mw, 6), open = max_(p->mo, 0), cy = 238, big = 1.28f;
+    enum { N = 21 };
+    pt top[N], bot[N];
+    mat_t keep = M;
+    m_move(180 + p->mx, cy); m_scale(big, big);
+    for (int i = 0; i < N; i++) {
+        float u = -1 + 2.0f * i / (N - 1), g = 1 - min_(1, u * u * 1.25f);
+        float cat = mouth_top(u, open), half = sqrt_(1 - min_(1, u * u));
+        top[i] = (pt){ u * w, cat };
+        bot[i] = (pt){ u * w, mix_(cat + open * (sqrt_(g) * 0.55f + g * 0.45f), open * 0.5f * half + open * 0.36f, clamp_(p->mr, 0, 1)) };
+    }
+    if (p->tongue > 0.05f) {  // sticking out
+        float l = 21 * p->tongue, tw = 10.5f;
+        begin();
+        curve((pt){ -tw, 4 }, (pt){ -tw - 1, l * 0.8f }, (pt){ -tw, l + 7 }, (pt){ 0, l + 8 }, 8);
+        curve((pt){ 0, l + 8 }, (pt){ tw, l + 7 }, (pt){ tw + 1, l * 0.8f }, (pt){ tw, 4 }, 8);
+        v(tw, 1); v(-tw, 1);
+        shape_t *s = end(0xE8506F, 1, 0); vertical(s, 0xFF8FA3, 2, l + 8);
+        pt m[4] = { { 0, 5 }, { 0, 5 + l * 0.25f }, { 0, 5 + l * 0.4f }, { 0, 5 + l * 0.55f } };
+        begin(); stroke(m, 4, 2.4f, 2.2f, 1.6f); end(0xC23A5A, 0.7f, 0);
+    }
+    if (open > 1.2f) {
+        begin(); for (int i = 0; i < N; i++) v(top[i].x, top[i].y);
+        for (int i = N - 1; i >= 0; i--) v(bot[i].x, bot[i].y);
+        shape_t *s = end(0, 1, 3); s->op = MASK_SET;
+        begin(); oval(0, open * 0.4f, w + 8, open + 14, 0, 28); s = end(0x5B0F26, 1, 3); vertical(s, 0x8E1D3A, 0, open);
+        float ty = open * (p->mr > 0.5f ? 0.98f : 1.10f);
+        begin(); oval(0, ty, w * 0.64f, open * 0.48f, 0, 24); s = end(0xFF93A6, 1, 3); vertical(s, 0xF0607E, ty - open * 0.45f, ty + open * 0.2f);
+        if (p->fang > 0.3f && open > 7) {
+            float k = min_(7, open * 0.36f);
+            for (int d = -1; d <= 1; d += 2) {
+                float x = d * w * 0.48f, y = mouth_top(0.48f, open) - 1;
+                begin(); curve((pt){ x - 4, y }, (pt){ x - 3, y + k * 0.7f }, (pt){ x - 1, y + k }, (pt){ x, y + k + 0.5f }, 4);
+                curve((pt){ x, y + k + 0.5f }, (pt){ x + 1, y + k }, (pt){ x + 3, y + k * 0.7f }, (pt){ x + 4, y }, 4); v(x + 4, y);
+                end(0xFFFFFF, 1, 3);
+            }
+        }
+        begin(); stroke(bot, N, 3, 3.4f, 3); end(c->line, 1, 0);
+    }
+    begin(); stroke(top, N, 4.2f, 4.2f, 4.2f); end(c->line, 1, 0);
+    M = keep;
+
+    // Nose, and the short line under it
+    float ny = 217 + min_(0, -open * 0.05f);
+    pt l[2] = { { 180, ny + 6 }, { 180 + p->mx * 0.8f, cy + mouth_top(0, open) * big } };
+    if (p->mr < 0.6f) { begin(); stroke(l, 2, 3.4f, 3.4f, 3.4f); end(c->line, 1 - p->mr, 0); }
+    m_move(180, ny); m_scale(1.18f, 1.18f); m_move(-180, -ny);
+    begin();
+    curve((pt){ 180, ny + 9 }, (pt){ 174, ny + 9 }, (pt){ 165, ny - 1 }, (pt){ 168, ny - 5 }, 7);
+    curve((pt){ 168, ny - 5 }, (pt){ 171, ny - 9 }, (pt){ 189, ny - 9 }, (pt){ 192, ny - 5 }, 8);
+    curve((pt){ 192, ny - 5 }, (pt){ 195, ny - 1 }, (pt){ 186, ny + 9 }, (pt){ 180, ny + 9 }, 7);
+    shape_t *s = end(c->nose, 1, 0); vertical(s, c->nose1, ny - 6, ny + 9);
+    begin(); oval(175, ny - 3.6f, 4.2f, 2.2f, 0, 12); end(0xFFFFFF, 0.75f, 0);
+    M = keep;
+}
+
+static void small_things(const coat_t *c)
+{
+    for (int i = 0; i < MAX_BITS; i++) {
+        const bit_t *b = &S.bits[i];
+        if (!b->kind) continue;
+        float q = b->age / b->life, a = min_(1, q * 7) * min_(1, (1 - q) * 3.2f), r = b->size * (0.55f + 0.45f * smooth_(q * 6));
+        mat_t keep = M;
+        m_reset(); m_move(b->x, b->y); m_turn(b->rot);
+        shape_t *s;
+        switch (b->kind) {
+        case B_HEART: begin(); heart(0, 0, r); s = end(0xFF7FA0, a, 0); vertical(s, 0xF2326A, -r, r); begin(); oval(-r * 0.42f, -r * 0.32f, r * 0.17f, r * 0.2f, 0, 10); end(0xFFFFFF, a * 0.9f, 0); break;
+        case B_STAR:  begin(); star(0, 0, r, 0.30f, 4, 0); end(c->spark, a, 0); begin(); star(0, 0, r * 0.55f, 0.38f, 4, 0); end(0xFFFFFF, a, 0); break;
+        case B_ZED: { pt z[13]; for (int k = 0; k < 4; k++) { float f = k / 4.0f; z[k] = (pt){ mix_(-r, r, f) * 0.6f, -r * 0.6f }; z[k + 4] = (pt){ mix_(r, -r, f) * 0.6f, mix_(-r, r, f) * 0.6f }; z[k + 8] = (pt){ mix_(-r, r, f) * 0.6f, r * 0.6f }; }
+            z[12] = (pt){ r * 0.6f, r * 0.6f }; begin(); stroke(z, 13, r * 0.30f, r * 0.30f, r * 0.30f); end(c->chalk, a, 0); break; }
+        case B_NOTE: { pt n[5] = { { r * 0.28f, r * 0.55f }, { r * 0.28f, -r * 0.1f }, { r * 0.28f, -r * 0.8f }, { r * 0.6f, -r * 0.62f }, { r * 0.85f, -r * 0.2f } };
+            begin(); oval(0, r * 0.6f, r * 0.36f, r * 0.28f, 0, 14); end(c->chalk, a, 0); begin(); stroke(n, 5, r * 0.18f, r * 0.2f, r * 0.12f); end(c->chalk, a, 0); break; }
+        case B_TEAR:  begin(); drop(0, 0, r); s = end(0xD8F4FF, a, 0); vertical(s, 0x54B7F5, -r, r); begin(); oval(-r * 0.32f, r * 0.12f, r * 0.2f, r * 0.3f, 0, 10); end(0xFFFFFF, a, 0); break;
+        case B_ASK: { pt k[12]; for (int j = 0; j < 10; j++) { float g = -PI + j / 9.0f * PI * 1.35f; k[j] = (pt){ cos_(g) * r * 0.5f, -r * 0.5f + sin_(g) * r * 0.5f }; } k[10] = (pt){ 0, r * 0.12f }; k[11] = (pt){ 0, r * 0.38f };
+            begin(); stroke(k, 12, r * 0.26f, r * 0.28f, r * 0.26f); end(c->chalk, a, 0); begin(); oval(0, r * 0.86f, r * 0.17f, r * 0.17f, 0, 12); end(c->chalk, a, 0); break; }
+        case B_BANG:  { pt k[2] = { { 0, -r }, { 0, r * 0.3f } }; begin(); stroke(k, 2, r * 0.42f, r * 0.34f, r * 0.24f); end(c->chalk, a, 0); begin(); oval(0, r * 0.86f, r * 0.18f, r * 0.18f, 0, 12); end(c->chalk, a, 0); break; }
+        default: break;
+        }
+        M = keep;
+    }
+}
+
+static void build(void)
+{
+    const coat_t *c = &coats[S.coat];
+    const pose_t *p = &S.now;
+    npts = nshapes = 0;
+    m_reset();
+    m_move(180, 200); m_turn(p->roll); m_scale(1 + p->squash * 0.6f, 1 - p->squash); m_move(-180 + p->x, -200 + p->y);
+    mat_t head = M;
+
+    // Fur: a pale muzzle, forehead stripes and cheek stripes, which move a little less than the eyes.
+    m_move(-p->x * 0.25f, -p->y * 0.25f);
+    begin(); oval(180, 268, 114, 82, 0.02f, 44); shape_t *s = end(c->muzzle, c->muzzle_a, 0); radial(s, c->muzzle, 0, 180, 268, 114, 82);
+    begin(); oval(180, 158, 26, 92, 0, 32); s = end(c->muzzle, c->muzzle_a * 0.45f, 0); radial(s, c->muzzle, 0, 180, 158, 26, 92);
+    static const float mark[7][5] = { { 180, 18, 180, 74, 13 }, { 150, 24, 157, 66, 11 }, { 210, 24, 203, 66, 11 },
+        { 14, 172, 50, 180, 10 }, { 20, 206, 52, 205, 9 }, { 346, 172, 310, 180, 10 }, { 340, 206, 308, 205, 9 } };
+    for (int i = 0; i < 7; i++) {
+        const float *k = mark[i];
+        pt l[3] = { { k[0], k[1] }, { (k[0] + k[2]) / 2, (k[1] + k[3]) / 2 }, { k[2], k[3] } };
+        begin(); stroke(l, 3, k[4], k[4] * 0.86f, 3); end(c->stripe, c->stripe_a, 0);
+    }
+    M = head;
+
+    // Blush
+    for (int d = -1; d <= 1; d += 2) {
+        float bx = 180 + d * 111, by = 232, k = clamp_(p->blush, 0, 1.3f);
+        begin(); oval(bx, by, 40, 26, 0, 30); s = end(c->blush, min_(1, k * 0.72f), 0); radial(s, c->blush, 0, bx, by, 40, 26);
+        float dash = clamp_((k - 0.8f) * 3, 0, 1);
+        for (int j = -1; j <= 1 && dash > 0; j++) {
+            pt l[2] = { { bx + j * 11 + 3, by - 6 }, { bx + j * 11 - 3, by + 6 } };
+            begin(); stroke(l, 2, 3, 3, 3); end(c->nose1, dash * 0.75f, 0);
+        }
+    }
+    // Whiskers
+    for (int i = 0; i < 4; i++) {
+        float d = i & 1 ? 1 : -1, r = i >> 1, sway = sin_(S.t * 1.7f + i) * 1.2f + p->whisk * (4 + r * 3);
+        pt l[5];
+        for (int j = 0; j < 5; j++) {
+            float u = j / 4.0f;
+            l[j] = (pt){ 180 + d * (86 + u * 70), 243 + r * 14 + u * u * (r * 12 - 9 + sway) - u * (6 - r * 6) };
+        }
+        begin(); stroke(l, 5, 3, 2.4f, 1); end(c->whisker, 0.9f, 0);
+    }
+    mouth(c);
+    eye(-1, c);
+    eye(1, c);
+
+    if (S.expr == FACE_THINKING) {
+        for (int i = 0; i < 3; i++) {
+            float k = max_(0, sin_(S.t * 4.5f - i * 0.9f));
+            m_reset();
+            begin(); oval(248 + i * 19, 74 + i * 10 - k * 6, 5 + k * 1.6f, 5 + k * 1.6f, 0, 16); end(c->chalk, 0.55f + 0.45f * k, 0);
+        }
+    }
+    if (S.expr == FACE_WORRIED || S.expr == FACE_CONFUSED) {
+        m_reset();
+        float k = S.since * 0.6f; k -= (float)(int)k;
+        begin(); drop(300, 104 + k * 24, 9); s = end(0xE4F8FF, min_(1, (1 - k) * 3) * min_(1, k * 8), 0); vertical(s, 0x67C0F7, 90 + k * 24, 116 + k * 24);
+    }
+    if (S.expr == FACE_GRUMPY) {
+        m_reset(); m_move(292, 88); float z = 1 + sin_(S.t * 6) * 0.08f; m_scale(z, z);
+        for (int i = 0; i < 4; i++) {
+            m_turn(PI / 2);
+            begin(); pt l[5]; for (int j = 0; j < 5; j++) { float u = j / 4.0f; l[j] = (pt){ 4 + (1 - u) * (1 - u) * 13, 4 + u * u * 13 }; }
+            stroke(l, 5, 4.5f, 5, 4.5f); end(0xE5203A, 1, 0);
+        }
+    }
+    small_things(c);
+
+    // A ring at the rim shows that it is listening.
+    if (S.expr == FACE_LISTENING) {
+        m_reset();
+        float k = 3 + S.hear_s * 10 + sin_(S.t * 3) * 0.8f;
+        begin(); oval(180, 180, 181, 181, 0, 72); v(361, 180);
+        for (int i = 72; i >= 0; i--) { float g = 2 * PI * i / 72; v(180 + cos_(g) * (178 - k), 180 + sin_(g) * (178 - k)); }
+        end(c->glow, 0.9f, 0);
+    }
+}
+
+// ---------------------------------------------------------------- turning shapes into pixels
+
+// Each drawing thread needs its own working rows, so two cores can draw different parts of a frame.
+typedef struct {
+    int16_t add[W + 4];
+    uint32_t row[W];
+    uint8_t cov[W + 4], mask[4][W + 4];
+    int lo[4], hi[4], in[4], out[4];  // masks: range in use, and the part of it that is fully covered
+} work_t;
+static work_t works[FACE_THREADS];
+
+typedef struct { float x, y, slope, y0, y1; int dir; } edge_t;
+
+// How much of each pixel in row y the shape covers, 0 to 255, from *x0 to *x1.
+// From *s0 to *s1 every pixel is fully covered.
+static void coverage(work_t *w, const shape_t *s, int y, uint8_t *out, int *x0, int *x1, int *s0, int *s1)
+{
+    enum { MAX_EDGES = 48 };
+    edge_t e[MAX_EDGES];
+    const pt *p = &pts[s->first];
+    int n = s->count, m = 0, lo = W, hi = -1, full0 = 0, full1 = W - 1;
+    const float top = y + 0.5f / SUB, bottom = y + (SUB - 0.5f) / SUB;
+    int16_t *add = w->add;
+
+    pt a = p[n - 1];
+    for (int i = 0; i < n; i++) {
+        pt b = p[i];
+        // An edge matters if one of the row's sub-rows lies between its ends.
+        if (!((a.y <= top && b.y <= top) || (a.y > bottom && b.y > bottom)) && a.y != b.y && m < MAX_EDGES) {
+            int down = b.y > a.y;
+            edge_t *q = &e[m++];
+            q->y0 = down ? a.y : b.y; q->y1 = down ? b.y : a.y;
+            q->slope = (b.x - a.x) / (b.y - a.y);
+            q->x = a.x; q->y = a.y;
+            q->dir = down ? 1 : -1;
+        }
+        a = b;
+    }
+    for (int k = 0; k < SUB; k++) {
+        float sy = y + (k + 0.5f) / SUB, xs[24];
+        int8_t dir[24];
+        int c = 0;
+        for (int i = 0; i < m && c < 24; i++) {
+            if (e[i].y0 > sy || e[i].y1 <= sy) continue;
+            float x = e[i].x + (sy - e[i].y) * e[i].slope;
+            int q = c++;
+            while (q > 0 && xs[q - 1] > x) { xs[q] = xs[q - 1]; dir[q] = dir[q - 1]; q--; }
+            xs[q] = x; dir[q] = (int8_t)e[i].dir;
+        }
+        int runs = 0;
+        for (int i = 0, wind = 0; i + 1 < c; i++) {
+            wind += dir[i];
+            if (!wind) continue;
+            float l = clamp_(xs[i], 0, W), r = clamp_(xs[i + 1], 0, W);
+            if (r <= l) continue;
+            int fl = (int)(l * 64), fr = (int)(r * 64), il = fl >> 6, ir = fr >> 6;
+            fl &= 63; fr &= 63;
+            add[il] += (int16_t)(64 - fl); add[il + 1] += (int16_t)fl;
+            add[ir] -= (int16_t)(64 - fr); add[ir + 1] -= (int16_t)fr;
+            if (il < lo) lo = il;
+            if (ir > hi) hi = ir;
+            if (il + 1 > full0) full0 = il + 1;
+            if (ir - 1 < full1) full1 = ir - 1;
+            runs++;
+        }
+        if (runs != 1) full1 = -1;  // empty or in pieces: go pixel by pixel
+    }
+    if (hi >= W) hi = W - 1;
+    if (full1 - full0 < 8) { full0 = hi + 1; full1 = hi; }
+    int sum = 0;
+#define COVER(x) do { sum += add[x]; add[x] = 0; int c = sum * 255 >> 8; out[x] = (uint8_t)(c > 255 ? 255 : c < 0 ? 0 : c); } while (0)
+    for (int x = lo; x < full0 && x <= hi; x++) COVER(x);
+    if (full0 <= full1) {
+        // Inside, the sum only changes where an edge ends, and there it reaches the full amount.
+        for (int x = full0; x <= full1; x++) { sum += add[x]; add[x] = 0; out[x] = 255; }
+        for (int x = full1 + 1; x <= hi; x++) COVER(x);
+    }
+    if (hi >= 0) { add[hi + 1] = 0; add[hi + 2] = 0; }
+    *x0 = lo; *x1 = hi; *s0 = full0; *s1 = full1;
+}
+
+#define R(c) (int)((c) >> 16 & 255)
+#define G(c) (int)((c) >> 8 & 255)
+#define B(c) (int)((c) & 255)
+
+static uint32_t between(uint32_t a, uint32_t b, int q)  // q: 0 to 256
+{
+    uint32_t rb = ((a & 0xFF00FF) * (uint32_t)(256 - q) + (b & 0xFF00FF) * (uint32_t)q) >> 8 & 0xFF00FF;
+    uint32_t g = ((a & 0x00FF00) * (uint32_t)(256 - q) + (b & 0x00FF00) * (uint32_t)q) >> 8 & 0x00FF00;
+    return rb | g;
+}
+static uint32_t roomy(uint32_t c)  // leaves room for the dither, so that adding it can't overflow
+{
+    int r = R(c), g = G(c), b = B(c);
+    return (uint32_t)((r > 248 ? 248 : r) << 16 | (g > 252 ? 252 : g) << 8 | (b > 248 ? 248 : b));
+}
+
+void face_rows_on(int thread, int y0, int y1, uint16_t *out)
+{
+    static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    work_t *w = &works[thread];
+    uint32_t *row = w->row;
+    uint8_t *cov = w->cov;
+
+    // Only the shapes in these rows. Masks always count, because they also end the one before.
+    uint8_t near[MAX_SHAPES];
+    int nnear = 0;
+    for (int i = 0; i < nshapes; i++) {
+        const shape_t *s = &shapes[i];
+        if (s->op != FILL || (s->y1 > y0 && s->y0 < y1)) near[nnear++] = (uint8_t)i;
+    }
+
+    for (int y = y0; y < y1; y++, out += W) {
+        // Fur, lighter in the middle. Outside the round screen nothing is visible.
+        float cy = (y + 0.5f) / FACE_SCALE - 180, half = sqrt_(181 * 181 - cy * cy) * FACE_SCALE;
+        int from = (int)max_(0, W / 2 - half), to = (int)min_(W, W / 2 + half + 1);
+        int ky = (int)((cy + 25) * (cy + 25) * (65536 * 256.0f / (195 * 195.0f)) / 256);
+        for (int x = from; x < to; x++) {
+            int q = (ky + across[x]) >> 8;
+            row[x] = fur[q > 256 ? 256 : q];
+        }
+        for (int i = 0; i < nnear; i++) {
+            const shape_t *s = &shapes[near[i]];
+            int in = s->y1 > y && s->y0 < y + 1, lo = W, hi = -1, s0 = 1, s1 = 0, m = s->mask;
+            if (s->op == MASK_SET) {
+                if (in) coverage(w, s, y, w->mask[m], &lo, &hi, &s0, &s1);
+                w->lo[m] = lo; w->hi[m] = hi; w->in[m] = s0; w->out[m] = s1;
+                continue;
+            }
+            if (s->op == MASK_MUL) {
+                if (w->hi[m] < 0) continue;
+                if (in) coverage(w, s, y, cov, &lo, &hi, &s0, &s1);
+                if (lo < w->lo[m]) lo = w->lo[m];
+                if (hi > w->hi[m]) hi = w->hi[m];
+                if (hi < lo) { w->lo[m] = W; w->hi[m] = -1; w->in[m] = 1; w->out[m] = 0; continue; }
+                uint8_t *k = w->mask[m];
+                if (s0 < w->in[m]) s0 = w->in[m];
+                if (s1 > w->out[m]) s1 = w->out[m];
+                if (s1 < s0) { s0 = hi + 1; s1 = hi; }
+                for (int x = lo; x < s0; x++) k[x] = (uint8_t)(k[x] * cov[x] * 257 >> 16);
+                for (int x = s1 + 1; x <= hi; x++) k[x] = (uint8_t)(k[x] * cov[x] * 257 >> 16);
+                w->lo[m] = lo; w->hi[m] = hi; w->in[m] = s0; w->out[m] = s1;
+                continue;
+            }
+            if (!in || (m && w->hi[m] < 0)) continue;
+            coverage(w, s, y, cov, &lo, &hi, &s0, &s1);
+            const uint8_t *k = 0;
+            if (m) {
+                k = w->mask[m];
+                if (lo < w->lo[m]) lo = w->lo[m];
+                if (hi > w->hi[m]) hi = w->hi[m];
+                if (s0 < w->in[m]) s0 = w->in[m];
+                if (s1 > w->out[m]) s1 = w->out[m];
+            }
+            if (lo < from) lo = from;
+            if (hi >= to) hi = to - 1;
+            if (s0 < lo) s0 = lo;
+            if (s1 > hi) s1 = hi;
+            if (s1 < s0) { s0 = hi + 1; s1 = hi; }
+
+            uint32_t c = s->c0;
+            int al = s->al;
+            if (s->paint == VERTICAL) c = between(c, s->c1, (int)(clamp_((y + 0.5f - s->gy) * s->inv, 0, 1) * 256));
+            uint32_t rb = c & 0xFF00FF, g = c & 0x00FF00;
+#define BLEND(x, a) do { uint32_t o = row[x], z = (uint32_t)(a), n = 256 - z; \
+    row[x] = (((o & 0xFF00FF) * n + rb * z) >> 8 & 0xFF00FF) | (((o & 0x00FF00) * n + g * z) >> 8 & 0x00FF00); } while (0)
+#define COVERED(x) ((k ? cov[x] * k[x] * 257 >> 16 : cov[x]) + 1)
+            if (s->paint == RADIAL) {  // fades out towards its rim
+                float dy = (y + 0.5f - s->gy) * s->gq, dx = lo + 0.5f - s->gx, inv = s->inv * 65536 * 256;
+                int q = (int)max_(256 * 65536.0f - (dx * dx + dy * dy) * inv, -2.0e9f);
+                int step = (int)(-(2 * dx + 1) * inv), more = (int)(-2 * inv);
+                for (int x = lo; x <= hi; x++, q += step, step += more) {
+                    int t = q >> 16;
+                    if (t <= 0) continue;
+                    if (t > 256) t = 256;
+                    int a = al * (t * (512 - t) >> 8) >> 8;
+                    if (x < s0 || x > s1) a = a * COVERED(x) >> 8;
+                    BLEND(x, a);
+                }
+                continue;
+            }
+            for (int x = lo; x < s0; x++) { int a = COVERED(x) * al >> 8; if (a) BLEND(x, a); }
+            if (al >= 256) for (int x = s0; x <= s1; x++) row[x] = c;
+            else {
+                uint32_t n = 256 - (uint32_t)al, rb2 = rb * (uint32_t)al, g2 = g * (uint32_t)al;
+                for (int x = s0; x <= s1; x++) {
+                    uint32_t o = row[x];
+                    row[x] = (((o & 0xFF00FF) * n + rb2) >> 8 & 0xFF00FF) | (((o & 0x00FF00) * n + g2) >> 8 & 0x00FF00);
+                }
+            }
+            for (int x = s1 + 1; x <= hi; x++) { int a = COVERED(x) * al >> 8; if (a) BLEND(x, a); }
+        }
+
+        // To the screen's 16-bit colour, dithered to hide the steps.
+        uint32_t dither[4];
+        for (int x = 0; x < 4; x++) { uint32_t d = bayer[y & 3][x]; dither[x] = (d >> 1) << 16 | (d >> 2) << 8 | d >> 1; }
+        for (int x = 0; x < from; x++) out[x] = 0;
+        for (int x = from; x < to; x++) {
+            uint32_t o = row[x] + dither[x & 3];
+            uint32_t v16 = (o >> 8 & 0xF800) | (o >> 5 & 0x07E0) | (o >> 3 & 0x001F);
+#if FACE_SWAP_BYTES
+            v16 = (v16 >> 8 | v16 << 8);
+#endif
+            out[x] = (uint16_t)v16;
+        }
+        for (int x = to; x < W; x++) out[x] = 0;
+    }
+}
+void face_rows(int y0, int y1, uint16_t *out) { face_rows_on(0, y0, y1, out); }
+
+void face_prepare(void)
+{
+    static int ready, coat = -1;
+    if (!ready) {
+        for (int x = 0; x < W; x++) {
+            float cx = (x + 0.5f) / FACE_SCALE - 180;
+            across[x] = (int)(cx * cx * (65536 / (195 * 195.0f)));
+        }
+        ready = 1;
+    }
+    if (coat != S.coat) {
+        const coat_t *c = &coats[S.coat];
+        for (int q = 0; q <= 256; q++) fur[q] = roomy(between(c->mid, c->edge, q * q >> 8));
+        coat = S.coat;
+    }
+    build();
+    for (int i = 0; i < nshapes; i++) {
+        shape_t *s = &shapes[i];
+        s->c0 = roomy(s->c0); s->c1 = roomy(s->c1);
+        s->al = (int16_t)(clamp_(s->alpha, 0, 1) * 256);
+        s->inv = s->paint == RADIAL ? 1 / (s->gr * s->gr) : s->paint == VERTICAL ? 1 / s->gr : 0;
+    }
+}
+float face_mouth(void) { return max_(S.now.mo, 0); }
+int face_shapes(void) { return nshapes; }
+int face_points(void) { return npts; }

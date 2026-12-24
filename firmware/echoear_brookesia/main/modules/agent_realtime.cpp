@@ -1,5 +1,6 @@
 #include "sdkconfig.h"
 #include "agent_realtime.hpp"
+#include "face/face_player.hpp"
 #include "brookesia/agent_helper/manager.hpp"
 #include "esp_log.h"
 #include "brookesia/lib_utils/task_scheduler.hpp"
@@ -57,6 +58,36 @@ constexpr bool is_hardware_aec_active() {
     return false;
 #endif
 }
+
+constexpr const char *FACE_INSTRUCTIONS =
+    " You have a kitten's face on a small round screen. Start every answer by calling show_feeling once with the "
+    "feeling that fits what you are about to say, and give your spoken answer in the same response. "
+    "Never mention the function or read the feeling out.";
+
+#if CONFIG_EXAMPLE_KITTEN_VOICE
+constexpr const char *KITTEN_INSTRUCTIONS =
+    " Talk like a playful little kitten: a bright, light and lively voice, warm and curious, with a small giggle or a "
+    "soft mew now and then. Be gentle when the subject is sad or serious. Always stay easy to understand, and put a "
+    "helpful answer before the play.";
+#endif
+
+constexpr const char *FACE_TOOLS = R"([{
+    "type": "function",
+    "name": "show_feeling",
+    "description": "Shows a feeling on your face while you speak.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "feeling": {
+                "type": "string",
+                "enum": ["neutral", "happy", "giggling", "loving", "shy", "excited", "proud", "smug", "winking", "silly",
+                         "yummy", "surprised", "curious", "thinking", "confused", "dizzy", "sleepy", "sad", "crying",
+                         "worried", "grumpy"]
+            }
+        },
+        "required": ["feeling"]
+    }
+}])";
 
 const char *cjson_str_or_empty(const cJSON *obj, const char *key) {
     if (!obj || !key) {
@@ -497,7 +528,7 @@ bool RealTimeAgent::send_session_update()
     }
 
     const char *voice = "alloy";
-    const char *instructions = "You are a helpful assistant on a small IoT device. Keep responses concise.";
+    std::string instructions = "You are a helpful assistant on a small IoT device. Keep responses concise.";
 #ifdef CONFIG_EXAMPLE_AGENTS_REALTIME_VOICE
     voice = CONFIG_EXAMPLE_AGENTS_REALTIME_VOICE;
 #endif
@@ -529,7 +560,14 @@ bool RealTimeAgent::send_session_update()
     cJSON_AddStringToObject(root, "type", "session.update");
 
     cJSON_AddStringToObject(session, "type", "realtime");  // Required for GA API
-    cJSON_AddStringToObject(session, "instructions", instructions);
+#if CONFIG_EXAMPLE_KITTEN_VOICE
+    instructions += KITTEN_INSTRUCTIONS;
+#endif
+    if (FacePlayer::get_instance().is_available()) {
+        instructions += FACE_INSTRUCTIONS;
+        cJSON_AddItemToObject(session, "tools", cJSON_Parse(FACE_TOOLS));
+    }
+    cJSON_AddStringToObject(session, "instructions", instructions.c_str());
 
     // audio.input
     cJSON_AddStringToObject(input_format, "type", "audio/pcm");
@@ -548,6 +586,11 @@ bool RealTimeAgent::send_session_update()
     cJSON_AddNumberToObject(output_format, "rate", 24000);
     cJSON_AddItemToObject(output, "format", output_format);
     cJSON_AddStringToObject(output, "voice", voice);
+    if (VOICE_PITCH_PERCENT > 100) {
+        // Raising the pitch makes the speech faster, so ask for slower speech. The result is a little lively.
+        static constexpr int LIVELY_PERCENT = 106;
+        cJSON_AddNumberToObject(output, "speed", (LIVELY_PERCENT * 100 / VOICE_PITCH_PERCENT) / 100.0);
+    }
     cJSON_AddItemToObject(audio, "output", output);
 
     cJSON_AddItemToObject(session, "audio", audio);
@@ -560,29 +603,83 @@ bool RealTimeAgent::send_session_update()
         return false;
     }
 
-    int sent = -1;
-    const size_t json_len = strlen(json_str);
-    if (!ws_send_mutex_ || xSemaphoreTake(ws_send_mutex_, pdMS_TO_TICKS(WS_CTRL_SEND_TIMEOUT_MS)) == pdTRUE) {
-        if (is_ws_connected_.load() && !fatal_error_.load() && ws_client_) {
-            ESP_LOGI(TAG, "Sending session.update (%d bytes)", (int)json_len);
-            sent = esp_websocket_client_send_text(
-                ws_client_, json_str, (int)json_len, pdMS_TO_TICKS(WS_CTRL_SEND_TIMEOUT_MS)
-            );
-            if (sent >= 0) {
-                session_configured_.store(true);
-            } else {
-                ESP_LOGE(TAG, "Failed to send session.update: %d", sent);
-            }
-        }
-        if (ws_send_mutex_) {
-            xSemaphoreGive(ws_send_mutex_);
-        }
-    } else {
-        ESP_LOGE(TAG, "Timed out acquiring ws_send_mutex_ for session.update");
+    ESP_LOGI(TAG, "Sending session.update (%d bytes)", (int)strlen(json_str));
+    const bool sent = send_control(json_str);
+    if (sent) {
+        session_configured_.store(true);
     }
-
     cJSON_free(json_str);
+    return sent;
+}
+
+bool RealTimeAgent::send_control(const char *json)
+{
+    if (ws_send_mutex_ && xSemaphoreTake(ws_send_mutex_, pdMS_TO_TICKS(WS_CTRL_SEND_TIMEOUT_MS)) != pdTRUE) {
+        ESP_LOGE(TAG, "Timed out waiting to send a control message");
+        return false;
+    }
+    int sent = -1;
+    if (is_ws_connected_.load() && !fatal_error_.load() && ws_client_) {
+        sent = esp_websocket_client_send_text(
+            ws_client_, json, (int)strlen(json), pdMS_TO_TICKS(WS_CTRL_SEND_TIMEOUT_MS)
+        );
+        if (sent < 0) {
+            ESP_LOGE(TAG, "Failed to send a control message: %d", sent);
+        }
+    }
+    if (ws_send_mutex_) {
+        xSemaphoreGive(ws_send_mutex_);
+    }
     return sent >= 0;
+}
+
+// The assistant chose a feeling for its face.
+void RealTimeAgent::show_feeling(const cJSON *item)
+{
+    if (strcmp(cjson_str_or_empty(item, "type"), "function_call") != 0 ||
+            strcmp(cjson_str_or_empty(item, "name"), "show_feeling") != 0) {
+        return;
+    }
+    cJSON *arguments = cJSON_Parse(cjson_str_or_empty(item, "arguments"));
+    const char *feeling = cjson_str_or_empty(arguments, "feeling");
+    const bool known = FacePlayer::get_instance().feel(feeling);
+    ESP_LOGI(TAG, "Feeling: %s%s", feeling, known ? "" : " (unknown)");
+    cJSON_Delete(arguments);
+}
+
+// Every call needs a result. If the assistant only chose a feeling and said nothing, it is asked to go on.
+void RealTimeAgent::finish_feeling_calls(const cJSON *response)
+{
+    if (strcmp(cjson_str_or_empty(response, "status"), "completed") != 0) {
+        return;
+    }
+    bool has_call = false;
+    bool has_message = false;
+    const cJSON *item = nullptr;
+    cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(response, "output")) {
+        const char *item_type = cjson_str_or_empty(item, "type");
+        has_message = has_message || strcmp(item_type, "message") == 0;
+        if (strcmp(item_type, "function_call") != 0) {
+            continue;
+        }
+        has_call = true;
+        cJSON *root = cJSON_CreateObject();
+        cJSON *result = cJSON_AddObjectToObject(root, "item");
+        cJSON_AddStringToObject(root, "type", "conversation.item.create");
+        cJSON_AddStringToObject(result, "type", "function_call_output");
+        cJSON_AddStringToObject(result, "call_id", cjson_str_or_empty(item, "call_id"));
+        cJSON_AddStringToObject(result, "output", "Shown. Go on with your spoken answer if you have not given it yet.");
+        char *json = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (json) {
+            send_control(json);
+            cJSON_free(json);
+        }
+    }
+    silent_answers_ = (has_call && !has_message) ? silent_answers_ + 1 : 0;
+    if (silent_answers_ > 0 && silent_answers_ < 3) {
+        send_control("{\"type\":\"response.create\"}");
+    }
 }
 
 bool RealTimeAgent::encode_and_send_audio(const uint8_t *data, size_t len)
@@ -632,6 +729,7 @@ bool RealTimeAgent::encode_and_send_audio(const uint8_t *data, size_t len)
 
 bool RealTimeAgent::on_encoder_data_ready(const uint8_t *data, size_t data_size)
 {
+    FacePlayer::get_instance().hear(data, data_size);
     if (should_drop_mic_while_speaking(
             is_speaking_.load() || is_speaking(),
             is_barge_in_enabled(),
@@ -677,6 +775,8 @@ bool RealTimeAgent::on_websocket_event(int32_t event_id, void *event_data)
         is_ws_connected_.store(false);
         session_configured_.store(false);
         ws_rx_accumulator_.reset();
+        FacePlayer::get_instance().reset();
+        voice_pitch_.reset();
         if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
             if (playback_timer_) {
                 esp_timer_stop(playback_timer_);
@@ -769,6 +869,9 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
                 decode_buf_, decode_buf_size_, &decoded_len,
                 (const unsigned char *)delta->valuestring, b64_input_len
             );
+            if (ret == 0) {
+                decoded_len = voice_pitch_.raise(decode_buf_, decoded_len);
+            }
             if (ret == 0 && decoded_len > 0) {
                 const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
                 const char *response_id = cjson_str_or_empty(root, "response_id");
@@ -795,6 +898,7 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
                     last_audio_recv_time_.store(now_ms);
                     xSemaphoreGive(playback_mutex_);
                 }
+                FacePlayer::get_instance().voice(decode_buf_, decoded_len);
                 feed_audio_decoder_data(decode_buf_, decoded_len);
             } else if (ret != 0) {
                 ESP_LOGE(TAG, "Base64 decode failed: ret=%d, input_len=%d, decode_buf_size=%u",
@@ -806,7 +910,11 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
         ESP_LOGI(TAG, "Response audio stream finished");
         // Don't immediately stop speaking — let the last audio chunk play out
     }
+    else if (type_sv == "response.output_item.done") {
+        show_feeling(cJSON_GetObjectItemCaseSensitive(root, "item"));
+    }
     else if (type_sv == "response.done") {
+        finish_feeling_calls(cJSON_GetObjectItemCaseSensitive(root, "response"));
         const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
         cJSON *resp = cJSON_GetObjectItemCaseSensitive(root, "response");
         const char *response_id = cjson_str_or_empty(resp, "id");
@@ -827,6 +935,9 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
     }
     else if (type_sv == "input_audio_buffer.speech_started") {
         ESP_LOGI(TAG, "User speech detected by server VAD");
+        FacePlayer::get_instance().quiet();
+        voice_pitch_.reset();
+        FacePlayer::get_instance().person_talks(true);
         if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
             if (playback_timer_) {
                 esp_timer_stop(playback_timer_);
@@ -849,6 +960,7 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
     }
     else if (type_sv == "input_audio_buffer.speech_stopped") {
         ESP_LOGI(TAG, "User speech ended (server VAD)");
+        FacePlayer::get_instance().person_talks(false);
     }
     else if (type_sv == "error") {
         cJSON *error = cJSON_GetObjectItemCaseSensitive(root, "error");

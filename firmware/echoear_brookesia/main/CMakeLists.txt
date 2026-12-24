@@ -17,6 +17,12 @@ idf_component_register(
     PRIV_REQUIRES espressif__esp_board_manager
 )
 
+# The face is drawn pixel by pixel, so it is always built for speed.
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/modules/face/face.c" PROPERTIES
+    COMPILE_OPTIONS "-O3;-ffast-math"
+    COMPILE_DEFINITIONS "FACE_SWAP_BYTES=1"
+)
+
 spiffs_create_partition_image(spiffs_data ../spiffs FLASH_IN_PROJECT)
 
 set(ASSETS_PARTITION_NAME "anim_icon")

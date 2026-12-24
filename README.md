@@ -5,7 +5,9 @@
 [![API: OpenAI Realtime](https://img.shields.io/badge/OpenAI-Realtime%20WSS%20(No%20Proxy)-38bdf8)](firmware/echoear_brookesia/main/modules/agent_realtime.cpp)
 [![License: MIT](https://img.shields.io/badge/license-MIT-34d399)](LICENSE)
 
-Firmware that turns Espressif's ESP-VoCat v1.2 board (also called Echo Ear) into a voice assistant. You talk to it, it answers through its own speaker, and its round screen shows matching expressions.
+Firmware that turns Espressif's ESP-VoCat v1.2 board (also called Echo Ear) into a voice assistant. You talk to it, it answers through its own speaker, and the kitten on its round screen moves its mouth along with the voice.
+
+![Eight faces: talking happily, listening, thinking, in love, excited, surprised, grumpy and asleep](docs/face.webp)
 
 The board talks straight to OpenAI's Realtime API. You don't need a server or proxy, but you do need Wi-Fi and an OpenAI API key.
 
@@ -14,7 +16,7 @@ The board talks straight to OpenAI's Realtime API. You don't need a server or pr
 >
 > **Your API key is stored on the board** as part of the firmware. Use a separate key that you can revoke, and don't share the board or its `build` files.
 
-**Project status:** the firmware builds from a fresh download and now uses a current OpenAI model, but this version hasn't been tried on a real board yet. In the last notes from the board, on 30 May 2026, it connected to OpenAI, which refused the old default model. A full conversation is still to be confirmed.
+**Project status:** still being worked on. On a real ESP-VoCat v1.2, this version joins Wi-Fi, connects to OpenAI, hears you, and starts to answer with the live face and the kitten voice. But in a one-minute test all 8 connections to OpenAI dropped, so no answer finished. Seven of them dropped because the board ran out of internal memory. The board reconnects by itself, and a fix is next. The face draws about 11 frames a second.
 
 ## What you need
 
@@ -71,7 +73,8 @@ Open **Example Configuration**. Under **Enable OpenAI Realtime agent**, set:
 | --- | --- | --- |
 | **OpenAI API Key** | Your key. Required | `EXAMPLE_AGENTS_REALTIME_API_KEY` |
 | **Realtime model** | Default `gpt-realtime-1.5` | `EXAMPLE_AGENTS_REALTIME_MODEL` |
-| **Voice** | Default `alloy` | `EXAMPLE_AGENTS_REALTIME_VOICE` |
+| **Voice** | Default `marin`, or `alloy` without the kitten voice | `EXAMPLE_AGENTS_REALTIME_VOICE` |
+| **Kitten voice** | On by default. See [The face and voice](#the-face-and-voice) | `EXAMPLE_KITTEN_VOICE` |
 | **System prompt** | Default is a short prompt for a helpful, concise assistant | `EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT` |
 | **Allow mic streaming during playback** | On by default, so you can interrupt it. Turn it off if it interrupts itself | `EXAMPLE_AGENTS_REALTIME_ENABLE_BARGE_IN` |
 
@@ -110,12 +113,29 @@ The first time it starts, the board opens its own Wi-Fi hotspot. The serial log 
 
 [AGENTS.md](AGENTS.md) has deeper debugging notes, written for AI coding assistants. Some of its paths and hardware details are from an earlier setup.
 
+## The face and voice
+
+The board draws the face live from shapes, so there are no video clips to store.
+
+- **It talks.** Loud sounds open the mouth wide, "oo" makes it round and "ee" makes it wide. It closes between words.
+- **It has feelings.** The assistant picks one of 21 for each answer, by calling a function named `show_feeling`.
+- **It listens.** A ring around the screen moves with your voice. Then it looks up and thinks until the answer starts.
+- **It feels touch.** Stroke it, poke it, or let its eyes follow your finger. If you leave it alone, it falls asleep.
+
+To open the settings, swipe in from the edge of the screen. Swipes that start in the middle stroke the face.
+
+Choose the fur colour in `idf.py menuconfig` under **Example Configuration**: Apricot, Midnight or Blossom. You can also switch the live face off there, which brings back Espressif's animated expressions. Those also stay in use on boards without a 360×360 SPI screen, and for messages about Wi-Fi and errors.
+
+**The voice** is one of OpenAI's, asked to talk like a playful kitten. The board then raises its pitch by 20%, for a smaller and brighter voice at a normal talking speed. Change the amount with **Pitch of the kitten voice** in `menuconfig`, from 100% (unchanged) to 140%, or turn **Kitten voice** off.
+
+An `sdkconfig` from an earlier build keeps its old voice. `marin` suits the kitten better than `alloy`.
+
 ## How it works
 
 1. The board cancels echo from its own speaker and cleans up the microphone sound.
 2. It sends the audio to OpenAI over an encrypted WebSocket (TLS), as 24 kHz, 16-bit mono PCM in Base64.
 3. OpenAI's server decides when you have finished talking.
-4. The reply comes back in small audio pieces, which the board plays as they arrive while the screen changes expression.
+4. The reply comes back in small audio pieces, which the board plays as they arrive. The same audio moves the mouth on the screen.
 
 By default the microphone stays on while it talks, so you can interrupt it. With that setting off, the firmware ignores the microphone until playback ends. The large audio buffers are in PSRAM, and the server's certificate is checked against the clock set over SNTP.
 
@@ -128,7 +148,7 @@ By default the microphone stays on while it talks, so you can interrupt it. With
 | [`firmware/echoear_proxy/`](firmware/echoear_proxy/) | Legacy ESP-IDF client. It also needs a relay server |
 | `firmware/src/` | Early push-to-talk code for the M5Stack Atom Echo |
 | [`server-micropython/`](server-micropython/) | Placeholder for the relay server. Its `app.py` is empty |
-| `tests/` | C++ tests for audio Base64 and the Realtime message handling |
+| `tests/` | C++ tests for audio Base64, the Realtime message handling, the voice pitch and the face |
 | `tools/pdm_diagnostics/` | PDM microphone test scripts |
 
 ## License

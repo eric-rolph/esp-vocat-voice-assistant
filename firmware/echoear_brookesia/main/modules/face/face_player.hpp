@@ -1,0 +1,90 @@
+// Shows the live face on the screen and connects it to the voice, the microphone and the touch screen.
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string_view>
+#include "face_mind.hpp"
+
+class FacePlayer {
+public:
+    struct Config {
+        void *lvgl_display = nullptr;
+        uint32_t h_res = 0;
+        uint32_t v_res = 0;
+        bool is_spi = false;
+        int core_id = 1;  // the core that set up the screen
+    };
+
+    static FacePlayer &get_instance()
+    {
+        static FacePlayer instance;
+        return instance;
+    }
+
+    // Does nothing and returns false if this screen isn't 360 x 360 or the face is switched off.
+    bool start(const Config &config);
+    bool is_available() const
+    {
+        return is_available_.load();
+    }
+
+    // While the face is shown, it draws the whole screen. While hidden, the emote service does.
+    void show();
+    void hide();
+    bool is_shown() const
+    {
+        return is_shown_.load();
+    }
+
+    bool is_visible() const;  // shown, and no other screen such as the settings is open
+
+    bool feel(std::string_view name);
+    void person_talks(bool talks);
+    void hear(const uint8_t *pcm, size_t size);   // microphone, 16 bit
+    void voice(const uint8_t *pcm, size_t size);  // its own voice, 24 kHz and 16 bit, as it is handed over for playing
+    void quiet();                                 // the voice was cut off
+    void reset();                                 // the connection is gone
+    void speaks(bool speaks);
+    void rest(bool rests);
+
+    void touch_down(int x, int y);
+    void touch_move(int x, int y);
+    void touch_up(bool is_tap);
+
+private:
+    FacePlayer() = default;
+
+    static void draw_task(void *arg);
+    static void help_task(void *arg);
+    static void send_task(void *arg);
+    void draw_bands(int thread);
+    void follow_mouth(float open, uint64_t now_ms);
+
+    Config config_;
+    std::atomic<bool> is_available_{false};
+    std::atomic<bool> is_shown_{false};
+
+    std::mutex mutex_;  // for everything below up to the blank line
+    FaceMind mind_;
+    float pet_ = 0;
+    bool poked_ = false;
+    bool is_touched_ = false;
+    int touch_x_ = 0;
+    int touch_y_ = 0;
+
+    std::atomic<int> next_band_{0};
+    void *help_task_ = nullptr;
+    void *help_done_ = nullptr;
+    void *free_rows_ = nullptr;
+    void *ready_rows_ = nullptr;
+
+    // How the mouth moved during this answer, for the log
+    uint64_t talk_start_ms_ = 0;
+    uint32_t frames_ = 0;
+    int openings_ = 0;
+    float widest_ = 0;
+    bool mouth_is_open_ = false;
+};

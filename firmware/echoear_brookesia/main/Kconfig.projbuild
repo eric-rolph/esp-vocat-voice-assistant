@@ -105,6 +105,7 @@ menu "Example Configuration"
 
         config EXAMPLE_AGENTS_REALTIME_VOICE
             string "Voice"
+            default "marin" if EXAMPLE_KITTEN_VOICE
             default "alloy"
             help
                 Voice for spoken output (alloy, ash, ballad, coral, echo, sage, shimmer,
@@ -116,6 +117,22 @@ menu "Example Configuration"
             help
                 System prompt / instructions for the assistant.
 
+        config EXAMPLE_KITTEN_VOICE
+            bool "Kitten voice"
+            default y if EXAMPLE_LIVE_FACE
+            default n
+            help
+                Asks the assistant to talk like a playful kitten, and raises its pitch on the board.
+
+        config EXAMPLE_KITTEN_VOICE_PITCH
+            int "Pitch of the kitten voice (percent)"
+            depends on EXAMPLE_KITTEN_VOICE
+            range 100 140
+            default 120
+            help
+                100 keeps the pitch of the chosen voice. The talking speed stays about the same,
+                because the firmware asks for slower speech to make up for it.
+
         config EXAMPLE_AGENTS_REALTIME_ENABLE_BARGE_IN
             bool "Allow mic streaming during playback (server VAD barge-in)"
             default y
@@ -124,6 +141,32 @@ menu "Example Configuration"
                 hardware AEC (reference channel 'R' in mic layout) is active so OpenAI
                 server VAD can detect user barge-in.
     endif
+
+    config EXAMPLE_LIVE_FACE
+        bool "Live kitten face (360 x 360 SPI screens)"
+        default y
+        help
+            Draws a face that moves its mouth with the voice, shows the feelings that the assistant
+            chooses, and reacts to touch. Other screens keep the animated emotes.
+
+    choice EXAMPLE_LIVE_FACE_COAT_CHOICE
+        prompt "Fur colour"
+        depends on EXAMPLE_LIVE_FACE
+        default EXAMPLE_LIVE_FACE_COAT_APRICOT
+
+        config EXAMPLE_LIVE_FACE_COAT_APRICOT
+            bool "Apricot"
+        config EXAMPLE_LIVE_FACE_COAT_MIDNIGHT
+            bool "Midnight"
+        config EXAMPLE_LIVE_FACE_COAT_BLOSSOM
+            bool "Blossom"
+    endchoice
+
+    config EXAMPLE_LIVE_FACE_COAT
+        int
+        default 1 if EXAMPLE_LIVE_FACE_COAT_MIDNIGHT
+        default 2 if EXAMPLE_LIVE_FACE_COAT_BLOSSOM
+        default 0
 
     config CODEC_UAC_SUPPORT
         bool "USB audio codec support (unused, keep disabled)"
