@@ -47,6 +47,66 @@ private:
 };
 
 /**
+ * Tracks idle silence so the assistant can sleep from boot without waiting for a wake word first.
+ * Disarmed while asleep or stopped; a timeout of 0 disables auto-sleep.
+ */
+class IdleSleepTimer {
+public:
+    explicit IdleSleepTimer(uint64_t timeout_ms = 0) : timeout_ms_(timeout_ms) {}
+
+    void set_timeout_ms(uint64_t timeout_ms) {
+        timeout_ms_ = timeout_ms;
+        if (timeout_ms_ == 0) {
+            armed_ = false;
+            sleep_requested_ = false;
+        }
+    }
+
+    uint64_t timeout_ms() const { return timeout_ms_; }
+
+    void arm(uint64_t now_ms) {
+        armed_ = (timeout_ms_ > 0);
+        sleep_requested_ = false;
+        last_activity_ms_ = now_ms;
+    }
+
+    void disarm() {
+        armed_ = false;
+        sleep_requested_ = false;
+    }
+
+    void note_activity(uint64_t now_ms) {
+        if (armed_) {
+            last_activity_ms_ = now_ms;
+        }
+    }
+
+    bool poll_should_sleep(uint64_t now_ms, bool busy) {
+        if (!armed_ || sleep_requested_ || timeout_ms_ == 0) {
+            return false;
+        }
+        if (busy) {
+            last_activity_ms_ = now_ms;
+            return false;
+        }
+        if (now_ms >= last_activity_ms_ && (now_ms - last_activity_ms_) >= timeout_ms_) {
+            sleep_requested_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool is_armed() const { return armed_; }
+    bool is_sleep_requested() const { return sleep_requested_; }
+
+private:
+    uint64_t timeout_ms_ = 0;
+    uint64_t last_activity_ms_ = 0;
+    bool armed_ = false;
+    bool sleep_requested_ = false;
+};
+
+/**
  * Bounded RFC 6455 WebSocket text-frame reassembler.
  *
  * Handles both chunked single frames (op_code 0x01 with advancing payload_offset)

@@ -39,6 +39,8 @@ public:
 
     // Tells the assistant what somebody does with the board, so that it can mention it. It doesn't answer to this.
     void notice(Movement movement);
+    // Resets the idle auto-sleep timer when the user touches the screen or speaks.
+    void note_activity();
 
     RealTimeAgent();
     ~RealTimeAgent();
@@ -63,6 +65,7 @@ private:
     void finish_feeling_calls(const cJSON *response);
     bool encode_and_send_audio(const uint8_t *data, size_t len);
     void handle_fatal_error(const char *reason);
+    void request_idle_sleep();
     void free_psram_buffers();
 
     esp_websocket_client_handle_t ws_client_ = nullptr;
@@ -70,6 +73,8 @@ private:
     std::atomic<bool> session_configured_{false};
     std::atomic<bool> is_speaking_{false};
     std::atomic<bool> is_active_{false};
+    std::atomic<bool> is_sleeping_{false};
+    std::atomic<bool> is_user_speaking_{false};
     std::atomic<bool> fatal_error_{false};
     std::atomic<uint64_t> last_audio_recv_time_{0};
     // Speech on its way to the loudspeaker
@@ -117,6 +122,8 @@ private:
     uint64_t noticed_ms_ = 0;
     Movement noticed_ = Movement::None;
     SpeechReminder speech_reminder_;
+    IdleSleepTimer idle_sleep_timer_;
+    std::mutex idle_sleep_mutex_;
 
     SemaphoreHandle_t ws_send_mutex_ = nullptr;
     SemaphoreHandle_t playback_mutex_ = nullptr;
