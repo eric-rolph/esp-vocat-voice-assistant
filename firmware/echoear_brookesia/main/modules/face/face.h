@@ -21,8 +21,10 @@ extern "C" {
 #endif
 #ifdef ESP_PLATFORM
 #define FACE_FAR EXT_RAM_BSS_ATTR  // the largest tables go to PSRAM
+#define FACE_HOT IRAM_ATTR         // the drawing loop runs from internal memory, which is much faster
 #else
 #define FACE_FAR
+#define FACE_HOT
 #endif
 
 enum {

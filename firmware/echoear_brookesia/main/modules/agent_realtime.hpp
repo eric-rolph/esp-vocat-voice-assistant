@@ -9,9 +9,16 @@
 #include "freertos/semphr.h"
 #include "realtime_protocol_utils.hpp"
 #include "voice_pitch.hpp"
+#include "speech_buffer.hpp"
+#include "voice_input.hpp"
+#include "sound_message.hpp"
+#include "motion/motion_sense.hpp"
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace esp_brookesia::agent {
 
@@ -28,6 +35,9 @@ public:
         set_speaking(false);
         set_listening(true);
     }
+
+    // Tells the assistant what somebody does with the board, so that it can mention it. It doesn't answer to this.
+    void notice(Movement movement);
 
     RealTimeAgent();
     ~RealTimeAgent();
@@ -61,7 +71,41 @@ private:
     std::atomic<bool> is_active_{false};
     std::atomic<bool> fatal_error_{false};
     std::atomic<uint64_t> last_audio_recv_time_{0};
-    int silent_answers_ = 0;  // answers in a row that only chose a feeling
+    // Speech on its way to the loudspeaker
+    void handle_sound(const sound_message::Sound &sound);
+    bool start_playing();
+    static void play_task(void *arg);
+    void play_later(const uint8_t *data, size_t size);
+    void drop_speech();
+    void forget_unheard_speech();
+    std::unique_ptr<SpeechBuffer> speech_;
+    std::mutex speech_mutex_;
+    void *play_task_ = nullptr;
+    std::string answer_item_;
+    size_t answer_bytes_ = 0;
+
+    // Sound from the microphone on its way to the server
+    static void send_task(void *arg);
+    void send_later(const uint8_t *data, size_t size);
+    void quiet_microphone();
+    uint32_t connect_when_ready();
+    std::atomic<bool> is_microphone_on_{false};
+    std::atomic<uint64_t> startup_ms_{0};  // when it should have connected, 0 once it did
+    VoiceInput voice_input_;
+    std::vector<uint8_t> voice_piece_;
+    std::unique_ptr<ByteRing> heard_;
+    std::mutex heard_mutex_;
+    void *send_task_ = nullptr;
+
+    void measure_microphone(const uint8_t *data, size_t size, bool is_talking);
+    float loudest_ = 0;
+    float loudness_sum_ = 0;
+    int loudness_count_ = 0;
+    bool was_talking_ = false;
+
+    uint64_t noticed_ms_ = 0;
+    Movement noticed_ = Movement::None;
+    SpeechReminder speech_reminder_;
 
     SemaphoreHandle_t ws_send_mutex_ = nullptr;
     SemaphoreHandle_t playback_mutex_ = nullptr;
@@ -74,8 +118,6 @@ private:
     VoicePitch voice_pitch_{VOICE_PITCH_PERCENT};
 
     // Reusable buffers allocated in PSRAM to avoid fragmentation
-    char *base64_buf_ = nullptr;       // For Base64 encoding outgoing audio
-    size_t base64_buf_size_ = 0;
     uint8_t *decode_buf_ = nullptr;    // For Base64 decoding incoming audio
     size_t decode_buf_size_ = 0;
     char *json_send_buf_ = nullptr;    // For building JSON messages to send

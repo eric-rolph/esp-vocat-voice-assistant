@@ -4,6 +4,7 @@
 // expression is a pose (a set of numbers), and springs move the face between poses.
 // Plain C without libraries, so the same file builds for the board and for a browser.
 #include "face.h"
+#include <string.h>
 
 #ifndef FACE_SCALE
 #define FACE_SCALE 1  // the browser preview draws at twice the board's resolution
@@ -714,52 +715,76 @@ static void build(void)
 
 // ---------------------------------------------------------------- turning shapes into pixels
 
+typedef struct { float x, slope, y0, y1; int dir; } edge_t;  // x is at y0, the upper end
+
 // Each drawing thread needs its own working rows, so two cores can draw different parts of a frame.
+#define MAX_EDGES 640
 typedef struct {
     int16_t add[W + 4];
     uint32_t row[W];
     uint8_t cov[W + 4], mask[4][W + 4];
     int lo[4], hi[4], in[4], out[4];  // masks: range in use, and the part of it that is fully covered
+    uint8_t near[MAX_SHAPES];         // the shapes in the rows being drawn, and where their edges start
+    uint16_t first[MAX_SHAPES + 1];
+    edge_t *edges;
 } work_t;
 static work_t works[FACE_THREADS];
+FACE_FAR static edge_t all_edges[FACE_THREADS][MAX_EDGES];
+static int most_edges;
 
-typedef struct { float x, y, slope, y0, y1; int dir; } edge_t;
-
-// How much of each pixel in row y the shape covers, 0 to 255, from *x0 to *x1.
-// From *s0 to *s1 every pixel is fully covered.
-static void coverage(work_t *w, const shape_t *s, int y, uint8_t *out, int *x0, int *x1, int *s0, int *s1)
+// Finds the shapes and edges that matter to the rows from y0 to y1. Returns the number of shapes.
+static int FACE_HOT gather(work_t *w, int y0, int y1)
 {
-    enum { MAX_EDGES = 48 };
-    edge_t e[MAX_EDGES];
-    const pt *p = &pts[s->first];
-    int n = s->count, m = 0, lo = W, hi = -1, full0 = 0, full1 = W - 1;
-    const float top = y + 0.5f / SUB, bottom = y + (SUB - 0.5f) / SUB;
+    const float top = y0 + 0.5f / SUB, bottom = y1 - 0.5f / SUB;
+    int count = 0, m = 0;
+    for (int i = 0; i < nshapes; i++) {
+        const shape_t *s = &shapes[i];
+        int in = s->y1 > y0 && s->y0 < y1;
+        if (!in && s->op == FILL) continue;  // masks always count, because they also end the one before
+        w->near[count] = (uint8_t)i;
+        w->first[count++] = (uint16_t)m;
+        if (!in) continue;
+        const pt *p = &pts[s->first], *end = p + s->count;
+        pt a = end[-1];
+        int above = a.y <= top, below = a.y > bottom;
+        for (; p < end; p++) {
+            pt b = *p;
+            int above2 = b.y <= top, below2 = b.y > bottom;
+            // An edge matters if one of the sub-rows lies between its ends.
+            if (!(above & above2) && !(below & below2) && a.y != b.y && m < MAX_EDGES) {
+                edge_t *q = &w->edges[m++];
+                int down = b.y > a.y;
+                q->slope = (b.x - a.x) / (b.y - a.y);
+                q->x = down ? a.x : b.x;
+                q->y0 = down ? a.y : b.y; q->y1 = down ? b.y : a.y;
+                q->dir = down ? 1 : -1;
+            }
+            a = b; above = above2; below = below2;
+        }
+    }
+    w->first[count] = (uint16_t)m;
+    if (m > most_edges) most_edges = m;
+    return count;
+}
+
+// How much of each pixel in row y a shape covers, 0 to 255, from *x0 to *x1.
+// From *s0 to *s1 every pixel is fully covered. There, out is only written if whole is set.
+static void FACE_HOT coverage(work_t *w, int index, int y, int whole, uint8_t *out, int *x0, int *x1, int *s0, int *s1)
+{
+    const edge_t *first = &w->edges[w->first[index]], *last = &w->edges[w->first[index + 1]];
+    int lo = W, hi = -1, full0 = 0, full1 = W - 1;
     int16_t *add = w->add;
 
-    pt a = p[n - 1];
-    for (int i = 0; i < n; i++) {
-        pt b = p[i];
-        // An edge matters if one of the row's sub-rows lies between its ends.
-        if (!((a.y <= top && b.y <= top) || (a.y > bottom && b.y > bottom)) && a.y != b.y && m < MAX_EDGES) {
-            int down = b.y > a.y;
-            edge_t *q = &e[m++];
-            q->y0 = down ? a.y : b.y; q->y1 = down ? b.y : a.y;
-            q->slope = (b.x - a.x) / (b.y - a.y);
-            q->x = a.x; q->y = a.y;
-            q->dir = down ? 1 : -1;
-        }
-        a = b;
-    }
     for (int k = 0; k < SUB; k++) {
         float sy = y + (k + 0.5f) / SUB, xs[24];
         int8_t dir[24];
         int c = 0;
-        for (int i = 0; i < m && c < 24; i++) {
-            if (e[i].y0 > sy || e[i].y1 <= sy) continue;
-            float x = e[i].x + (sy - e[i].y) * e[i].slope;
+        for (const edge_t *e = first; e < last && c < 24; e++) {
+            if (e->y0 > sy || e->y1 <= sy) continue;
+            float x = e->x + (sy - e->y0) * e->slope;
             int q = c++;
             while (q > 0 && xs[q - 1] > x) { xs[q] = xs[q - 1]; dir[q] = dir[q - 1]; q--; }
-            xs[q] = x; dir[q] = (int8_t)e[i].dir;
+            xs[q] = x; dir[q] = (int8_t)e->dir;
         }
         int runs = 0;
         for (int i = 0, wind = 0; i + 1 < c; i++) {
@@ -785,8 +810,9 @@ static void coverage(work_t *w, const shape_t *s, int y, uint8_t *out, int *x0, 
 #define COVER(x) do { sum += add[x]; add[x] = 0; int c = sum * 255 >> 8; out[x] = (uint8_t)(c > 255 ? 255 : c < 0 ? 0 : c); } while (0)
     for (int x = lo; x < full0 && x <= hi; x++) COVER(x);
     if (full0 <= full1) {
-        // Inside, the sum only changes where an edge ends, and there it reaches the full amount.
-        for (int x = full0; x <= full1; x++) { sum += add[x]; add[x] = 0; out[x] = 255; }
+        // Inside, only the first pixel can still change the sum, and there it reaches the full amount.
+        sum += add[full0]; add[full0] = 0;
+        if (whole) memset(out + full0, 255, (size_t)(full1 - full0 + 1));
         for (int x = full1 + 1; x <= hi; x++) COVER(x);
     }
     if (hi >= 0) { add[hi + 1] = 0; add[hi + 2] = 0; }
@@ -797,32 +823,27 @@ static void coverage(work_t *w, const shape_t *s, int y, uint8_t *out, int *x0, 
 #define G(c) (int)((c) >> 8 & 255)
 #define B(c) (int)((c) & 255)
 
-static uint32_t between(uint32_t a, uint32_t b, int q)  // q: 0 to 256
+static inline uint32_t between(uint32_t a, uint32_t b, int q)  // q: 0 to 256
 {
     uint32_t rb = ((a & 0xFF00FF) * (uint32_t)(256 - q) + (b & 0xFF00FF) * (uint32_t)q) >> 8 & 0xFF00FF;
     uint32_t g = ((a & 0x00FF00) * (uint32_t)(256 - q) + (b & 0x00FF00) * (uint32_t)q) >> 8 & 0x00FF00;
     return rb | g;
 }
-static uint32_t roomy(uint32_t c)  // leaves room for the dither, so that adding it can't overflow
+static inline uint32_t roomy(uint32_t c)  // leaves room for the dither, so that adding it can't overflow
 {
     int r = R(c), g = G(c), b = B(c);
     return (uint32_t)((r > 248 ? 248 : r) << 16 | (g > 252 ? 252 : g) << 8 | (b > 248 ? 248 : b));
 }
 
-void face_rows_on(int thread, int y0, int y1, uint16_t *out)
+void FACE_HOT face_rows_on(int thread, int y0, int y1, uint16_t *out)
 {
     static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
     work_t *w = &works[thread];
+    w->edges = all_edges[thread];
     uint32_t *row = w->row;
     uint8_t *cov = w->cov;
 
-    // Only the shapes in these rows. Masks always count, because they also end the one before.
-    uint8_t near[MAX_SHAPES];
-    int nnear = 0;
-    for (int i = 0; i < nshapes; i++) {
-        const shape_t *s = &shapes[i];
-        if (s->op != FILL || (s->y1 > y0 && s->y0 < y1)) near[nnear++] = (uint8_t)i;
-    }
+    const int count = gather(w, y0, y1);
 
     for (int y = y0; y < y1; y++, out += W) {
         // Fur, lighter in the middle. Outside the round screen nothing is visible.
@@ -833,17 +854,17 @@ void face_rows_on(int thread, int y0, int y1, uint16_t *out)
             int q = (ky + across[x]) >> 8;
             row[x] = fur[q > 256 ? 256 : q];
         }
-        for (int i = 0; i < nnear; i++) {
-            const shape_t *s = &shapes[near[i]];
+        for (int i = 0; i < count; i++) {
+            const shape_t *s = &shapes[w->near[i]];
             int in = s->y1 > y && s->y0 < y + 1, lo = W, hi = -1, s0 = 1, s1 = 0, m = s->mask;
             if (s->op == MASK_SET) {
-                if (in) coverage(w, s, y, w->mask[m], &lo, &hi, &s0, &s1);
+                if (in) coverage(w, i, y, 1, w->mask[m], &lo, &hi, &s0, &s1);
                 w->lo[m] = lo; w->hi[m] = hi; w->in[m] = s0; w->out[m] = s1;
                 continue;
             }
             if (s->op == MASK_MUL) {
                 if (w->hi[m] < 0) continue;
-                if (in) coverage(w, s, y, cov, &lo, &hi, &s0, &s1);
+                if (in) coverage(w, i, y, 1, cov, &lo, &hi, &s0, &s1);
                 if (lo < w->lo[m]) lo = w->lo[m];
                 if (hi > w->hi[m]) hi = w->hi[m];
                 if (hi < lo) { w->lo[m] = W; w->hi[m] = -1; w->in[m] = 1; w->out[m] = 0; continue; }
@@ -857,7 +878,7 @@ void face_rows_on(int thread, int y0, int y1, uint16_t *out)
                 continue;
             }
             if (!in || (m && w->hi[m] < 0)) continue;
-            coverage(w, s, y, cov, &lo, &hi, &s0, &s1);
+            coverage(w, i, y, m, cov, &lo, &hi, &s0, &s1);
             const uint8_t *k = 0;
             if (m) {
                 k = w->mask[m];
@@ -911,11 +932,11 @@ void face_rows_on(int thread, int y0, int y1, uint16_t *out)
         for (int x = 0; x < from; x++) out[x] = 0;
         for (int x = from; x < to; x++) {
             uint32_t o = row[x] + dither[x & 3];
-            uint32_t v16 = (o >> 8 & 0xF800) | (o >> 5 & 0x07E0) | (o >> 3 & 0x001F);
 #if FACE_SWAP_BYTES
-            v16 = (v16 >> 8 | v16 << 8);
+            out[x] = (uint16_t)((o >> 16 & 0x00F8) | (o >> 13 & 0x0007) | (o << 3 & 0xE000) | (o << 5 & 0x1F00));
+#else
+            out[x] = (uint16_t)((o >> 8 & 0xF800) | (o >> 5 & 0x07E0) | (o >> 3 & 0x001F));
 #endif
-            out[x] = (uint16_t)v16;
         }
         for (int x = to; x < W; x++) out[x] = 0;
     }
@@ -948,3 +969,4 @@ void face_prepare(void)
 float face_mouth(void) { return max_(S.now.mo, 0); }
 int face_shapes(void) { return nshapes; }
 int face_points(void) { return npts; }
+int face_edges(void) { return most_edges; }

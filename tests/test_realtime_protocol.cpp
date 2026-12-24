@@ -324,6 +324,30 @@ static void test_aec_and_bargein_mic_gating() {
   assert(should_drop_mic_while_speaking(true, false, false));
 }
 
+static void test_speech_reminder() {
+  esp_brookesia::agent::SpeechReminder reminder;
+  // A spoken answer needs no reminder
+  assert(!reminder.should_ask(false, true));
+  assert(!reminder.should_ask(true, true));
+
+  // Only a feeling: ask twice, then give up
+  assert(reminder.should_ask(true, false));
+  assert(reminder.should_ask(true, false));
+  assert(!reminder.should_ask(true, false));
+  assert(!reminder.should_ask(true, false));
+
+  // The person speaks again: the next answers are asked for, however often the last ones were interrupted
+  for (int turn = 0; turn < 10; turn++) {
+    reminder.person_spoke();
+    assert(reminder.should_ask(true, false));
+  }
+
+  // A spoken answer starts from zero as well
+  assert(!reminder.should_ask(false, true));
+  assert(reminder.should_ask(true, false));
+  assert(reminder.should_ask(true, false));
+}
+
 int main() {
   test_ws_single_and_chunked_frames();
   test_ws_rfc6455_fragmented_message();
@@ -336,6 +360,7 @@ int main() {
   test_playback_watchdog_lost_response_done_and_bargein();
   test_fatal_error_classification();
   test_aec_and_bargein_mic_gating();
+  test_speech_reminder();
 
   std::cout << "C++ realtime protocol host unit tests passed!\n";
   return 0;

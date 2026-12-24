@@ -14,6 +14,9 @@
 #include "modules/general_services.hpp"
 #include "modules/profiler.hpp"
 #include "modules/display/display.hpp"
+#include "modules/agent_realtime.hpp"
+#include "modules/face/face_player.hpp"
+#include "modules/motion/motion_sensor.hpp"
 
 using namespace esp_brookesia;
 
@@ -106,6 +109,19 @@ extern "C" void app_main(void)
             .emote_task_core = 1,
 #endif
         });
+
+#if CONFIG_EXAMPLE_LIVE_FACE_MOTION
+        /* Let the face react to movement */
+        MotionSensor::get_instance().start({
+            .on_movement = [](Movement movement) {
+                FacePlayer::get_instance().moved(movement);
+                esp_brookesia::agent::RealTimeAgent::get_instance().notice(movement);
+            },
+            .on_lean = [](float lean, bool is_standing) {
+                FacePlayer::get_instance().lean(is_standing ? 0.0F : lean);
+            },
+        });
+#endif
 
         /* Start WiFi provisioning module */
         WifiProvisioning::get_instance().init({

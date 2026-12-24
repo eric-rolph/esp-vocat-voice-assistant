@@ -84,7 +84,6 @@ bool Display::start(const Config &config)
             .h_res = display_iface_->get_info().h_res,
             .v_res = display_iface_->get_info().v_res,
             .is_spi = (panel_driver_specific.bus_type == hal::DisplayPanelIface::BusType::Generic),
-            .core_id = config.emote_task_core,
         });
     }
     BROOKESIA_CHECK_FALSE_RETURN(start_ui_state_machine(), false, "Failed to start UI state machine");
@@ -295,17 +294,24 @@ bool Display::start_expression_emote(int core_id)
         display_iface_->get_driver_specific(panel_driver_specific), false, "Failed to get driver specific"
     );
     auto &display_info = display_iface_->get_info();
+    const bool is_spi = (panel_driver_specific.bus_type == hal::DisplayPanelIface::BusType::Generic);
+#if CONFIG_EXAMPLE_LIVE_FACE
+    // The live face draws most of the time, so the emotes leave internal memory for the connection to the server.
+    const bool is_small = is_spi && (display_info.h_res == FACE_W) && (display_info.v_res == FACE_H);
+#else
+    const bool is_small = false;
+#endif
     // Set emote config
     EmoteHelper::Config config{
         .h_res = display_info.h_res,
         .v_res = display_info.v_res,
-        .buf_pixels = static_cast<size_t>(display_info.h_res * 16),
+        .buf_pixels = static_cast<size_t>(display_info.h_res * (is_small ? 4 : 16)),
         .fps = 30,
         .task_priority = 5,
         .task_stack = 5 * 1024,
         .task_affinity = core_id,
-        .flag_swap_color_bytes = (panel_driver_specific.bus_type == hal::DisplayPanelIface::BusType::Generic),
-        .flag_double_buffer = true,
+        .flag_swap_color_bytes = is_spi,
+        .flag_double_buffer = !is_small,
         .flag_buff_dma = true,
     };
     auto result = EmoteHelper::call_function_sync(

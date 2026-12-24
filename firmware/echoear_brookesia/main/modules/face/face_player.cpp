@@ -17,7 +17,7 @@
 namespace {
 
 constexpr const char *TAG = "Face";
-constexpr int BAND_ROWS = 6;  // one transfer to the screen
+constexpr int BAND_ROWS = 8;  // one transfer to the screen. The buffers take 720 bytes a row of internal memory
 constexpr int BANDS = FACE_H / BAND_ROWS;
 constexpr int BUFFERS = 3;  // one for each core and one on its way to the screen
 constexpr size_t BUFFER_BYTES = FACE_W * BAND_ROWS * sizeof(uint16_t);
@@ -72,17 +72,19 @@ bool FacePlayer::start(const Config &config)
     face_init(esp_random());
     face_coat(CONFIG_EXAMPLE_LIVE_FACE_COAT);
     TaskHandle_t helper = nullptr;
-    const int other_core = portNUM_PROCESSORS > 1 ? 1 - config.core_id : config.core_id;
-    if (xTaskCreatePinnedToCore(send_task, "FaceSend", 2560, this, 4, nullptr, config.core_id) != pdPASS ||
+    // One drawing task on each core, so that they use whatever the sound and the network leave. Without a fixed
+    // core, both could end up on the same one: the chip ties a task that calculates with fractions to a core.
+    // Sending the rows takes little work and goes first, because the drawing waits for it.
+    if (xTaskCreatePinnedToCore(send_task, "FaceSend", 2560, this, 7, nullptr, tskNO_AFFINITY) != pdPASS ||
             xTaskCreatePinnedToCoreWithCaps(
-                help_task, "FaceHelp", STACK_BYTES, this, 2, &helper, other_core, STACK_CAPS
+                help_task, "FaceHelp", STACK_BYTES, this, 2, &helper, 0, STACK_CAPS
             ) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start the face's tasks");
         return false;
     }
     help_task_ = helper;
     if (xTaskCreatePinnedToCoreWithCaps(
-                draw_task, "FaceDraw", STACK_BYTES, this, 2, nullptr, config.core_id, STACK_CAPS
+                draw_task, "FaceDraw", STACK_BYTES, this, 2, nullptr, portNUM_PROCESSORS - 1, STACK_CAPS
             ) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start the face's drawing task");
         return false;
@@ -178,6 +180,18 @@ void FacePlayer::rest(bool rests)
     mind_.rest(rests, now_ms());
 }
 
+void FacePlayer::moved(Movement movement)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    mind_.moved(movement, now_ms());
+}
+
+void FacePlayer::lean(float amount)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    lean_ = amount;
+}
+
 void FacePlayer::touch_down(int x, int y)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -269,7 +283,11 @@ void FacePlayer::draw_task(void *arg)
             is_talking = self->mind_.is_talking(now);
             std::swap(pet, self->pet_);
             std::swap(poked, self->poked_);
-            face_look(self->touch_x_ / 180.0F - 1.0F, self->touch_y_ / 180.0F - 1.0F, self->is_touched_);
+            if (self->is_touched_ || std::fabs(self->lean_) < 0.15F) {
+                face_look(self->touch_x_ / 180.0F - 1.0F, self->touch_y_ / 180.0F - 1.0F, self->is_touched_);
+            } else {
+                face_look(self->lean_ * 1.4F, std::fabs(self->lean_) * 0.4F, true);
+            }
         }
         face_expression(look.expression);
         face_talk(look.talk, look.shape);

@@ -14,8 +14,11 @@ idf_component_register(
     INCLUDE_DIRS "."
     EMBED_TXTFILES ${EMBEDDED_FILES}
     REQUIRES esp_websocket_client mbedtls
-    PRIV_REQUIRES espressif__esp_board_manager
+    PRIV_REQUIRES espressif__esp_board_manager espressif__esp-sr
 )
+
+# modules/echo_canceller.cpp chooses the full duplex echo canceller.
+target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=afe_config_init" "SHELL:-u __wrap_afe_config_init")
 
 # The face is drawn pixel by pixel, so it is always built for speed.
 set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/modules/face/face.c" PROPERTIES

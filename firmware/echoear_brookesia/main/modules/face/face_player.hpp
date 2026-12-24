@@ -15,7 +15,6 @@ public:
         uint32_t h_res = 0;
         uint32_t v_res = 0;
         bool is_spi = false;
-        int core_id = 1;  // the core that set up the screen
     };
 
     static FacePlayer &get_instance()
@@ -50,6 +49,9 @@ public:
     void speaks(bool speaks);
     void rest(bool rests);
 
+    void moved(Movement movement);
+    void lean(float amount);  // to which side it is held: -1 (left) to 1 (right). The eyes slide there
+
     void touch_down(int x, int y);
     void touch_move(int x, int y);
     void touch_up(bool is_tap);
@@ -74,6 +76,7 @@ private:
     bool is_touched_ = false;
     int touch_x_ = 0;
     int touch_y_ = 0;
+    float lean_ = 0;
 
     std::atomic<int> next_band_{0};
     void *help_task_ = nullptr;
