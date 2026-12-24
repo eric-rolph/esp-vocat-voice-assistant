@@ -1,11 +1,14 @@
 #pragma once
 
+#include "sdkconfig.h"
 #include "brookesia/agent_manager/base.hpp"
 #include "esp_websocket_client.h"
 #include "esp_timer.h"
+#include "cJSON.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "realtime_protocol_utils.hpp"
+#include "voice_pitch.hpp"
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -44,6 +47,9 @@ private:
     void on_playback_timer();
     bool parse_server_message(const char *data, size_t len);
     bool send_session_update();
+    bool send_control(const char *json);
+    void show_feeling(const cJSON *item);
+    void finish_feeling_calls(const cJSON *response);
     bool encode_and_send_audio(const uint8_t *data, size_t len);
     void handle_fatal_error(const char *reason);
     void free_psram_buffers();
@@ -55,10 +61,17 @@ private:
     std::atomic<bool> is_active_{false};
     std::atomic<bool> fatal_error_{false};
     std::atomic<uint64_t> last_audio_recv_time_{0};
+    int silent_answers_ = 0;  // answers in a row that only chose a feeling
 
     SemaphoreHandle_t ws_send_mutex_ = nullptr;
     SemaphoreHandle_t playback_mutex_ = nullptr;
     PlaybackWatchdog playback_watchdog_;
+#if CONFIG_EXAMPLE_KITTEN_VOICE
+    static constexpr int VOICE_PITCH_PERCENT = CONFIG_EXAMPLE_KITTEN_VOICE_PITCH;
+#else
+    static constexpr int VOICE_PITCH_PERCENT = 100;
+#endif
+    VoicePitch voice_pitch_{VOICE_PITCH_PERCENT};
 
     // Reusable buffers allocated in PSRAM to avoid fragmentation
     char *base64_buf_ = nullptr;       // For Base64 encoding outgoing audio

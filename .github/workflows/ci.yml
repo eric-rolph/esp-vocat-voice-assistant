@@ -38,6 +38,20 @@ jobs:
             -I firmware/echoear_brookesia/main/modules \
             tests/test_realtime_protocol.cpp -o /tmp/test_realtime_protocol
           /tmp/test_realtime_protocol
+      - name: Compile & run voice pitch tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I firmware/echoear_brookesia/main/modules \
+            tests/test_voice_pitch.cpp -o /tmp/test_voice_pitch
+          /tmp/test_voice_pitch
+      - name: Compile & run live face tests (mouth, feelings, drawing)
+        run: |
+          gcc -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -c firmware/echoear_brookesia/main/modules/face/face.c -o /tmp/face.o
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I firmware/echoear_brookesia/main/modules \
+            tests/test_face.cpp /tmp/face.o -o /tmp/test_face
+          /tmp/test_face
       - name: Validate Python scripts, emote JSON, TLS defaults & secret hygiene
         run: |
           python - <<'PY'

@@ -11,6 +11,7 @@
 #include "brookesia/hal_interface.hpp"
 #include "private/utils.hpp"
 #include "ai_agents.hpp"
+#include "modules/face/face_player.hpp"
 #include "agent_realtime.hpp"
 
 using namespace esp_brookesia;
@@ -420,6 +421,33 @@ void AI_Agents::process_agent_general_events()
     process_agent_general_suspend_status_changed();
 }
 
+// Once the assistant runs, the live face takes over the screen. Messages about Wi-Fi, activation and
+// errors belong to the emote service, which gets the screen back whenever the assistant stops.
+static bool show_face()
+{
+    auto &face = FacePlayer::get_instance();
+    if (!face.is_available()) {
+        return false;
+    }
+    face.rest(false);
+    if (!face.is_shown()) {
+        // Otherwise the emote service keeps drawing frames that nobody sees
+        EmoteHelper::call_function_async(EmoteHelper::FunctionId::HideEmoji);
+        EmoteHelper::call_function_async(EmoteHelper::FunctionId::HideEventMessage);
+        face.show();
+    }
+    return true;
+}
+
+static void hide_face()
+{
+    auto &face = FacePlayer::get_instance();
+    if (face.is_shown()) {
+        face.hide();
+        EmoteHelper::call_function_async(EmoteHelper::FunctionId::RefreshAll);
+    }
+}
+
 void AI_Agents::process_emote_when_general_action_triggered()
 {
     auto slot = [this](const std::string & event_name, const std::string & general_action) {
@@ -457,6 +485,10 @@ void AI_Agents::process_emote_when_general_action_triggered()
             break;
         case AgentHelper::GeneralAction::Sleep: {
             is_sleeping_ = true;
+            if (FacePlayer::get_instance().is_shown()) {
+                FacePlayer::get_instance().rest(true);
+                break;
+            }
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "sleepy");
             if (!is_suspended()) {
                 EmoteHelper::call_function_async(
@@ -475,6 +507,7 @@ void AI_Agents::process_emote_when_general_action_triggered()
             break;
         case AgentHelper::GeneralAction::Stop:
             is_stopped_ = true;
+            hide_face();
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::HideEmoji);
             EmoteHelper::call_function_async(
                 EmoteHelper::FunctionId::SetEventMessage,
@@ -523,6 +556,9 @@ void AI_Agents::process_emote_when_general_event_happened()
             break;
         }
         case AgentHelper::GeneralEvent::Started: {
+            if (show_face()) {
+                break;
+            }
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
             EmoteHelper::call_function_async(
                 EmoteHelper::FunctionId::SetEventMessage,
@@ -531,6 +567,9 @@ void AI_Agents::process_emote_when_general_event_happened()
             break;
         }
         case AgentHelper::GeneralEvent::Awake: {
+            if (show_face()) {
+                break;
+            }
             EmoteHelper::call_function_async(EmoteHelper::FunctionId::SetEmoji, "neutral");
             EmoteHelper::call_function_async(
                 EmoteHelper::FunctionId::SetEventMessage,
@@ -539,6 +578,7 @@ void AI_Agents::process_emote_when_general_event_happened()
             break;
         }
         case AgentHelper::GeneralEvent::Stopped: {
+            hide_face();
             EmoteHelper::call_function_async(
                 EmoteHelper::FunctionId::SetEventMessage, BROOKESIA_DESCRIBE_TO_STR(EmoteHelper::EventMessageType::Idle)
             );
@@ -597,6 +637,12 @@ void AI_Agents::process_emote_when_speaking_status_changed()
 
         BROOKESIA_LOGI("Speaking status changed to %1%", speaking_status);
 
+        if (FacePlayer::get_instance().is_shown()) {
+            FacePlayer::get_instance().speaks(is_speaking);
+            is_speaking_ = is_speaking;
+            return;
+        }
+
         if (is_inactive()) {
             BROOKESIA_LOGD("Agent is inactive, skip");
             return;
@@ -640,6 +686,11 @@ void AI_Agents::process_emote_when_listening_status_changed()
         );
 
         BROOKESIA_LOGI("Listening status changed to %1%", listening_status);
+
+        if (FacePlayer::get_instance().is_shown()) {
+            is_listening_ = is_listening;
+            return;
+        }
 
         if (is_inactive()) {
             BROOKESIA_LOGD("Agent is inactive, skip");
@@ -779,6 +830,10 @@ void AI_Agents::process_emote_when_power_battery_state_changed()
         BROOKESIA_LOG_TRACE_GUARD();
         BROOKESIA_LOGD("Params: event_name(%1%), state(%2%)", event_name, state);
 
+        if (FacePlayer::get_instance().is_shown()) {
+            return;
+        }
+
         if (is_inactive()) {
             BROOKESIA_LOGD("Agent is inactive, skip");
             return;
@@ -822,6 +877,11 @@ void AI_Agents::process_emote_when_emote_got()
 
         if (is_inactive()) {
             BROOKESIA_LOGD("Agent is sleeping or suspended or stopped, skip");
+            return;
+        }
+
+        if (FacePlayer::get_instance().is_shown()) {
+            FacePlayer::get_instance().feel(emote);
             return;
         }
 
@@ -999,6 +1059,7 @@ void AI_Agents::process_wifi_events()
 
         switch (soft_ap_event_enum) {
         case WifiHelper::SoftApEvent::Started: {
+            hide_face();
             auto task_func = [this]() {
                 BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
                 auto get_soft_ap_params_result = WifiHelper::call_function_sync<boost::json::object>(
