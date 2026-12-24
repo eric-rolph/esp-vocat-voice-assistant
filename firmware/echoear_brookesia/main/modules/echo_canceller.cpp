@@ -1,9 +1,11 @@
-// Lets the assistant hear you while it talks.
+// Lets the assistant hear you while it talks, without mistaking its own voice or room noise for speech.
 //
 // The audio component starts Espressif's audio front end for speech recognition. Its echo canceller leaves so much
-// of the assistant's own voice behind that the assistant took it for a person and interrupted itself. The full
-// duplex one is made for talking and listening at the same time, but the component has no setting for it, so the
-// linker sends the component's call here (see --wrap in CMakeLists.txt).
+// of the assistant's own voice behind that the assistant took it for a person and interrupted itself. It also leaves
+// AGC on, which pumps up residual echo and background noise right before VoiceInput boosts the signal. Linker wrappers
+// (--wrap in CMakeLists.txt) switch to the full duplex front end and fix the final AFE settings before creation.
+// Local WebRTC noise suppression is kept off: running it inside afe_feed pushes Core 1 past 100% real-time load, and
+// OpenAI's Realtime API already applies far-field noise reduction server-side.
 #include <cstring>
 
 #include "esp_afe_config.h"
@@ -12,6 +14,8 @@
 extern "C" afe_config_t *__real_afe_config_init(
     const char *input_format, srmodel_list_t *models, afe_type_t type, afe_mode_t mode
 );
+
+extern "C" void __real_afe_config_print(const afe_config_t *afe_config);
 
 extern "C" afe_config_t *__wrap_afe_config_init(
     const char *input_format, srmodel_list_t *models, afe_type_t type, afe_mode_t mode
@@ -30,4 +34,24 @@ extern "C" afe_config_t *__wrap_afe_config_init(
     config->aec_nlp_level = AEC_NLP_LEVEL_AGGR;
     ESP_LOGI("EchoCanceller", "Full duplex, channels %s, filter length %d", input_format, config->aec_filter_length);
     return config;
+}
+
+extern "C" void __wrap_afe_config_print(const afe_config_t *afe_config)
+{
+    if (afe_config && afe_config->afe_type == AFE_TYPE_FD && afe_config->pcm_config.ref_num > 0) {
+        // av_processor allocates afe_cfg on the heap and mutates se_init/agc_init/vad_* right after
+        // afe_config_init(), then prints it immediately before create_from_config().
+        auto *cfg = const_cast<afe_config_t *>(afe_config);
+        if (cfg->pcm_config.mic_num <= 1) {
+            cfg->se_init = false;  // 2-mic BSS does not apply to a single active microphone
+        }
+        cfg->ns_init = false;      // avoid Core 1 starvation; server-side far_field NR handles background noise
+        // Disable AFE AGC so quiet pauses and residual echo are not amplified before VoiceInput's fixed gain.
+        cfg->agc_init = false;
+        cfg->vad_mode = VAD_MODE_4;
+        if (cfg->vad_min_speech_ms < 128) {
+            cfg->vad_min_speech_ms = 128;  // filter out brief single-frame clicks/knocks
+        }
+    }
+    __real_afe_config_print(afe_config);
 }

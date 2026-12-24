@@ -56,6 +56,12 @@ jobs:
             -I firmware/echoear_brookesia/main/modules \
             tests/test_voice_input.cpp -o /tmp/test_voice_input
           /tmp/test_voice_input
+      - name: Compile & run barge-in gate tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I firmware/echoear_brookesia/main/modules \
+            tests/test_barge_in_gate.cpp -o /tmp/test_barge_in_gate
+          /tmp/test_barge_in_gate
       - name: Compile & run speech buffer tests
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \

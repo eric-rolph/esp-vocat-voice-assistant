@@ -1,0 +1,373 @@
+// Prevents residual speaker echo and short room/handling noises from interrupting the assistant
+// while keeping normal listening open and preserving the first syllable when a person barges in.
+//
+// Pure C++ without hardware dependencies so it is unit-tested on the host under ASan/UBSan.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace esp_brookesia::agent {
+
+class BargeInGate {
+public:
+    struct Config {
+        uint32_t sample_rate_hz = 24000;
+        // 1st-order high-pass coefficient (~118 Hz at 24 kHz): strips DC, desk thumps & chassis bumps.
+        float hpf_alpha = 0.97F;
+        // How long after the last speaker audio we still treat residual echo as possible (DMA + room tail).
+        uint64_t playback_tail_ms = 360;
+        // Initial AEC convergence window when playback starts from silence.
+        uint64_t playback_start_hold_ms = 240;
+        // Extra threshold multiplier during playback_start_hold_ms.
+        float start_hold_mult = 1.35F;
+        // Minimum HPF RMS (on 16-bit 24 kHz post-VoiceInput audio) to consider barge-in during playback.
+        float min_barge_in_rms = 650.0F;
+        // Adaptive residual-echo floor bounds and multiplier.
+        float initial_echo_floor = 180.0F;
+        float echo_floor_min = 100.0F;
+        float echo_floor_max = 450.0F;
+        float echo_floor_mult = 2.4F;
+        // Floor proportional to 600 ms peak-held speaker RMS (covers decoder + I2S DMA + room reverb delay).
+        float speaker_echo_ratio = 0.22F;
+        // Consecutive speech frames (60 ms each) required to confirm barge-in during playback.
+        int confirm_frames_vad = 4;     // 240 ms sustained speech (rejects short echo syllables & knocks)
+        int confirm_frames_no_vad = 5;  // 300 ms when local AFE VAD explicitly reports silence
+        // Extra RMS multiplier required to override a negative local AFE VAD.
+        float no_vad_rms_mult = 1.45F;
+        // Hangover to keep streaming after barge-in opens so speech pauses don't clip the user's turn.
+        uint64_t hangover_ms = 600;
+        // Max pre-roll frames kept so the start of an interrupting word is not clipped when confirmed.
+        size_t max_pre_roll_frames = 5;
+        // Spectral/temporal sanity bounds for human speech (at 24 kHz).
+        float min_zcr = 0.008F;   // ~96 Hz
+        float max_zcr = 0.34F;    // ~4.1 kHz
+        // Minimum fraction of frame energy above the 120 Hz HPF (rejects 40-50 Hz thumps while passing deep voices).
+        float min_hpf_energy_ratio = 0.35F;
+        // Minimum number of 15 ms sub-frames (out of 4) with speech-level energy (rejects 15 ms clicks).
+        int min_active_subframes = 2;
+    };
+
+    enum class Decision {
+        PassThrough = 0,   // Listening at rest, or barge-in already open
+        Suppressed,        // During playback: residual echo or unconfirmed noise replaced with silence
+        BargeInTriggered,  // During playback: sustained human speech confirmed, pre-roll flushed
+    };
+
+    struct FrameStats {
+        float rms = 0.0F;
+        float threshold = 0.0F;
+        float peak_speaker_rms = 0.0F;
+        float zcr = 0.0F;
+        float hpf_ratio = 1.0F;
+        int active_subframes = 0;
+        int confirm_frames = 0;
+        bool in_playback = false;
+        Decision decision = Decision::PassThrough;
+    };
+
+    BargeInGate() : BargeInGate(Config{}) {}
+    explicit BargeInGate(const Config &config)
+        : config_(config), echo_floor_(config.initial_echo_floor) {}
+
+    void reset() {
+        hpf_prev_in_ = 0.0F;
+        hpf_prev_out_ = 0.0F;
+        was_speaking_ = false;
+        last_speaking_ms_ = 0;
+        playback_start_ms_ = 0;
+        barge_in_open_ = false;
+        last_barge_in_ms_ = 0;
+        confirm_frames_ = 0;
+        echo_floor_ = config_.initial_echo_floor;
+        speaker_hist_.fill(0.0F);
+        speaker_hist_pos_ = 0;
+        clear_pre_roll();
+    }
+
+    // Call when playback is explicitly cancelled (e.g. server VAD confirmed speech_started).
+    void on_playback_stopped() {
+        was_speaking_ = false;
+        last_speaking_ms_ = 0;
+        barge_in_open_ = false;
+        confirm_frames_ = 0;
+        speaker_hist_.fill(0.0F);
+        speaker_hist_pos_ = 0;
+        clear_pre_roll();
+    }
+
+    // Processes one 16-bit little-endian PCM frame and writes the output PCM bytes to `out` (clears `out` first).
+    // When BargeInTriggered, `out` contains the buffered pre-roll frames followed by the current frame.
+    // When Suppressed, `out` contains `size` zero bytes (silence) so server VAD stays cleanly silent.
+    FrameStats process(
+        const uint8_t *pcm,
+        size_t size,
+        bool is_speaking,
+        bool afe_vad_known,
+        bool afe_vad_speech,
+        float speaker_rms,
+        uint64_t now_ms,
+        std::vector<uint8_t> &out
+    ) {
+        out.clear();
+        FrameStats stats{};
+        const size_t samples = size / 2;
+        if (!pcm || samples == 0) {
+            return stats;
+        }
+
+        // 1. Apply gentle 120 Hz HPF and gather frame energy/ZCR/subframe stats in one pass.
+        cleaned_.resize(samples * 2);
+        float raw_energy = 0.0F;
+        float hpf_energy = 0.0F;
+        float sub_energy[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+        size_t sub_count[4] = {0, 0, 0, 0};
+        uint32_t crossings = 0;
+        float prev_y = hpf_prev_out_;
+
+        for (size_t i = 0; i < samples; ++i) {
+            const float x = static_cast<float>(static_cast<int16_t>(
+                static_cast<uint16_t>(pcm[2 * i]) | (static_cast<uint16_t>(pcm[2 * i + 1]) << 8)
+            ));
+            const float y = config_.hpf_alpha * (hpf_prev_out_ + x - hpf_prev_in_);
+            hpf_prev_in_ = x;
+            hpf_prev_out_ = y;
+
+            const float clamped = std::clamp(y, -32768.0F, 32767.0F);
+            const auto s16 = static_cast<int16_t>(clamped);
+            cleaned_[2 * i] = static_cast<uint8_t>(s16 & 0xFF);
+            cleaned_[2 * i + 1] = static_cast<uint8_t>((s16 >> 8) & 0xFF);
+
+            raw_energy += x * x;
+            const float y2 = clamped * clamped;
+            hpf_energy += y2;
+            const size_t sub = (i * 4) / samples;
+            sub_energy[sub] += y2;
+            sub_count[sub]++;
+
+            if (i > 0 && ((prev_y >= 0.0F && clamped < 0.0F) || (prev_y < 0.0F && clamped >= 0.0F))) {
+                crossings++;
+            }
+            prev_y = clamped;
+        }
+
+        const float rms = std::sqrt(hpf_energy / static_cast<float>(samples));
+        const float zcr = samples > 1 ? static_cast<float>(crossings) / static_cast<float>(samples - 1) : 0.0F;
+        const float hpf_ratio = raw_energy > 1.0F ? std::clamp(hpf_energy / raw_energy, 0.0F, 1.0F) : 1.0F;
+        stats.rms = rms;
+        stats.zcr = zcr;
+        stats.hpf_ratio = hpf_ratio;
+
+        // 2. Track playback state + acoustic tail + 360 ms delayed peak speaker envelope.
+        speaker_hist_[speaker_hist_pos_] = is_speaking ? speaker_rms : 0.0F;
+        speaker_hist_pos_ = (speaker_hist_pos_ + 1) % SPEAKER_HIST_FRAMES;
+        float peak_speaker_rms = 0.0F;
+        for (float v : speaker_hist_) {
+            peak_speaker_rms = std::max(peak_speaker_rms, v);
+        }
+        stats.peak_speaker_rms = peak_speaker_rms;
+
+        if (is_speaking) {
+            if (!was_speaking_) {
+                playback_start_ms_ = now_ms;
+                barge_in_open_ = false;
+                confirm_frames_ = 0;
+                clear_pre_roll();
+            }
+            last_speaking_ms_ = now_ms;
+        }
+        was_speaking_ = is_speaking;
+
+        const bool in_playback = is_speaking ||
+            (last_speaking_ms_ != 0 && now_ms < last_speaking_ms_ + config_.playback_tail_ms);
+        stats.in_playback = in_playback;
+
+        // 3. Listening mode (not talking): pass HPF-cleaned audio straight through with zero delay.
+        if (!in_playback) {
+            barge_in_open_ = false;
+            confirm_frames_ = 0;
+            clear_pre_roll();
+            out.assign(cleaned_.begin(), cleaned_.end());
+            stats.decision = Decision::PassThrough;
+            return stats;
+        }
+
+        // 4. Playback mode: compute dynamic threshold above residual echo & delayed peak speaker level.
+        float thresh = std::max({
+            config_.min_barge_in_rms,
+            echo_floor_ * config_.echo_floor_mult,
+            peak_speaker_rms * config_.speaker_echo_ratio
+        });
+        if (now_ms < playback_start_ms_ + config_.playback_start_hold_ms) {
+            thresh *= config_.start_hold_mult;
+        }
+        stats.threshold = thresh;
+
+        int active_subs = 0;
+        const float sub_thresh = thresh * 0.55F;
+        for (int k = 0; k < 4; ++k) {
+            if (sub_count[k] > 0) {
+                const float s_rms = std::sqrt(sub_energy[k] / static_cast<float>(sub_count[k]));
+                if (s_rms >= sub_thresh) {
+                    active_subs++;
+                }
+            }
+        }
+        stats.active_subframes = active_subs;
+
+        // If barge-in already opened, stream continuously with hangover.
+        if (barge_in_open_) {
+            if (rms >= thresh * 0.5F || (afe_vad_known && afe_vad_speech)) {
+                last_barge_in_ms_ = now_ms;
+            }
+            out.assign(cleaned_.begin(), cleaned_.end());
+            if (now_ms >= last_barge_in_ms_ + config_.hangover_ms) {
+                barge_in_open_ = false;
+                confirm_frames_ = 0;
+            }
+            stats.decision = Decision::PassThrough;
+            return stats;
+        }
+
+        const bool vad_agrees = !afe_vad_known || afe_vad_speech;
+        const float req_rms = vad_agrees ? thresh : (thresh * config_.no_vad_rms_mult);
+        const int need_frames = vad_agrees ? config_.confirm_frames_vad : config_.confirm_frames_no_vad;
+
+        const bool is_candidate =
+            (rms >= req_rms) &&
+            (active_subs >= config_.min_active_subframes) &&
+            (zcr >= config_.min_zcr && zcr <= config_.max_zcr) &&
+            (hpf_ratio >= config_.min_hpf_energy_ratio);
+
+        if (is_candidate) {
+            confirm_frames_++;
+            stats.confirm_frames = confirm_frames_;
+            push_pre_roll(cleaned_);
+            if (confirm_frames_ >= need_frames) {
+                barge_in_open_ = true;
+                last_barge_in_ms_ = now_ms;
+                flush_pre_roll(out);
+                stats.decision = Decision::BargeInTriggered;
+                return stats;
+            }
+            out.assign(samples * 2, 0);
+            stats.decision = Decision::Suppressed;
+            return stats;
+        }
+
+        // Not a barge-in candidate: reset confirmation, update spike-safe echo floor, keep 1 lead-in frame.
+        confirm_frames_ = 0;
+        stats.confirm_frames = 0;
+        if (is_speaking) {
+            const float sample_rms = std::min(rms, thresh);
+            const float alpha = sample_rms > echo_floor_ ? 0.08F : 0.03F;
+            echo_floor_ = std::clamp(
+                echo_floor_ + alpha * (sample_rms - echo_floor_),
+                config_.echo_floor_min,
+                config_.echo_floor_max
+            );
+        }
+        clear_pre_roll();
+        push_pre_roll(cleaned_);
+        out.assign(samples * 2, 0);
+        stats.decision = Decision::Suppressed;
+        return stats;
+    }
+
+    // Scales playback PCM (-5.2 dB) and softly limits peaks so the 3 W speaker and enclosure
+    // stay linear for hardware AEC even when board volume is set near maximum.
+    static void limit_playback_for_aec(
+        uint8_t *pcm,
+        size_t size,
+        float scale = 0.55F,
+        float knee = 12000.0F,
+        float ceiling = 16000.0F
+    ) {
+        if (!pcm || size < 2) {
+            return;
+        }
+        const float room = std::max(1.0F, ceiling - knee);
+        const size_t samples = size / 2;
+        for (size_t i = 0; i < samples; ++i) {
+            const float x = static_cast<float>(static_cast<int16_t>(
+                static_cast<uint16_t>(pcm[2 * i]) | (static_cast<uint16_t>(pcm[2 * i + 1]) << 8)
+            ));
+            float v = x * scale;
+            const float mag = std::fabs(v);
+            if (mag > knee) {
+                const float over = mag - knee;
+                v = std::copysign(knee + room * over / (room + over), v);
+            }
+            const auto s16 = static_cast<int16_t>(std::clamp(v, -32768.0F, 32767.0F));
+            pcm[2 * i] = static_cast<uint8_t>(s16 & 0xFF);
+            pcm[2 * i + 1] = static_cast<uint8_t>((s16 >> 8) & 0xFF);
+        }
+    }
+
+    float echo_floor() const { return echo_floor_; }
+    bool is_barge_in_open() const { return barge_in_open_; }
+
+private:
+    static constexpr size_t MAX_SLOTS = 8;
+    static constexpr size_t SPEAKER_HIST_FRAMES = 10;  // 600 ms sliding peak covering playback FIFO + room tail
+
+    void clear_pre_roll() {
+        pre_head_ = 0;
+        pre_count_ = 0;
+    }
+
+    void push_pre_roll(const std::vector<uint8_t> &frame) {
+        const size_t cap = std::min(config_.max_pre_roll_frames, MAX_SLOTS);
+        if (cap == 0) {
+            return;
+        }
+        size_t idx = (pre_head_ + pre_count_) % cap;
+        if (pre_count_ == cap) {
+            idx = pre_head_;
+            pre_head_ = (pre_head_ + 1) % cap;
+        } else {
+            pre_count_++;
+        }
+        pre_slots_[idx].assign(frame.begin(), frame.end());
+    }
+
+    void flush_pre_roll(std::vector<uint8_t> &out) {
+        const size_t cap = std::min(config_.max_pre_roll_frames, MAX_SLOTS);
+        if (cap == 0 || pre_count_ == 0) {
+            return;
+        }
+        size_t total = 0;
+        for (size_t i = 0; i < pre_count_; ++i) {
+            total += pre_slots_[(pre_head_ + i) % cap].size();
+        }
+        out.reserve(total);
+        for (size_t i = 0; i < pre_count_; ++i) {
+            const auto &f = pre_slots_[(pre_head_ + i) % cap];
+            out.insert(out.end(), f.begin(), f.end());
+        }
+        clear_pre_roll();
+    }
+
+    Config config_{};
+    float hpf_prev_in_ = 0.0F;
+    float hpf_prev_out_ = 0.0F;
+    bool was_speaking_ = false;
+    uint64_t last_speaking_ms_ = 0;
+    uint64_t playback_start_ms_ = 0;
+    bool barge_in_open_ = false;
+    uint64_t last_barge_in_ms_ = 0;
+    int confirm_frames_ = 0;
+    float echo_floor_ = 180.0F;
+    std::array<float, SPEAKER_HIST_FRAMES> speaker_hist_{};
+    size_t speaker_hist_pos_ = 0;
+    std::vector<uint8_t> cleaned_;
+    std::array<std::vector<uint8_t>, MAX_SLOTS> pre_slots_;
+    size_t pre_head_ = 0;
+    size_t pre_count_ = 0;
+};
+
+} // namespace esp_brookesia::agent

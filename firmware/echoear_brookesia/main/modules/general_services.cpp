@@ -79,6 +79,8 @@ void GeneralServices::init_audio()
     );
 
     AudioHelper::DecoderStaticConfig decoder_static_config{};
+    // Keep playback decoding on Core 0 so Core 1 stays free for AEC (afe_feed) and face rendering.
+    decoder_static_config.feeder_task.core_id = 0;
     auto decoder_static_result = AudioHelper::call_function_sync(
                                      AudioHelper::FunctionId::SetDecoderStaticConfig, BROOKESIA_DESCRIBE_TO_JSON(decoder_static_config).as_object()
                                  );
