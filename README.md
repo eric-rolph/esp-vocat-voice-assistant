@@ -16,7 +16,7 @@ The board talks straight to OpenAI's Realtime API. You don't need a server or pr
 >
 > **Your API key is stored on the board** as part of the firmware. Use a separate key that you can revoke, and don't share the board or its `build` files.
 
-**Project status:** this version runs on a real ESP-VoCat v1.2. It joins Wi-Fi, connects to OpenAI, hears you, and answers with the live face and the kitten voice. Two things still need work: the connection can drop just as it starts to speak (it then reconnects by itself), and the face draws about 11 frames a second.
+**Project status:** still being worked on. On a real ESP-VoCat v1.2, this version joins Wi-Fi, connects to OpenAI, hears you, and starts to answer with the live face and the kitten voice. But in a one-minute test all 8 connections to OpenAI dropped, so no answer finished. Seven of them dropped because the board ran out of internal memory. The board reconnects by itself, and a fix is next. The face draws about 11 frames a second.
 
 ## What you need
 
