@@ -19,6 +19,7 @@
 #include "screens/settings.hpp"
 #include "screens/emote.hpp"
 #include "modules/face/face_player.hpp"
+#include "modules/agent_realtime.hpp"
 #include "display.hpp"
 
 using namespace esp_brookesia;
@@ -99,6 +100,7 @@ bool Display::start(const Config &config)
         connect_gesture_press_signal([is_face_touched](const GestureInfo & info) {
             if (is_face_touched(info)) {
                 FacePlayer::get_instance().touch_down(info.start_x, info.start_y);
+                esp_brookesia::agent::RealTimeAgent::get_instance().note_activity();
             }
         });
         // Monitor pressing event

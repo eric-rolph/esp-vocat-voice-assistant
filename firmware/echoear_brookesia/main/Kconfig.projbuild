@@ -140,6 +140,15 @@ menu "Example Configuration"
                 Keep streaming microphone audio while the assistant is speaking when
                 hardware AEC (reference channel 'R' in mic layout) is active so OpenAI
                 server VAD can detect user barge-in.
+
+        config EXAMPLE_AGENTS_REALTIME_IDLE_SLEEP_SECONDS
+            int "Idle sleep timeout in seconds (0 disables auto-sleep)"
+            range 0 3600
+            default 90
+            help
+                Put the assistant to sleep and stop streaming microphone audio to OpenAI
+                after this many seconds of silence. Say "Hi, ESP" to wake it back up.
+                Set to 0 to stay awake continuously.
     endif
 
     config EXAMPLE_LIVE_FACE

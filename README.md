@@ -12,7 +12,7 @@ Firmware that turns Espressif's ESP-VoCat v1.2 board (also called Echo Ear) into
 The board talks straight to OpenAI's Realtime API. You don't need a server or proxy, but you do need Wi-Fi and an OpenAI API key.
 
 > [!IMPORTANT]
-> **This is not an offline assistant.** It starts sending microphone audio to OpenAI as soon as it connects, without waiting for a wake word. It stops sending while it is asleep, and "Hi, ESP" wakes it.
+> **This is not an offline assistant.** It starts sending microphone audio to OpenAI as soon as it connects, without waiting for a wake word. After 90 seconds of silence it goes to sleep and stops sending until "Hi, ESP" wakes it.
 >
 > **Your API key is stored on the board** as part of the firmware. Use a separate key that you can revoke, and don't share the board or its `build` files.
 
@@ -77,6 +77,7 @@ Open **Example Configuration**. Under **Enable OpenAI Realtime agent**, set:
 | **Kitten voice** | On by default. See [The face and voice](#the-face-and-voice) | `EXAMPLE_KITTEN_VOICE` |
 | **System prompt** | Default is a short prompt for a helpful, concise assistant | `EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT` |
 | **Allow mic streaming during playback** | On by default, so you can interrupt it. Turn it off if it interrupts itself | `EXAMPLE_AGENTS_REALTIME_ENABLE_BARGE_IN` |
+| **Idle sleep timeout** | Default `90` seconds (`0` stays awake). Stops sending audio until "Hi, ESP" wakes it | `EXAMPLE_AGENTS_REALTIME_IDLE_SLEEP_SECONDS` |
 
 **If you already have an `sdkconfig` from an earlier build, change the model yourself.** That file keeps the old default, `gpt-4o-realtime-preview`, which OpenAI [shut down on 7 May 2026](https://developers.openai.com/api/docs/deprecations).
 

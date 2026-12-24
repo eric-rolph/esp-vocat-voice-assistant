@@ -53,6 +53,14 @@ constexpr bool is_barge_in_enabled() {
 #endif
 }
 
+constexpr uint64_t idle_sleep_timeout_ms() {
+#ifdef CONFIG_EXAMPLE_AGENTS_REALTIME_IDLE_SLEEP_SECONDS
+    return static_cast<uint64_t>(CONFIG_EXAMPLE_AGENTS_REALTIME_IDLE_SLEEP_SECONDS) * 1000ULL;
+#else
+    return 90ULL * 1000ULL;
+#endif
+}
+
 constexpr bool is_hardware_aec_active() {
 #if defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32P4)
 #ifdef CONFIG_BROOKESIA_HAL_ADAPTOR_AUDIO_CODEC_RECORDER_MIC_LAYOUT
@@ -236,6 +244,7 @@ void RealTimeAgent::on_playback_timer()
             ESP_LOGI(TAG, "Playback timeout, resetting speaking state");
         }
         reset_speaking_state();
+        note_activity();
     } else if (outcome.action == PlaybackWatchdog::TimerOutcome::Action::Rearm && playback_timer_) {
         esp_timer_stop(playback_timer_);
         esp_timer_start_once(playback_timer_, ms_to_us_saturating(outcome.delay_ms));
@@ -251,6 +260,11 @@ void RealTimeAgent::handle_fatal_error(const char *reason)
     const bool already_fatal = fatal_error_.exchange(true);
     is_ws_connected_.store(false);
     session_configured_.store(false);
+    is_user_speaking_.store(false);
+    {
+        const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+        idle_sleep_timer_.disarm();
+    }
 
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, pdMS_TO_TICKS(100)) == pdTRUE) {
         if (playback_timer_) {
@@ -321,7 +335,14 @@ bool RealTimeAgent::on_activate()
     session_configured_.store(false);
     is_speaking_.store(false);
     is_active_.store(false);
+    is_sleeping_.store(false);
+    is_user_speaking_.store(false);
     fatal_error_.store(false);
+    {
+        const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+        idle_sleep_timer_.set_timeout_ms(idle_sleep_timeout_ms());
+        idle_sleep_timer_.disarm();
+    }
     last_audio_recv_time_.store(0);
     afe_vad_seen_.store(false);
     afe_vad_active_.store(false);
@@ -463,8 +484,16 @@ bool RealTimeAgent::on_startup()
     ESP_LOGI(TAG, "Starting RealTimeAgent...");
 
     is_active_.store(true);
+    is_sleeping_.store(false);
+    is_user_speaking_.store(false);
     is_microphone_on_.store(false);
-    startup_ms_.store(static_cast<uint64_t>(esp_timer_get_time() / 1000));
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    {
+        const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+        idle_sleep_timer_.set_timeout_ms(idle_sleep_timeout_ms());
+        idle_sleep_timer_.arm(now_ms);
+    }
+    startup_ms_.store(now_ms);
     if (send_task_) {
         xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));  // it connects once the microphone is on
     }
@@ -485,6 +514,11 @@ void RealTimeAgent::on_shutdown()
     session_configured_.store(false);
     is_active_.store(false);
     is_speaking_.store(false);
+    is_user_speaking_.store(false);
+    {
+        const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+        idle_sleep_timer_.disarm();
+    }
 
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
         if (playback_timer_) {
@@ -528,6 +562,17 @@ void RealTimeAgent::on_shutdown()
 bool RealTimeAgent::on_sleep()
 {
     ESP_LOGI(TAG, "Sleeping RealTimeAgent...");
+    is_sleeping_.store(true);
+    is_user_speaking_.store(false);
+    {
+        const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+        idle_sleep_timer_.disarm();
+    }
+    if (heard_) {
+        const std::lock_guard<std::mutex> lock(heard_mutex_);
+        heard_->clear();
+    }
+    barge_in_gate_.on_playback_stopped();
     drop_speech();
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
         if (playback_timer_) {
@@ -549,8 +594,42 @@ bool RealTimeAgent::on_sleep()
 bool RealTimeAgent::on_wakeup()
 {
     ESP_LOGI(TAG, "Waking up RealTimeAgent...");
+    is_sleeping_.store(false);
+    is_user_speaking_.store(false);
+    barge_in_gate_.on_playback_stopped();
+    {
+        const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+        idle_sleep_timer_.arm(static_cast<uint64_t>(esp_timer_get_time() / 1000));
+    }
+    set_listening(true);
     trigger_general_event(GeneralEvent::Awake);
     return true;
+}
+
+void RealTimeAgent::note_activity()
+{
+    const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+    idle_sleep_timer_.note_activity(static_cast<uint64_t>(esp_timer_get_time() / 1000));
+}
+
+void RealTimeAgent::request_idle_sleep()
+{
+    ESP_LOGI(TAG, "Idle for %u s with no speech; putting assistant to sleep",
+             static_cast<unsigned>(idle_sleep_timeout_ms() / 1000ULL));
+    auto scheduler = get_task_scheduler();
+    if (scheduler) {
+        scheduler->post([this]() {
+            if (!is_active_.load() || fatal_error_.load() || is_sleeping_.load()) {
+                return;
+            }
+            if (helper::Manager::is_running()) {
+                helper::Manager::call_function_async(
+                    helper::Manager::FunctionId::TriggerGeneralAction,
+                    BROOKESIA_DESCRIBE_TO_STR(GeneralAction::Sleep)
+                );
+            }
+        });
+    }
 }
 
 bool RealTimeAgent::send_session_update()
@@ -672,6 +751,9 @@ bool RealTimeAgent::send_control(const char *json)
 
 void RealTimeAgent::notice(Movement movement)
 {
+    if (is_sleeping_.load()) {
+        return;
+    }
     const char *what = nullptr;
     switch (movement) {
     case Movement::PickedUp: what = "picked you up"; break;
@@ -682,6 +764,7 @@ void RealTimeAgent::notice(Movement movement)
     case Movement::Landed: what = "let you fall"; break;
     default: return;
     }
+    note_activity();
     const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
     if (!session_configured_.load() || (noticed_ms_ != 0 && now_ms < noticed_ms_ + (movement == noticed_ ? 30000 : 3000))) {
         return;
@@ -749,7 +832,8 @@ void RealTimeAgent::finish_feeling_calls(const cJSON *response)
 
 bool RealTimeAgent::encode_and_send_audio(const uint8_t *data, size_t len)
 {
-    if (!is_ws_connected_.load() || !session_configured_.load() || fatal_error_.load() || !data || len == 0) {
+    if (!is_ws_connected_.load() || !session_configured_.load() || fatal_error_.load() ||
+        is_sleeping_.load() || !data || len == 0) {
         // Silently drop — don't log here to avoid flooding the console
         return false;
     }
@@ -760,7 +844,7 @@ bool RealTimeAgent::encode_and_send_audio(const uint8_t *data, size_t len)
 
     bool ok = false;
     if (is_ws_connected_.load() && session_configured_.load() && !fatal_error_.load() &&
-        ws_client_ && json_send_buf_) {
+        !is_sleeping_.load() && ws_client_ && json_send_buf_) {
         static constexpr std::string_view START = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"";
         static constexpr std::string_view END = "\"}";
         std::memcpy(json_send_buf_, START.data(), START.size());
@@ -1036,11 +1120,27 @@ bool RealTimeAgent::on_encoder_data_ready(const uint8_t *data, size_t data_size)
     if (!is_microphone_on_.exchange(true)) {
         quiet_microphone();
     }
+    if (is_sleeping_.load()) {
+        return true;
+    }
+    const bool is_talking = is_speaking_.load() || is_speaking();
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    const bool busy = is_talking || is_user_speaking_.load() ||
+        (afe_vad_seen_.load() && afe_vad_active_.load());
+    bool should_sleep = false;
+    {
+        const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+        should_sleep = idle_sleep_timer_.poll_should_sleep(now_ms, busy);
+    }
+    if (should_sleep) {
+        request_idle_sleep();
+        return true;
+    }
+
     voice_piece_.clear();
     voice_input_.convert(data, data_size, voice_piece_);
     data = voice_piece_.data();
     data_size = voice_piece_.size();
-    const bool is_talking = is_speaking_.load() || is_speaking();
     FacePlayer::get_instance().hear(data, data_size);
     measure_microphone(data, data_size, is_talking);
     if (should_drop_mic_while_speaking(
@@ -1051,7 +1151,6 @@ bool RealTimeAgent::on_encoder_data_ready(const uint8_t *data, size_t data_size)
         return true;
     }
 
-    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
     if (playback_cancelled_.exchange(false)) {
         barge_in_gate_.on_playback_stopped();
     }
@@ -1179,6 +1278,7 @@ void RealTimeAgent::handle_sound(const sound_message::Sound &sound)
     if (sound.base64.empty() || !decode_buf_) {
         return;
     }
+    note_activity();
     const auto size = sound_message::decode(sound.base64, decode_buf_, decode_buf_size_);
     if (!size) {
         ESP_LOGE(TAG, "Unreadable sound of %u letters", static_cast<unsigned>(sound.base64.size()));
@@ -1241,6 +1341,9 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
 
     if (type_sv == "session.created" || type_sv == "session.updated") {
         ESP_LOGI(TAG, "Session event: %s", type->valuestring);
+        if (type_sv == "session.updated") {
+            note_activity();
+        }
     }
     else if (type_sv == "response.audio.delta" || type_sv == "response.output_audio.delta") {
         handle_sound({cjson_str_or_empty(root, "response_id"), cjson_str_or_empty(root, "item_id"),
@@ -1254,6 +1357,7 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
         show_feeling(cJSON_GetObjectItemCaseSensitive(root, "item"));
     }
     else if (type_sv == "response.done") {
+        note_activity();
         finish_feeling_calls(cJSON_GetObjectItemCaseSensitive(root, "response"));
         const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
         cJSON *resp = cJSON_GetObjectItemCaseSensitive(root, "response");
@@ -1275,6 +1379,8 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
     }
     else if (type_sv == "input_audio_buffer.speech_started") {
         ESP_LOGI(TAG, "User speech detected by server VAD");
+        is_user_speaking_.store(true);
+        note_activity();
         speech_reminder_.person_spoke();
         forget_unheard_speech();
         drop_speech();
@@ -1303,6 +1409,8 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
     }
     else if (type_sv == "input_audio_buffer.speech_stopped") {
         ESP_LOGI(TAG, "User speech ended (server VAD)");
+        is_user_speaking_.store(false);
+        note_activity();
         FacePlayer::get_instance().person_talks(false);
     }
     else if (type_sv == "error") {

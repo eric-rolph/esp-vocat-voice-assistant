@@ -348,6 +348,48 @@ static void test_speech_reminder() {
   assert(reminder.should_ask(true, false));
 }
 
+static void test_idle_sleep_timer() {
+  esp_brookesia::agent::IdleSleepTimer timer(0);
+  timer.arm(1000);
+  assert(!timer.is_armed());
+  assert(!timer.poll_should_sleep(100000, false));
+
+  timer.set_timeout_ms(90000);
+  timer.arm(1000);
+  assert(timer.is_armed());
+  assert(!timer.is_sleep_requested());
+
+  // Stays awake right before deadline, triggers once at deadline, then latches.
+  assert(!timer.poll_should_sleep(90999, false));
+  assert(timer.poll_should_sleep(91000, false));
+  assert(timer.is_sleep_requested());
+  assert(!timer.poll_should_sleep(150000, false));
+
+  // Re-arm starts a fresh cycle; note_activity resets the countdown.
+  timer.arm(100000);
+  assert(!timer.poll_should_sleep(160000, false));
+  timer.note_activity(160000);
+  assert(!timer.poll_should_sleep(249999, false));
+  assert(timer.poll_should_sleep(250000, false));
+
+  // Busy (user or assistant speaking) prevents sleep and advances the baseline.
+  timer.arm(200000);
+  assert(!timer.poll_should_sleep(320000, true));
+  assert(!timer.poll_should_sleep(409999, false));
+  assert(timer.poll_should_sleep(410000, false));
+
+  // Disarm stops triggering and ignores note_activity.
+  timer.arm(500000);
+  timer.disarm();
+  assert(!timer.is_armed());
+  timer.note_activity(500100);
+  assert(!timer.poll_should_sleep(900000, false));
+
+  // Clock skew (now_ms < last_activity_ms) returns false without underflow.
+  timer.arm(50000);
+  assert(!timer.poll_should_sleep(1000, false));
+}
+
 int main() {
   test_ws_single_and_chunked_frames();
   test_ws_rfc6455_fragmented_message();
@@ -361,6 +403,7 @@ int main() {
   test_fatal_error_classification();
   test_aec_and_bargein_mic_gating();
   test_speech_reminder();
+  test_idle_sleep_timer();
 
   std::cout << "C++ realtime protocol host unit tests passed!\n";
   return 0;
