@@ -19,12 +19,15 @@ namespace {
 constexpr const char *TAG = "Face";
 constexpr int BAND_ROWS = 8;  // one transfer to the screen. The buffers take 720 bytes a row of internal memory
 constexpr int BANDS = FACE_H / BAND_ROWS;
+constexpr int HELP_STOP_BAND = BANDS - 6;  // leave tail bands to Core 0 so Core 1 preemption never stalls frame end
 constexpr int BUFFERS = 3;  // one for each core and one on its way to the screen
 constexpr size_t BUFFER_BYTES = FACE_W * BAND_ROWS * sizeof(uint16_t);
 constexpr uint32_t FRAME_MS = 33;
 constexpr uint32_t SPEED_FRAMES = 300;  // how often the log says how fast it draws
-constexpr uint32_t STACK_BYTES = 4608;
-// Internal memory is scarce: connecting to OpenAI alone needs a free block of 16 KB.
+constexpr uint32_t DRAW_STACK_BYTES = 4608;
+constexpr uint32_t HELP_STACK_BYTES = 3584;
+// Internal memory is scarce: AEC3 + connecting to OpenAI need large contiguous internal blocks.
+// Hot rendering arrays (row, cov, mask, edges, xs, dir) already live in internal RAM inside work_t.
 constexpr uint32_t STACK_CAPS = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 static_assert(FACE_H % BAND_ROWS == 0);
 static_assert(FACE_THREADS == 2);
@@ -72,19 +75,18 @@ bool FacePlayer::start(const Config &config)
     face_init(esp_random());
     face_coat(CONFIG_EXAMPLE_LIVE_FACE_COAT);
     TaskHandle_t helper = nullptr;
-    // One drawing task on each core, so that they use whatever the sound and the network leave. Without a fixed
-    // core, both could end up on the same one: the chip ties a task that calculates with fractions to a core.
-    // Sending the rows takes little work and goes first, because the drawing waits for it.
-    if (xTaskCreatePinnedToCore(send_task, "FaceSend", 2560, this, 7, nullptr, tskNO_AFFINITY) != pdPASS ||
+    // Pin FaceDraw to Core 0 and FaceHelp to Core 1 (both prio 3, below all audio/network/display tasks at 5..23)
+    // so both cores cooperate on every frame without stalling AEC, Wi-Fi, or SPI DMA.
+    if (xTaskCreatePinnedToCore(send_task, "FaceSend", 2048, this, 7, nullptr, portNUM_PROCESSORS - 1) != pdPASS ||
             xTaskCreatePinnedToCoreWithCaps(
-                help_task, "FaceHelp", STACK_BYTES, this, 2, &helper, 0, STACK_CAPS
+                help_task, "FaceHelp", HELP_STACK_BYTES, this, 3, &helper, portNUM_PROCESSORS - 1, STACK_CAPS
             ) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start the face's tasks");
         return false;
     }
     help_task_ = helper;
     if (xTaskCreatePinnedToCoreWithCaps(
-                draw_task, "FaceDraw", STACK_BYTES, this, 2, nullptr, portNUM_PROCESSORS - 1, STACK_CAPS
+                draw_task, "FaceDraw", DRAW_STACK_BYTES, this, 3, nullptr, 0, STACK_CAPS
             ) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start the face's drawing task");
         return false;
@@ -220,10 +222,16 @@ void FacePlayer::touch_up(bool is_tap)
     }
 }
 
-void FacePlayer::draw_bands(int thread)
+void FacePlayer::draw_bands(int thread, int stop_band)
 {
-    int band;
-    while ((band = next_band_.fetch_add(1)) < BANDS) {
+    while (true) {
+        int band = next_band_.load(std::memory_order_relaxed);
+        if (band >= stop_band) {
+            break;
+        }
+        if (!next_band_.compare_exchange_weak(band, band + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            continue;
+        }
         Rows rows{nullptr, band};
         xQueueReceive(static_cast<QueueHandle_t>(free_rows_), &rows.pixels, portMAX_DELAY);
         face_rows_on(thread, band * BAND_ROWS, (band + 1) * BAND_ROWS, rows.pixels);
@@ -236,8 +244,12 @@ void FacePlayer::help_task(void *arg)
     auto *self = static_cast<FacePlayer *>(arg);
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        self->draw_bands(1);
-        xSemaphoreGive(static_cast<SemaphoreHandle_t>(self->help_done_));
+        int expected = 1;
+        if (self->help_state_.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {
+            self->draw_bands(1, HELP_STOP_BAND);
+            self->help_state_.store(0, std::memory_order_release);
+            xSemaphoreGive(static_cast<SemaphoreHandle_t>(self->help_done_));
+        }
     }
 }
 
@@ -302,13 +314,19 @@ void FacePlayer::draw_task(void *arg)
         last_us = start_us;
         face_prepare();
 
-        self->next_band_.store(0);
+        self->next_band_.store(0, std::memory_order_release);
+        self->help_state_.store(1, std::memory_order_release);
         xTaskNotifyGive(static_cast<TaskHandle_t>(self->help_task_));
-        self->draw_bands(0);
-        xSemaphoreTake(static_cast<SemaphoreHandle_t>(self->help_done_), portMAX_DELAY);
+        self->draw_bands(0, BANDS);
+        int expected = 1;
+        if (!self->help_state_.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
+            // Helper entered this frame (state 1 -> 2), so wait until it finishes touching shapes[]/pts[].
+            xSemaphoreTake(static_cast<SemaphoreHandle_t>(self->help_done_), portMAX_DELAY);
+        }
+        const int64_t after_wait_us = esp_timer_get_time();
 
         self->follow_mouth(is_talking ? face_mouth() : -1.0F, now);
-        const auto spent_ms = static_cast<uint32_t>((esp_timer_get_time() - start_us) / 1000);
+        const auto spent_ms = static_cast<uint32_t>((after_wait_us - start_us) / 1000);
         if (frames++ == 0) {
             since_us = start_us;
             drawing_ms = 0;
@@ -316,12 +334,12 @@ void FacePlayer::draw_task(void *arg)
         drawing_ms += spent_ms;
         if (frames == SPEED_FRAMES) {
             ESP_LOGI(TAG, "%.0f frames a second, %d ms to draw one",
-                     static_cast<float>(frames) * 1.0e6F / static_cast<float>(esp_timer_get_time() - since_us),
+                     static_cast<float>(frames) * 1.0e6F / static_cast<float>(after_wait_us - since_us),
                      static_cast<int>(drawing_ms / frames));
             frames = 0;
         }
-        // Always leave some time to other tasks.
-        vTaskDelay(pdMS_TO_TICKS(spent_ms + 2 < FRAME_MS ? FRAME_MS - spent_ms : 2));
+        // Always leave headroom for Core 0 idle/background tasks so the thread profiler never stalls UART.
+        vTaskDelay(pdMS_TO_TICKS(spent_ms + 3 < FRAME_MS ? FRAME_MS - spent_ms : 3));
     }
 }
 

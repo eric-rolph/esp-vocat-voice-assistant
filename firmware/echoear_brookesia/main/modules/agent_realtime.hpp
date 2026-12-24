@@ -11,6 +11,7 @@
 #include "voice_pitch.hpp"
 #include "speech_buffer.hpp"
 #include "voice_input.hpp"
+#include "barge_in_gate.hpp"
 #include "sound_message.hpp"
 #include "motion/motion_sense.hpp"
 #include <atomic>
@@ -89,10 +90,20 @@ private:
     void send_later(const uint8_t *data, size_t size);
     void quiet_microphone();
     uint32_t connect_when_ready();
+    void update_speaker_level(const uint8_t *data, size_t size);
     std::atomic<bool> is_microphone_on_{false};
     std::atomic<uint64_t> startup_ms_{0};  // when it should have connected, 0 once it did
+    std::atomic<bool> afe_vad_seen_{false};
+    std::atomic<bool> afe_vad_active_{false};
+    std::atomic<bool> playback_cancelled_{false};
+    std::atomic<float> speaker_rms_{0.0F};
+    std::atomic<uint64_t> last_speaker_ms_{0};
+    service::EventRegistry::SignalConnection afe_vad_connection_;
     VoiceInput voice_input_;
+    BargeInGate barge_in_gate_;
     std::vector<uint8_t> voice_piece_;
+    std::vector<uint8_t> gated_piece_;
+    uint64_t last_suppress_log_ms_ = 0;
     std::unique_ptr<ByteRing> heard_;
     std::mutex heard_mutex_;
     void *send_task_ = nullptr;

@@ -62,7 +62,7 @@ private:
     static void draw_task(void *arg);
     static void help_task(void *arg);
     static void send_task(void *arg);
-    void draw_bands(int thread);
+    void draw_bands(int thread, int stop_band);
     void follow_mouth(float open, uint64_t now_ms);
 
     Config config_;
@@ -79,6 +79,8 @@ private:
     float lean_ = 0;
 
     std::atomic<int> next_band_{0};
+    // 0 = idle, 1 = frame open for helper, 2 = helper actively drawing bands
+    std::atomic<int> help_state_{0};
     void *help_task_ = nullptr;
     void *help_done_ = nullptr;
     void *free_rows_ = nullptr;

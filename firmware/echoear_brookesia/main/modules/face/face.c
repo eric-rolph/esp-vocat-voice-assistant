@@ -11,8 +11,13 @@
 #endif
 #define W FACE_W
 #define H FACE_H
-#define SUB 4  // sub-rows per row, for smooth edges
+#define SUB 2  // sub-rows per row, for smooth edges (2 is visually indistinguishable on 360x360 and halves edge work)
 #define PI 3.14159265f
+#ifdef __GNUC__
+#define FACE_NOINLINE __attribute__((noinline))
+#else
+#define FACE_NOINLINE
+#endif
 
 typedef struct { float x, y; } pt;
 
@@ -23,7 +28,16 @@ static float min_(float a, float b) { return a < b ? a : b; }
 static float max_(float a, float b) { return a > b ? a : b; }
 static float clamp_(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 static float mix_(float a, float b, float t) { return a + (b - a) * t; }
-static float sqrt_(float v) { return v <= 0 ? 0 : __builtin_sqrtf(v); }
+static inline float sqrt_(float v)
+{
+    if (v <= 0.0f) return 0.0f;
+    union { float f; uint32_t u; } x = { v };
+    x.u = 0x5f375a86u - (x.u >> 1);
+    float y = x.f, h = 0.5f * v;
+    y = y * (1.5f - h * y * y);
+    y = y * (1.5f - h * y * y);
+    return v * y;
+}
 static float smooth_(float t) { t = clamp_(t, 0, 1); return t * t * (3 - 2 * t); }
 
 static float sin_(float x)
@@ -42,27 +56,31 @@ static float rnd2(float lo, float hi) { return lo + (hi - lo) * rnd(); }
 
 // ---------------------------------------------------------------- shapes
 
-enum { FILL, MASK_SET, MASK_MUL };
+enum { FILL, MASK_SET, MASK_MUL, FILL_MASK };
 enum { SOLID, VERTICAL, RADIAL };
+enum { POLY, ELLIPSE, RADIAL_OVAL };
 
 typedef struct {
     uint16_t first, count;
-    uint8_t op, mask, paint;
-    float alpha, alpha1;
+    uint8_t op, mask, paint, kind;
     uint32_t c0, c1;
-    float gx, gy, gr, gq, inv;  // gradient: centre, radius, height / width, 1 / size
-    int16_t al;                 // alpha, 0 to 256
+    float gx, gy, gr, gq, inv;      // gradient: centre, radius, height / width, 1 / size
+    float ex, ey, eslope, ekx, ec;  // analytical ellipse parameters when kind == ELLIPSE
+    int16_t al;                     // alpha, 0 to 256
     float y0, y1;
 } shape_t;
 
-#define MAX_PTS 2600
-#define MAX_SHAPES 110
+#define MAX_PTS 1800
+#define MAX_SHAPES 80
 FACE_FAR static pt pts[MAX_PTS];
+FACE_FAR static float edge_slope[MAX_PTS];  // precomputed dx/dy per polygon edge once per frame
 static int npts;
-FACE_FAR static shape_t shapes[MAX_SHAPES];
+FACE_FAR static shape_t shapes[MAX_SHAPES];  // read once per shape per row; keep internal RAM free for AEC & TLS
 static int nshapes;
 static int across[W];      // how far each column is from the middle
 static uint32_t fur[257];  // fur colour by distance from the middle
+FACE_FAR static int16_t row_from[H], row_to[H];  // visible horizontal span inside the round screen
+static uint16_t rad_curve[257];         // (t * (512 - t)) >> 8 (0..256) for smooth radial fade
 
 typedef struct { float a, b, c, d, e, f; } mat_t;
 static mat_t M;
@@ -83,7 +101,7 @@ static void begin(void)
 {
     if (nshapes >= MAX_SHAPES) nshapes = MAX_SHAPES - 1;
     cur = &shapes[nshapes];
-    *cur = (shape_t){ .first = (uint16_t)npts, .alpha = 1, .alpha1 = -1, .y0 = 1e9f, .y1 = -1e9f };
+    *cur = (shape_t){ .first = (uint16_t)npts, .al = 256, .y0 = 1e9f, .y1 = -1e9f };
 }
 static void v(float x, float y)
 {
@@ -97,11 +115,20 @@ static shape_t *end(uint32_t color, float alpha, int mask)
 {
     cur->count = (uint16_t)(npts - cur->first);
     cur->c0 = cur->c1 = color;
-    cur->alpha = alpha;
+    cur->al = (int16_t)(clamp_(alpha, 0, 1) * 256);
     cur->mask = (uint8_t)mask;
-    if (alpha <= 0.004f || cur->count < 3) { npts = cur->first; static shape_t none; none = *cur; return &none; }
+    if (alpha <= 0.004f || (cur->kind == POLY && cur->op != FILL_MASK && cur->count < 3)) {
+        npts = cur->first; static shape_t none; none = *cur; return &none;
+    }
     nshapes++;
     return cur;
+}
+static shape_t *fill_mask(uint32_t color, float alpha, int mask, float y0, float y1)
+{
+    begin();
+    cur->op = FILL_MASK;
+    cur->y0 = y0; cur->y1 = y1;
+    return end(color, alpha, mask);
 }
 static void vertical(shape_t *s, uint32_t c1, float top, float bottom)
 {
@@ -110,18 +137,51 @@ static void vertical(shape_t *s, uint32_t c1, float top, float bottom)
 }
 static void radial(shape_t *s, uint32_t c1, float alpha1, float x, float y, float rx, float ry)
 {
-    s->paint = RADIAL; s->c1 = c1; s->alpha1 = alpha1;
+    (void)alpha1;
+    s->paint = RADIAL; s->c1 = c1;
     s->gx = M.a * x + M.c * y + M.e; s->gy = M.b * x + M.d * y + M.f;
     float k = sqrt_(M.a * M.a + M.b * M.b);
     s->gr = max_(rx * k, 0.01f); s->gq = rx / max_(ry, 0.01f);
 }
+// A radial fade whose boundary is its own ellipse, so no polygon edges are needed.
+static void radial_oval(float x, float y, float rx, float ry, uint32_t color, float alpha, int mask)
+{
+    begin();
+    cur->kind = RADIAL_OVAL;
+    shape_t *s = end(color, alpha, mask);
+    radial(s, color, 0, x, y, rx, ry);
+    float ry_px = s->gr / max_(s->gq, 0.01f);
+    s->y0 = s->gy - ry_px;
+    s->y1 = s->gy + ry_px;
+}
 
-static void oval(float x, float y, float rx, float ry, float square, int n)
+static void oval_poly(float x, float y, float rx, float ry, float square, int n)
 {
     for (int i = 0; i < n; i++) {
         float t = 2 * PI * i / n, c = cos_(t), s = sin_(t), k = 1 + square * 4 * c * c * s * s;
         v(x + rx * c * k, y + ry * s * k);
     }
+}
+static void oval(float x, float y, float rx, float ry, float square, int n)
+{
+    if (square == 0) {
+        // Exact affine-transformed ellipse: (cx, cy) + u*cos(t) + v*sin(t)
+        float cx = M.a * x + M.c * y + M.e, cy = M.b * x + M.d * y + M.f;
+        float ux = M.a * rx, uy = M.b * rx, vx = M.c * ry, vy = M.d * ry;
+        float c = uy * uy + vy * vy;
+        if (c < 1e-6f) return;
+        float ry_eff = sqrt_(c), inv_c = 1.0f / c;
+        cur->kind = ELLIPSE;
+        cur->ex = cx;
+        cur->ey = cy;
+        cur->eslope = (ux * uy + vx * vy) * inv_c;          // horizontal centre shift per dy
+        cur->ekx = fabs_(ux * vy - uy * vx) * inv_c;        // half-width factor * sqrt(C - dy^2)
+        cur->ec = c;                                        // C = ry_eff^2
+        cur->y0 = cy - ry_eff;
+        cur->y1 = cy + ry_eff;
+        return;
+    }
+    oval_poly(x, y, rx, ry, square, n);
 }
 static void curve(pt a, pt b, pt c, pt d, int n)  // adds n points, without the last one
 {
@@ -144,14 +204,14 @@ static void stroke(const pt *p, int n, float w0, float wm, float w1)
     }
 #define WIDTH(i) (0.5f * ((i) * 2 < n - 1 ? mix_(w0, wm, (i) * 2.0f / (n - 1)) : mix_(wm, w1, (i) * 2.0f / (n - 1) - 1)))
     for (int i = 0; i < n; i++) { float w = WIDTH(i); v(p[i].x + nrm[i].x * w, p[i].y + nrm[i].y * w); }
-    for (int k = 1; k < 6; k++) {
-        float a = PI * k / 6, c = cos_(a), s = sin_(a), w = w1 * 0.5f;
+    for (int k = 1; k < 4; k++) {
+        float a = PI * k / 4, c = cos_(a), s = sin_(a), w = w1 * 0.5f;
         pt m = nrm[n - 1];
         v(p[n - 1].x + (m.x * c + m.y * s) * w, p[n - 1].y + (m.y * c - m.x * s) * w);
     }
     for (int i = n - 1; i >= 0; i--) { float w = WIDTH(i); v(p[i].x - nrm[i].x * w, p[i].y - nrm[i].y * w); }
-    for (int k = 1; k < 6; k++) {
-        float a = PI * k / 6, c = cos_(a), s = sin_(a), w = w0 * 0.5f;
+    for (int k = 1; k < 4; k++) {
+        float a = PI * k / 4, c = cos_(a), s = sin_(a), w = w0 * 0.5f;
         pt m = nrm[0];
         v(p[0].x - (m.x * c + m.y * s) * w, p[0].y - (m.y * c - m.x * s) * w);
     }
@@ -444,7 +504,7 @@ static float blink_now(void)
 static void lids(float a, float h, float side, float lid, float low, float grow)
 {
     const pose_t *p = &S.now;
-    enum { N = 15 };
+    enum { N = 9 };
     float top[N], bot[N];
     for (int i = 0; i < N; i++) {
         float u = -1.25f + 2.5f * i / (N - 1), tilt = p->slant * -u * side * h * 0.30f;
@@ -472,10 +532,17 @@ static void eye(int side, const coat_t *c)
     m_turn(side * 0.05f);
 
     // Eyelid, then a dark liner that also becomes the line of a closed eye.
-    begin(); oval(0, 0, a + 3, h + 3, 0.05f, 40); end(c->edge, 0.13f * smooth_(max_(lid, low * 0.6f) * 2), 0);
-    begin(); oval(0, -1.8f, a + 4.6f, h + 5.4f, 0.05f, 40); shape_t *s = end(0, 1, 1); s->op = MASK_SET;
-    begin(); lids(a, h, side, lid, low, 5.4f); s = end(0, 1, 1); s->op = MASK_MUL;
-    begin(); oval(0, -1.8f, a + 4.6f, h + 5.4f, 0.05f, 40); end(c->liner, 1, 1);
+    const int wide_open = lid < 0.005f && low < 0.005f && fabs_(p->slant) < 0.005f;
+    shape_t *s;
+    if (wide_open) {
+        begin(); oval(0, -1.8f, a + 4.6f, h + 5.4f, 0.05f, 20); end(c->liner, 1, 0);
+    } else {
+        begin(); oval(0, 0, a + 3, h + 3, 0.05f, 20); end(c->edge, 0.13f * smooth_(max_(lid, low * 0.6f) * 2), 0);
+        begin(); oval(0, -1.8f, a + 4.6f, h + 5.4f, 0.05f, 20); s = end(0, 1, 1); s->op = MASK_SET;
+        float ly0 = s->y0, ly1 = s->y1;
+        begin(); lids(a, h, side, lid, low, 5.4f); s = end(0, 1, 1); s->op = MASK_MUL;
+        fill_mask(c->liner, 1, 1, ly0, ly1);
+    }
     for (int i = 0; i < 2; i++) {
         float u = 0.80f + i * 0.13f, shut = 0.18f + p->arc * (u * u - 0.55f) * 0.62f, y = mix_(-sqrt_(1 - u * u) * 1.02f, shut, lid) * h, x = side * u * a;
         float lift = mix_(1, p->arc > 0 ? 0.5f : -0.5f, lid);
@@ -483,16 +550,19 @@ static void eye(int side, const coat_t *c)
         begin(); stroke(l, 3, 6, 4.4f, 1.6f); end(c->liner, 1, 0);
     }
 
-    begin(); oval(0, 0, a, h, 0.05f, 40); s = end(0, 1, 2); s->op = MASK_SET;
-    begin(); lids(a, h, side, lid, low, 0); s = end(0, 1, 2); s->op = MASK_MUL;
-    begin(); oval(0, 0, a, h, 0.05f, 40); s = end(c->white1, 1, 2); vertical(s, c->white, -h, h * 0.2f);
+    begin(); oval(0, 0, a, h, 0.05f, 20); s = end(0, 1, 2); s->op = MASK_SET;
+    float ey0 = s->y0, ey1 = s->y1;
+    if (!wide_open) {
+        begin(); lids(a, h, side, lid, low, 0); s = end(0, 1, 2); s->op = MASK_MUL;
+    }
+    s = fill_mask(c->white1, 1, 2, ey0, ey1); vertical(s, c->white, -h, h * 0.2f);
 
     float pic = clamp_(max_(p->heart, max_(p->star, p->spiral)), 0, 1);
     float ix = p->gx * 11 - side * 3, iy = p->gy * 12 + 2, r = 41 * p->eye * (1 - pic * 0.999f), wob = p->shine * sin_(S.t * 9 + side) * 1.6f;
     if (r > 2) {
         begin(); oval(ix, iy, r, r * 1.10f, 0, 36); end(c->pupil, 1, 2);
         begin(); oval(ix, iy, r - 3.2f, r * 1.10f - 3.2f, 0, 36); s = end(c->iris0, 1, 2); vertical(s, c->iris1, iy - r * 0.75f, iy + r * 0.95f);
-        begin(); oval(ix, iy + r * 0.62f, r * 0.66f, r * 0.42f, 0, 24); s = end(c->glow, 0.85f, 2); radial(s, c->glow, 0, ix, iy + r * 0.70f, r * 0.66f, r * 0.42f);
+        radial_oval(ix, iy + r * 0.70f, r * 0.66f, r * 0.42f, c->glow, 0.85f, 2);
         float q = clamp_(p->pupil, 0.4f, 1.5f) * r * 0.53f;
         begin(); oval(ix, iy - 1, q, q * 1.16f, 0, 30); end(c->pupil, 1, 2);
         float hx = ix - r * 0.34f - p->gx * 3, hy = iy - r * 0.42f - p->gy * 3;
@@ -554,7 +624,7 @@ static void mouth(const coat_t *c)
 {
     const pose_t *p = &S.now;
     float w = max_(p->mw, 6), open = max_(p->mo, 0), cy = 238, big = 1.28f;
-    enum { N = 21 };
+    enum { N = 11 };
     pt top[N], bot[N];
     mat_t keep = M;
     m_move(180 + p->mx, cy); m_scale(big, big);
@@ -578,7 +648,7 @@ static void mouth(const coat_t *c)
         begin(); for (int i = 0; i < N; i++) v(top[i].x, top[i].y);
         for (int i = N - 1; i >= 0; i--) v(bot[i].x, bot[i].y);
         shape_t *s = end(0, 1, 3); s->op = MASK_SET;
-        begin(); oval(0, open * 0.4f, w + 8, open + 14, 0, 28); s = end(0x5B0F26, 1, 3); vertical(s, 0x8E1D3A, 0, open);
+        s = fill_mask(0x5B0F26, 1, 3, s->y0, s->y1); vertical(s, 0x8E1D3A, 0, open);
         float ty = open * (p->mr > 0.5f ? 0.98f : 1.10f);
         begin(); oval(0, ty, w * 0.64f, open * 0.48f, 0, 24); s = end(0xFF93A6, 1, 3); vertical(s, 0xF0607E, ty - open * 0.45f, ty + open * 0.2f);
         if (p->fang > 0.3f && open > 7) {
@@ -646,8 +716,8 @@ static void build(void)
 
     // Fur: a pale muzzle, forehead stripes and cheek stripes, which move a little less than the eyes.
     m_move(-p->x * 0.25f, -p->y * 0.25f);
-    begin(); oval(180, 268, 114, 82, 0.02f, 44); shape_t *s = end(c->muzzle, c->muzzle_a, 0); radial(s, c->muzzle, 0, 180, 268, 114, 82);
-    begin(); oval(180, 158, 26, 92, 0, 32); s = end(c->muzzle, c->muzzle_a * 0.45f, 0); radial(s, c->muzzle, 0, 180, 158, 26, 92);
+    radial_oval(180, 268, 114, 82, c->muzzle, c->muzzle_a, 0);
+    radial_oval(180, 158, 26, 92, c->muzzle, c->muzzle_a * 0.45f, 0);
     static const float mark[7][5] = { { 180, 18, 180, 74, 13 }, { 150, 24, 157, 66, 11 }, { 210, 24, 203, 66, 11 },
         { 14, 172, 50, 180, 10 }, { 20, 206, 52, 205, 9 }, { 346, 172, 310, 180, 10 }, { 340, 206, 308, 205, 9 } };
     for (int i = 0; i < 7; i++) {
@@ -660,7 +730,7 @@ static void build(void)
     // Blush
     for (int d = -1; d <= 1; d += 2) {
         float bx = 180 + d * 111, by = 232, k = clamp_(p->blush, 0, 1.3f);
-        begin(); oval(bx, by, 40, 26, 0, 30); s = end(c->blush, min_(1, k * 0.72f), 0); radial(s, c->blush, 0, bx, by, 40, 26);
+        radial_oval(bx, by, 40, 26, c->blush, min_(1, k * 0.72f), 0);
         float dash = clamp_((k - 0.8f) * 3, 0, 1);
         for (int j = -1; j <= 1 && dash > 0; j++) {
             pt l[2] = { { bx + j * 11 + 3, by - 6 }, { bx + j * 11 - 3, by + 6 } };
@@ -691,7 +761,7 @@ static void build(void)
     if (S.expr == FACE_WORRIED || S.expr == FACE_CONFUSED) {
         m_reset();
         float k = S.since * 0.6f; k -= (float)(int)k;
-        begin(); drop(300, 104 + k * 24, 9); s = end(0xE4F8FF, min_(1, (1 - k) * 3) * min_(1, k * 8), 0); vertical(s, 0x67C0F7, 90 + k * 24, 116 + k * 24);
+        begin(); drop(300, 104 + k * 24, 9); shape_t *s = end(0xE4F8FF, min_(1, (1 - k) * 3) * min_(1, k * 8), 0); vertical(s, 0x67C0F7, 90 + k * 24, 116 + k * 24);
     }
     if (S.expr == FACE_GRUMPY) {
         m_reset(); m_move(292, 88); float z = 1 + sin_(S.t * 6) * 0.08f; m_scale(z, z);
@@ -707,7 +777,7 @@ static void build(void)
     if (S.expr == FACE_LISTENING) {
         m_reset();
         float k = 3 + S.hear_s * 10 + sin_(S.t * 3) * 0.8f;
-        begin(); oval(180, 180, 181, 181, 0, 72); v(361, 180);
+        begin(); oval_poly(180, 180, 181, 181, 0, 72); v(361, 180);
         for (int i = 72; i >= 0; i--) { float g = 2 * PI * i / 72; v(180 + cos_(g) * (178 - k), 180 + sin_(g) * (178 - k)); }
         end(c->glow, 0.9f, 0);
     }
@@ -715,26 +785,32 @@ static void build(void)
 
 // ---------------------------------------------------------------- turning shapes into pixels
 
-typedef struct { float x, slope, y0, y1; int dir; } edge_t;  // x is at y0, the upper end
+// Compact fixed-point active edge: 12 bytes, so the band's edge list lives in internal RAM.
+// x and slope are 16.16 fixed point (slope is dx per sub-row); sy0 packs (first_subrow << 1) | down.
+typedef struct { int32_t x, slope; uint16_t sy0, sy1; } edge_t;
 
 // Each drawing thread needs its own working rows, so two cores can draw different parts of a frame.
-#define MAX_EDGES 640
+// Only one mask is ever active at a time (mouth, eye liner, or eye white).
+#define MAX_EDGES 144
+#define MAX_BAND 8
 typedef struct {
     int16_t add[W + 4];
     uint32_t row[W];
-    uint8_t cov[W + 4], mask[4][W + 4];
-    int lo[4], hi[4], in[4], out[4];  // masks: range in use, and the part of it that is fully covered
-    uint8_t near[MAX_SHAPES];         // the shapes in the rows being drawn, and where their edges start
+    uint8_t cov[W + 4], mask[W + 4];
+    int m_lo, m_hi, m_in, m_out;  // active mask: range in use, and the part that is fully covered
+    int32_t xs[24];               // scanline crossings, kept in internal RAM (not PSRAM stack)
+    int8_t dir[24];
+    uint8_t near[MAX_SHAPES];     // the shapes in the rows being drawn, and where their edges start
     uint16_t first[MAX_SHAPES + 1];
-    edge_t *edges;
+    edge_t edges[MAX_EDGES];
 } work_t;
 static work_t works[FACE_THREADS];
-FACE_FAR static edge_t all_edges[FACE_THREADS][MAX_EDGES];
 static int most_edges;
 
 // Finds the shapes and edges that matter to the rows from y0 to y1. Returns the number of shapes.
 static int FACE_HOT gather(work_t *w, int y0, int y1)
 {
+    const int sy_min = y0 * SUB, sy_max = y1 * SUB - 1;
     const float top = y0 + 0.5f / SUB, bottom = y1 - 0.5f / SUB;
     int count = 0, m = 0;
     for (int i = 0; i < nshapes; i++) {
@@ -743,21 +819,34 @@ static int FACE_HOT gather(work_t *w, int y0, int y1)
         if (!in && s->op == FILL) continue;  // masks always count, because they also end the one before
         w->near[count] = (uint8_t)i;
         w->first[count++] = (uint16_t)m;
-        if (!in) continue;
-        const pt *p = &pts[s->first], *end = p + s->count;
-        pt a = end[-1];
+        if (!in || s->kind != POLY || s->op == FILL_MASK) continue;
+        const pt *p = &pts[s->first], *end_p = p + s->count;
+        const float *slp = &edge_slope[s->first];
+        pt a = end_p[-1];
         int above = a.y <= top, below = a.y > bottom;
-        for (; p < end; p++) {
+        for (; p < end_p; p++, slp++) {
             pt b = *p;
             int above2 = b.y <= top, below2 = b.y > bottom;
-            // An edge matters if one of the sub-rows lies between its ends.
+            // An edge matters if at least one sub-row in [sy_min, sy_max] lies strictly inside [ey0, ey1).
             if (!(above & above2) && !(below & below2) && a.y != b.y && m < MAX_EDGES) {
-                edge_t *q = &w->edges[m++];
                 int down = b.y > a.y;
-                q->slope = (b.x - a.x) / (b.y - a.y);
-                q->x = down ? a.x : b.x;
-                q->y0 = down ? a.y : b.y; q->y1 = down ? b.y : a.y;
-                q->dir = down ? 1 : -1;
+                float ey0 = down ? a.y : b.y, ey1 = down ? b.y : a.y;
+                // Sub-row sy has centre (sy + 0.5) / SUB. We need ey0 <= (sy + 0.5)/SUB < ey1.
+                float f0 = ey0 * SUB - 0.5f, f1 = ey1 * SUB - 0.5f;
+                int i0 = (int)f0; if ((float)i0 < f0) i0++;
+                int i1 = (int)f1; if ((float)i1 >= f1) i1--;
+                if (i0 < sy_min) i0 = sy_min;
+                if (i1 > sy_max) i1 = sy_max;
+                if (i0 <= i1) {
+                    float ex = down ? a.x : b.x;
+                    float slope_row = *slp;
+                    float x0_px = ex + ((i0 + 0.5f) / SUB - ey0) * slope_row;
+                    edge_t *q = &w->edges[m++];
+                    q->x = (int32_t)(x0_px * 65536.0f);
+                    q->slope = (i0 < i1) ? (int32_t)(slope_row * (65536.0f / SUB)) : 0;
+                    q->sy0 = (uint16_t)((i0 << 1) | down);
+                    q->sy1 = (uint16_t)i1;
+                }
             }
             a = b; above = above2; below = below2;
         }
@@ -767,6 +856,47 @@ static int FACE_HOT gather(work_t *w, int y0, int y1)
     return count;
 }
 
+// Analytical coverage for an affine-transformed ellipse (zero polygon edges, zero sorting).
+static void FACE_HOT ellipse_coverage(work_t *w, const shape_t *s, int y, int whole, uint8_t *out, int *x0, int *x1, int *s0, int *s1)
+{
+    const float cx = s->ex, cy = s->ey, slope_x = s->eslope, kx = s->ekx, c_rad = s->ec;
+    int lo = W, hi = -1, full0 = 0, full1 = W - 1, hits = 0;
+    int16_t *add = w->add;
+
+    for (int k = 0; k < SUB; k++) {
+        float dy = y + (k + 0.5f) / SUB - cy;
+        float rem = c_rad - dy * dy;
+        if (rem <= 0) { full1 = -1; continue; }
+        float xm = cx + slope_x * dy, hx = kx * sqrt_(rem);
+        float l = xm - hx, r = xm + hx;
+        if (l < 0) l = 0; else if (l > W) l = W;
+        if (r < 0) r = 0; else if (r > W) r = W;
+        if (r <= l) { full1 = -1; continue; }
+        int fl = (int)(l * 64.0f), fr = (int)(r * 64.0f), il = fl >> 6, ir = fr >> 6;
+        fl &= 63; fr &= 63;
+        add[il] += (int16_t)(64 - fl); add[il + 1] += (int16_t)fl;
+        add[ir] -= (int16_t)(64 - fr); add[ir + 1] -= (int16_t)fr;
+        if (il < lo) lo = il;
+        if (ir > hi) hi = ir;
+        if (il + 1 > full0) full0 = il + 1;
+        if (ir - 1 < full1) full1 = ir - 1;
+        hits++;
+    }
+    if (hits < SUB) full1 = -1;
+    if (hi >= W) hi = W - 1;
+    if (full1 - full0 < 8) { full0 = hi + 1; full1 = hi; }
+    int sum = 0;
+#define COVER(x) do { sum += add[x]; add[x] = 0; int c = sum <= 0 ? 0 : (sum * 255 >> (SUB == 4 ? 8 : 7)); out[x] = (uint8_t)(c > 255 ? 255 : c); } while (0)
+    for (int x = lo; x < full0 && x <= hi; x++) COVER(x);
+    if (full0 <= full1) {
+        sum += add[full0]; add[full0] = 0;
+        if (whole) memset(out + full0, 255, (size_t)(full1 - full0 + 1));
+        for (int x = full1 + 1; x <= hi; x++) COVER(x);
+    }
+    if (hi >= 0) { add[hi + 1] = 0; add[hi + 2] = 0; }
+    *x0 = lo; *x1 = hi; *s0 = full0; *s1 = full1;
+}
+
 // How much of each pixel in row y a shape covers, 0 to 255, from *x0 to *x1.
 // From *s0 to *s1 every pixel is fully covered. There, out is only written if whole is set.
 static void FACE_HOT coverage(work_t *w, int index, int y, int whole, uint8_t *out, int *x0, int *x1, int *s0, int *s1)
@@ -774,25 +904,50 @@ static void FACE_HOT coverage(work_t *w, int index, int y, int whole, uint8_t *o
     const edge_t *first = &w->edges[w->first[index]], *last = &w->edges[w->first[index + 1]];
     int lo = W, hi = -1, full0 = 0, full1 = W - 1;
     int16_t *add = w->add;
+    int32_t *xs = w->xs;
+    int8_t *dir = w->dir;
+    const int base_sy = y * SUB;
 
     for (int k = 0; k < SUB; k++) {
-        float sy = y + (k + 0.5f) / SUB, xs[24];
-        int8_t dir[24];
+        const int sy = base_sy + k;
         int c = 0;
-        for (const edge_t *e = first; e < last && c < 24; e++) {
-            if (e->y0 > sy || e->y1 <= sy) continue;
-            float x = e->x + (sy - e->y0) * e->slope;
+        for (const edge_t *e = first; e < last; e++) {
+            const int e_sy0 = e->sy0 >> 1;
+            if (sy < e_sy0 || sy > e->sy1) continue;
+            if (c >= 24) break;
+            const int32_t x = e->x + (sy - e_sy0) * e->slope;
+            const int8_t d = (e->sy0 & 1) ? 1 : -1;
             int q = c++;
             while (q > 0 && xs[q - 1] > x) { xs[q] = xs[q - 1]; dir[q] = dir[q - 1]; q--; }
-            xs[q] = x; dir[q] = (int8_t)e->dir;
+            xs[q] = x; dir[q] = d;
+        }
+        if (c == 2) {
+            int32_t l = xs[0], r = xs[1];
+            if (l < 0) l = 0; else if (l > (W << 16)) l = W << 16;
+            if (r < 0) r = 0; else if (r > (W << 16)) r = W << 16;
+            if (r > l) {
+                int fl = l >> 10, fr = r >> 10, il = fl >> 6, ir = fr >> 6;
+                fl &= 63; fr &= 63;
+                add[il] += (int16_t)(64 - fl); add[il + 1] += (int16_t)fl;
+                add[ir] -= (int16_t)(64 - fr); add[ir + 1] -= (int16_t)fr;
+                if (il < lo) lo = il;
+                if (ir > hi) hi = ir;
+                if (il + 1 > full0) full0 = il + 1;
+                if (ir - 1 < full1) full1 = ir - 1;
+            } else {
+                full1 = -1;
+            }
+            continue;
         }
         int runs = 0;
         for (int i = 0, wind = 0; i + 1 < c; i++) {
             wind += dir[i];
             if (!wind) continue;
-            float l = clamp_(xs[i], 0, W), r = clamp_(xs[i + 1], 0, W);
+            int32_t l = xs[i], r = xs[i + 1];
+            if (l < 0) l = 0; else if (l > (W << 16)) l = W << 16;
+            if (r < 0) r = 0; else if (r > (W << 16)) r = W << 16;
             if (r <= l) continue;
-            int fl = (int)(l * 64), fr = (int)(r * 64), il = fl >> 6, ir = fr >> 6;
+            int fl = l >> 10, fr = r >> 10, il = fl >> 6, ir = fr >> 6;
             fl &= 63; fr &= 63;
             add[il] += (int16_t)(64 - fl); add[il + 1] += (int16_t)fl;
             add[ir] -= (int16_t)(64 - fr); add[ir + 1] -= (int16_t)fr;
@@ -807,7 +962,6 @@ static void FACE_HOT coverage(work_t *w, int index, int y, int whole, uint8_t *o
     if (hi >= W) hi = W - 1;
     if (full1 - full0 < 8) { full0 = hi + 1; full1 = hi; }
     int sum = 0;
-#define COVER(x) do { sum += add[x]; add[x] = 0; int c = sum * 255 >> 8; out[x] = (uint8_t)(c > 255 ? 255 : c < 0 ? 0 : c); } while (0)
     for (int x = lo; x < full0 && x <= hi; x++) COVER(x);
     if (full0 <= full1) {
         // Inside, only the first pixel can still change the sum, and there it reaches the full amount.
@@ -835,11 +989,61 @@ static inline uint32_t roomy(uint32_t c)  // leaves room for the dither, so that
     return (uint32_t)((r > 248 ? 248 : r) << 16 | (g > 252 ? 252 : g) << 8 | (b > 248 ? 248 : b));
 }
 
-void FACE_HOT face_rows_on(int thread, int y0, int y1, uint16_t *out)
+#if FACE_SWAP_BYTES
+static inline uint32_t to_565(uint32_t o)
 {
-    static const uint8_t bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    return ((o >> 16) & 0x00F8u) | ((o >> 13) & 0x0007u) | ((o & 0x1C00u) << 3) | ((o & 0x00F8u) << 5);
+}
+#else
+static inline uint32_t to_565(uint32_t o)
+{
+    return ((o >> 8) & 0xF800u) | ((o >> 5) & 0x07E0u) | ((o >> 3) & 0x001Fu);
+}
+#endif
+
+// Out-of-line IRAM helper so the RGB888->RGB565 dither loop gets all Xtensa registers with zero stack spills.
+static void FACE_HOT FACE_NOINLINE row_to_565(const uint32_t *row, const uint32_t *d, uint16_t *out, int from, int to)
+{
+    const uint32_t d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
+    if (from > 0) memset(out, 0, (size_t)from * sizeof(uint16_t));
+    int x = from;
+    while (x < to && (x & 3)) { out[x] = (uint16_t)to_565(row[x] + d[x & 3]); x++; }
+    const int x_end = to & ~3;
+    if (((uintptr_t)out & 3u) == 0) {
+        uint32_t *o32 = (uint32_t *)(void *)(out + x);
+        for (; x < x_end; x += 4, o32 += 2) {
+            uint32_t p0 = to_565(row[x]     + d0);
+            uint32_t p1 = to_565(row[x + 1] + d1);
+            o32[0] = p0 | (p1 << 16);
+            uint32_t p2 = to_565(row[x + 2] + d2);
+            uint32_t p3 = to_565(row[x + 3] + d3);
+            o32[1] = p2 | (p3 << 16);
+        }
+    } else {
+        for (; x < x_end; x += 4) {
+            out[x]     = (uint16_t)to_565(row[x]     + d0);
+            out[x + 1] = (uint16_t)to_565(row[x + 1] + d1);
+            out[x + 2] = (uint16_t)to_565(row[x + 2] + d2);
+            out[x + 3] = (uint16_t)to_565(row[x + 3] + d3);
+        }
+    }
+    for (; x < to; x++) out[x] = (uint16_t)to_565(row[x] + d[x & 3]);
+    if (to < W) memset(out + to, 0, (size_t)(W - to) * sizeof(uint16_t));
+}
+
+static void FACE_HOT draw_strip(int thread, int y0, int y1, uint16_t *out)
+{
+    static const uint32_t dither_row[4][4] = {
+        { (0 >> 1) << 16 | (0 >> 2) << 8 | (0 >> 1), (8 >> 1) << 16 | (8 >> 2) << 8 | (8 >> 1),
+          (2 >> 1) << 16 | (2 >> 2) << 8 | (2 >> 1), (10 >> 1) << 16 | (10 >> 2) << 8 | (10 >> 1) },
+        { (12 >> 1) << 16 | (12 >> 2) << 8 | (12 >> 1), (4 >> 1) << 16 | (4 >> 2) << 8 | (4 >> 1),
+          (14 >> 1) << 16 | (14 >> 2) << 8 | (14 >> 1), (6 >> 1) << 16 | (6 >> 2) << 8 | (6 >> 1) },
+        { (3 >> 1) << 16 | (3 >> 2) << 8 | (3 >> 1), (11 >> 1) << 16 | (11 >> 2) << 8 | (11 >> 1),
+          (1 >> 1) << 16 | (1 >> 2) << 8 | (1 >> 1), (9 >> 1) << 16 | (9 >> 2) << 8 | (9 >> 1) },
+        { (15 >> 1) << 16 | (15 >> 2) << 8 | (15 >> 1), (7 >> 1) << 16 | (7 >> 2) << 8 | (7 >> 1),
+          (13 >> 1) << 16 | (13 >> 2) << 8 | (13 >> 1), (5 >> 1) << 16 | (5 >> 2) << 8 | (5 >> 1) },
+    };
     work_t *w = &works[thread];
-    w->edges = all_edges[thread];
     uint32_t *row = w->row;
     uint8_t *cov = w->cov;
 
@@ -847,58 +1051,189 @@ void FACE_HOT face_rows_on(int thread, int y0, int y1, uint16_t *out)
 
     for (int y = y0; y < y1; y++, out += W) {
         // Fur, lighter in the middle. Outside the round screen nothing is visible.
-        float cy = (y + 0.5f) / FACE_SCALE - 180, half = sqrt_(181 * 181 - cy * cy) * FACE_SCALE;
-        int from = (int)max_(0, W / 2 - half), to = (int)min_(W, W / 2 + half + 1);
-        int ky = (int)((cy + 25) * (cy + 25) * (65536 * 256.0f / (195 * 195.0f)) / 256);
-        for (int x = from; x < to; x++) {
-            int q = (ky + across[x]) >> 8;
-            row[x] = fur[q > 256 ? 256 : q];
+        const int from = row_from[y], to = row_to[y];
+        const float cy = (y + 0.5f) / FACE_SCALE - 180;
+        const int ky = (int)((cy + 25) * (cy + 25) * (65536 * 256.0f / (195 * 195.0f)) / 256);
+        const uint32_t fur_edge = fur[256];
+        // Symmetric fill around W / 2: half the table lookups and half the iterations.
+        const int half_w = W / 2;
+        int xl = from;
+        while (xl < half_w) {
+            int q = (ky + across[xl]) >> 8;
+            uint32_t fc = q >= 256 ? fur_edge : fur[q];
+            row[xl] = fc;
+            row[W - 1 - xl] = fc;
+            xl++;
         }
+        if (to > W - from) {
+            int x = to - 1;
+            int q = (ky + across[x]) >> 8;
+            row[x] = q >= 256 ? fur_edge : fur[q];
+        }
+
         for (int i = 0; i < count; i++) {
             const shape_t *s = &shapes[w->near[i]];
             int in = s->y1 > y && s->y0 < y + 1, lo = W, hi = -1, s0 = 1, s1 = 0, m = s->mask;
             if (s->op == MASK_SET) {
-                if (in) coverage(w, i, y, 1, w->mask[m], &lo, &hi, &s0, &s1);
-                w->lo[m] = lo; w->hi[m] = hi; w->in[m] = s0; w->out[m] = s1;
+                if (in) {
+                    if (s->kind == ELLIPSE) ellipse_coverage(w, s, y, 1, w->mask, &lo, &hi, &s0, &s1);
+                    else coverage(w, i, y, 1, w->mask, &lo, &hi, &s0, &s1);
+                }
+                w->m_lo = lo; w->m_hi = hi; w->m_in = s0; w->m_out = s1;
                 continue;
             }
             if (s->op == MASK_MUL) {
-                if (w->hi[m] < 0) continue;
-                if (in) coverage(w, i, y, 1, cov, &lo, &hi, &s0, &s1);
-                if (lo < w->lo[m]) lo = w->lo[m];
-                if (hi > w->hi[m]) hi = w->hi[m];
-                if (hi < lo) { w->lo[m] = W; w->hi[m] = -1; w->in[m] = 1; w->out[m] = 0; continue; }
-                uint8_t *k = w->mask[m];
-                if (s0 < w->in[m]) s0 = w->in[m];
-                if (s1 > w->out[m]) s1 = w->out[m];
+                if (w->m_hi < 0) continue;
+                if (in) {
+                    if (s->kind == ELLIPSE) ellipse_coverage(w, s, y, 1, cov, &lo, &hi, &s0, &s1);
+                    else coverage(w, i, y, 1, cov, &lo, &hi, &s0, &s1);
+                }
+                if (lo < w->m_lo) lo = w->m_lo;
+                if (hi > w->m_hi) hi = w->m_hi;
+                if (hi < lo) { w->m_lo = W; w->m_hi = -1; w->m_in = 1; w->m_out = 0; continue; }
+                uint8_t *k = w->mask;
+                if (s0 < w->m_in) s0 = w->m_in;
+                if (s1 > w->m_out) s1 = w->m_out;
                 if (s1 < s0) { s0 = hi + 1; s1 = hi; }
                 for (int x = lo; x < s0; x++) k[x] = (uint8_t)(k[x] * cov[x] * 257 >> 16);
                 for (int x = s1 + 1; x <= hi; x++) k[x] = (uint8_t)(k[x] * cov[x] * 257 >> 16);
-                w->lo[m] = lo; w->hi[m] = hi; w->in[m] = s0; w->out[m] = s1;
+                w->m_lo = lo; w->m_hi = hi; w->m_in = s0; w->m_out = s1;
                 continue;
             }
-            if (!in || (m && w->hi[m] < 0)) continue;
-            coverage(w, i, y, m, cov, &lo, &hi, &s0, &s1);
-            const uint8_t *k = 0;
-            if (m) {
-                k = w->mask[m];
-                if (lo < w->lo[m]) lo = w->lo[m];
-                if (hi > w->hi[m]) hi = w->hi[m];
-                if (s0 < w->in[m]) s0 = w->in[m];
-                if (s1 > w->out[m]) s1 = w->out[m];
-            }
-            if (lo < from) lo = from;
-            if (hi >= to) hi = to - 1;
-            if (s0 < lo) s0 = lo;
-            if (s1 > hi) s1 = hi;
-            if (s1 < s0) { s0 = hi + 1; s1 = hi; }
+            if (!in || (m && w->m_hi < 0)) continue;
 
             uint32_t c = s->c0;
             int al = s->al;
             if (s->paint == VERTICAL) c = between(c, s->c1, (int)(clamp_((y + 0.5f - s->gy) * s->inv, 0, 1) * 256));
-            uint32_t rb = c & 0xFF00FF, g = c & 0x00FF00;
-#define BLEND(x, a) do { uint32_t o = row[x], z = (uint32_t)(a), n = 256 - z; \
-    row[x] = (((o & 0xFF00FF) * n + rb * z) >> 8 & 0xFF00FF) | (((o & 0x00FF00) * n + g * z) >> 8 & 0x00FF00); } while (0)
+            const uint32_t rb = c & 0xFF00FF, cg = c >> 8 & 255;
+            // 3-multiply alpha blend: packed RB (2 muls) + scalar G (1 mul)
+#define BLEND(x, a) do { uint32_t _o = row[x], _z = (uint32_t)(a), _n = 256 - _z; \
+    int _og = (int)((_o >> 8) & 255); \
+    uint32_t _rb = (((_o & 0xFF00FF) * _n + rb * _z) >> 8) & 0xFF00FF; \
+    uint32_t _ng = (uint32_t)(_og + (((int)cg - _og) * (int)_z >> 8)) << 8; \
+    row[x] = _rb | (_ng & 0x00FF00); } while (0)
+
+            if (s->kind == RADIAL_OVAL) {
+                float dy = (y + 0.5f - s->gy) * s->gq;
+                float rem = s->gr * s->gr - dy * dy;
+                if (rem <= 0) continue;
+                float hx = sqrt_(rem);
+                lo = (int)(s->gx - hx);
+                hi = (int)(s->gx + hx);
+                const uint8_t *k = 0;
+                if (m) {
+                    k = w->mask;
+                    if (lo < w->m_lo) lo = w->m_lo;
+                    if (hi > w->m_hi) hi = w->m_hi;
+                }
+                if (lo < from) lo = from;
+                if (hi >= to) hi = to - 1;
+                if (hi < lo) continue;
+                float dx = lo + 0.5f - s->gx, inv = s->inv * 65536 * 256;
+                int q = (int)max_(256 * 65536.0f - (dx * dx + dy * dy) * inv, -2.0e9f);
+                int step = (int)(-(2 * dx + 1) * inv), more = (int)(-2 * inv);
+                if (!k) {
+                    const uint32_t g_col = c & 0x00FF00;
+                    int x = lo;
+                    if (s->gr >= 36.0f) {
+                        // Wide soft radial fade (muzzle, blush): share alpha across 4-pixel blocks.
+                        int q4 = q + ((3 * step) >> 1) + ((3 * more) >> 3);
+                        int step4 = 4 * step + 12 * more, more16 = 16 * more;
+                        for (; x + 3 <= hi; x += 4, q4 += step4, step4 += more16) {
+                            int t = q4 >> 16;
+                            if (t <= 0) continue;
+                            if (t > 256) t = 256;
+                            uint32_t z = (uint32_t)(al * rad_curve[t] >> 8);
+                            if (!z) continue;
+                            uint32_t n = 256 - z, rb_z = rb * z, g_z = g_col * z;
+                            uint32_t o0 = row[x], o1 = row[x + 1], o2 = row[x + 2], o3 = row[x + 3];
+                            row[x]     = (((o0 & 0xFF00FF) * n + rb_z) >> 8 & 0xFF00FF) | (((o0 & 0x00FF00) * n + g_z) >> 8 & 0x00FF00);
+                            row[x + 1] = (((o1 & 0xFF00FF) * n + rb_z) >> 8 & 0xFF00FF) | (((o1 & 0x00FF00) * n + g_z) >> 8 & 0x00FF00);
+                            row[x + 2] = (((o2 & 0xFF00FF) * n + rb_z) >> 8 & 0xFF00FF) | (((o2 & 0x00FF00) * n + g_z) >> 8 & 0x00FF00);
+                            row[x + 3] = (((o3 & 0xFF00FF) * n + rb_z) >> 8 & 0xFF00FF) | (((o3 & 0x00FF00) * n + g_z) >> 8 & 0x00FF00);
+                        }
+                    } else {
+                        int q2 = q + (step >> 1);
+                        int step2 = 2 * step + 2 * more, more4 = 4 * more;
+                        for (; x + 1 <= hi; x += 2, q2 += step2, step2 += more4) {
+                            int t = q2 >> 16;
+                            if (t <= 0) continue;
+                            if (t > 256) t = 256;
+                            uint32_t z = (uint32_t)(al * rad_curve[t] >> 8);
+                            if (!z) continue;
+                            uint32_t n = 256 - z, rb_z = rb * z, g_z = g_col * z;
+                            uint32_t o0 = row[x], o1 = row[x + 1];
+                            row[x]     = (((o0 & 0xFF00FF) * n + rb_z) >> 8 & 0xFF00FF) | (((o0 & 0x00FF00) * n + g_z) >> 8 & 0x00FF00);
+                            row[x + 1] = (((o1 & 0xFF00FF) * n + rb_z) >> 8 & 0xFF00FF) | (((o1 & 0x00FF00) * n + g_z) >> 8 & 0x00FF00);
+                        }
+                    }
+                    for (; x <= hi; x++) {
+                        float dx_last = x + 0.5f - s->gx;
+                        int ql = (int)max_(256 * 65536.0f - (dx_last * dx_last + dy * dy) * inv, -2.0e9f);
+                        int t = ql >> 16;
+                        if (t > 0) {
+                            if (t > 256) t = 256;
+                            int a = al * rad_curve[t] >> 8;
+                            if (a) BLEND(x, a);
+                        }
+                    }
+                } else {
+                    int ms0 = w->m_in, ms1 = w->m_out;
+                    if (ms0 < lo) ms0 = lo;
+                    if (ms1 > hi) ms1 = hi;
+                    if (ms1 < ms0) { ms0 = hi + 1; ms1 = hi; }
+                    for (int x = lo; x <= hi; x++, q += step, step += more) {
+                        int t = q >> 16;
+                        if (t <= 0) continue;
+                        if (t > 256) t = 256;
+                        int a = al * rad_curve[t] >> 8;
+                        if (x < ms0 || x > ms1) a = a * (k[x] + 1) >> 8;
+                        if (a) BLEND(x, a);
+                    }
+                }
+                continue;
+            }
+
+            if (s->op == FILL_MASK) {
+                const uint8_t *k = w->mask;
+                lo = w->m_lo; hi = w->m_hi; s0 = w->m_in; s1 = w->m_out;
+                if (lo < from) lo = from;
+                if (hi >= to) hi = to - 1;
+                if (hi < lo) continue;
+                if (s0 < lo) s0 = lo;
+                if (s1 > hi) s1 = hi;
+                if (s1 < s0) { s0 = hi + 1; s1 = hi; }
+                for (int x = lo; x < s0; x++) { int a = (k[x] + 1) * al >> 8; if (a) BLEND(x, a); }
+                if (al >= 256) {
+                    for (int x = s0; x <= s1; x++) row[x] = c;
+                } else {
+                    uint32_t n = 256 - (uint32_t)al, rb2 = rb * (uint32_t)al, g2 = (c & 0x00FF00) * (uint32_t)al;
+                    for (int x = s0; x <= s1; x++) {
+                        uint32_t o = row[x];
+                        row[x] = (((o & 0xFF00FF) * n + rb2) >> 8 & 0xFF00FF) | (((o & 0x00FF00) * n + g2) >> 8 & 0x00FF00);
+                    }
+                }
+                for (int x = s1 + 1; x <= hi; x++) { int a = (k[x] + 1) * al >> 8; if (a) BLEND(x, a); }
+                continue;
+            }
+
+            if (s->kind == ELLIPSE) ellipse_coverage(w, s, y, m, cov, &lo, &hi, &s0, &s1);
+            else coverage(w, i, y, m, cov, &lo, &hi, &s0, &s1);
+            const uint8_t *k = 0;
+            if (m) {
+                k = w->mask;
+                if (lo < w->m_lo) lo = w->m_lo;
+                if (hi > w->m_hi) hi = w->m_hi;
+                if (s0 < w->m_in) s0 = w->m_in;
+                if (s1 > w->m_out) s1 = w->m_out;
+            }
+            if (lo < from) lo = from;
+            if (hi >= to) hi = to - 1;
+            if (hi < lo) continue;
+            if (s0 < lo) s0 = lo;
+            if (s1 > hi) s1 = hi;
+            if (s1 < s0) { s0 = hi + 1; s1 = hi; }
+
 #define COVERED(x) ((k ? cov[x] * k[x] * 257 >> 16 : cov[x]) + 1)
             if (s->paint == RADIAL) {  // fades out towards its rim
                 float dy = (y + 0.5f - s->gy) * s->gq, dx = lo + 0.5f - s->gx, inv = s->inv * 65536 * 256;
@@ -908,7 +1243,7 @@ void FACE_HOT face_rows_on(int thread, int y0, int y1, uint16_t *out)
                     int t = q >> 16;
                     if (t <= 0) continue;
                     if (t > 256) t = 256;
-                    int a = al * (t * (512 - t) >> 8) >> 8;
+                    int a = al * rad_curve[t] >> 8;
                     if (x < s0 || x > s1) a = a * COVERED(x) >> 8;
                     BLEND(x, a);
                 }
@@ -917,7 +1252,7 @@ void FACE_HOT face_rows_on(int thread, int y0, int y1, uint16_t *out)
             for (int x = lo; x < s0; x++) { int a = COVERED(x) * al >> 8; if (a) BLEND(x, a); }
             if (al >= 256) for (int x = s0; x <= s1; x++) row[x] = c;
             else {
-                uint32_t n = 256 - (uint32_t)al, rb2 = rb * (uint32_t)al, g2 = g * (uint32_t)al;
+                uint32_t n = 256 - (uint32_t)al, rb2 = rb * (uint32_t)al, g2 = (c & 0x00FF00) * (uint32_t)al;
                 for (int x = s0; x <= s1; x++) {
                     uint32_t o = row[x];
                     row[x] = (((o & 0xFF00FF) * n + rb2) >> 8 & 0xFF00FF) | (((o & 0x00FF00) * n + g2) >> 8 & 0x00FF00);
@@ -927,18 +1262,14 @@ void FACE_HOT face_rows_on(int thread, int y0, int y1, uint16_t *out)
         }
 
         // To the screen's 16-bit colour, dithered to hide the steps.
-        uint32_t dither[4];
-        for (int x = 0; x < 4; x++) { uint32_t d = bayer[y & 3][x]; dither[x] = (d >> 1) << 16 | (d >> 2) << 8 | d >> 1; }
-        for (int x = 0; x < from; x++) out[x] = 0;
-        for (int x = from; x < to; x++) {
-            uint32_t o = row[x] + dither[x & 3];
-#if FACE_SWAP_BYTES
-            out[x] = (uint16_t)((o >> 16 & 0x00F8) | (o >> 13 & 0x0007) | (o << 3 & 0xE000) | (o << 5 & 0x1F00));
-#else
-            out[x] = (uint16_t)((o >> 8 & 0xF800) | (o >> 5 & 0x07E0) | (o >> 3 & 0x001F));
-#endif
-        }
-        for (int x = to; x < W; x++) out[x] = 0;
+        row_to_565(row, dither_row[y & 3], out, from, to);
+    }
+}
+void FACE_HOT face_rows_on(int thread, int y0, int y1, uint16_t *out)
+{
+    for (int by = y0; by < y1; by += MAX_BAND) {
+        int end_y = by + MAX_BAND < y1 ? by + MAX_BAND : y1;
+        draw_strip(thread, by, end_y, out + (size_t)(by - y0) * W);
     }
 }
 void face_rows(int y0, int y1, uint16_t *out) { face_rows_on(0, y0, y1, out); }
@@ -951,6 +1282,13 @@ void face_prepare(void)
             float cx = (x + 0.5f) / FACE_SCALE - 180;
             across[x] = (int)(cx * cx * (65536 / (195 * 195.0f)));
         }
+        for (int y = 0; y < H; y++) {
+            float cy = (y + 0.5f) / FACE_SCALE - 180;
+            float half = sqrt_(181 * 181 - cy * cy) * FACE_SCALE;
+            row_from[y] = (int16_t)max_(0, W / 2 - half);
+            row_to[y] = (int16_t)min_(W, W / 2 + half + 1);
+        }
+        for (int t = 0; t <= 256; t++) rad_curve[t] = (uint16_t)(t * (512 - t) >> 8);
         ready = 1;
     }
     if (coat != S.coat) {
@@ -962,8 +1300,16 @@ void face_prepare(void)
     for (int i = 0; i < nshapes; i++) {
         shape_t *s = &shapes[i];
         s->c0 = roomy(s->c0); s->c1 = roomy(s->c1);
-        s->al = (int16_t)(clamp_(s->alpha, 0, 1) * 256);
         s->inv = s->paint == RADIAL ? 1 / (s->gr * s->gr) : s->paint == VERTICAL ? 1 / s->gr : 0;
+        if (s->kind == POLY && s->op != FILL_MASK && s->count >= 3) {
+            const int first = s->first, cnt = s->count;
+            pt a = pts[first + cnt - 1];
+            for (int k = 0; k < cnt; k++) {
+                pt b = pts[first + k];
+                edge_slope[first + k] = (a.y != b.y) ? (b.x - a.x) / (b.y - a.y) : 0.0f;
+                a = b;
+            }
+        }
     }
 }
 float face_mouth(void) { return max_(S.now.mo, 0); }

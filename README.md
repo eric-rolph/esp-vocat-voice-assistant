@@ -16,7 +16,7 @@ The board talks straight to OpenAI's Realtime API. You don't need a server or pr
 >
 > **Your API key is stored on the board** as part of the firmware. Use a separate key that you can revoke, and don't share the board or its `build` files.
 
-**Project status:** still being worked on. On a real ESP-VoCat v1.2, this version connects to OpenAI, holds a conversation, finishes its answers and stops when you interrupt it. Its connection did not drop in our tests, which lasted a few minutes each. The face draws about 12 to 15 frames a second, and 6 to 9 while it talks. It can still take a noise for speech and interrupt itself now and then.
+**Project status:** still being worked on. On a real ESP-VoCat v1.2, this version connects to OpenAI, holds a conversation, finishes its answers and stops when you interrupt it. Its connection did not drop in our tests, which lasted a few minutes each. The face draws about 21 to 23 frames a second at rest, and 11 to 14 while it talks. Full-duplex echo cancellation, a playback soft limiter and a barge-in gate filter out speaker echo and short room noises while letting sustained speech interrupt playback.
 
 ## What you need
 
@@ -162,7 +162,7 @@ By default the microphone stays on while it talks, so you can interrupt it. With
 | [`firmware/echoear_proxy/`](firmware/echoear_proxy/) | Legacy ESP-IDF client. It also needs a relay server |
 | `firmware/src/` | Early push-to-talk code for the M5Stack Atom Echo |
 | [`server-micropython/`](server-micropython/) | Placeholder for the relay server. Its `app.py` is empty |
-| `tests/` | C++ tests for audio Base64, the Realtime message handling, the voice pitch, the movements and the face |
+| `tests/` | C++ tests for audio Base64, the Realtime message handling, the voice pitch, the barge-in gate, the movements and the face |
 | `tools/pdm_diagnostics/` | PDM microphone test scripts |
 
 ## License

@@ -167,6 +167,7 @@ RealTimeAgent::~RealTimeAgent()
     session_configured_.store(false);
     is_active_.store(false);
     is_speaking_.store(false);
+    afe_vad_connection_.disconnect();
 
     if (playback_timer_) {
         esp_timer_stop(playback_timer_);
@@ -322,6 +323,30 @@ bool RealTimeAgent::on_activate()
     is_active_.store(false);
     fatal_error_.store(false);
     last_audio_recv_time_.store(0);
+    afe_vad_seen_.store(false);
+    afe_vad_active_.store(false);
+    playback_cancelled_.store(false);
+    speaker_rms_.store(0.0F);
+    last_speaker_ms_.store(0);
+
+    afe_vad_connection_.disconnect();
+    using AudioHelper = esp_brookesia::service::helper::Audio;
+    afe_vad_connection_ = AudioHelper::subscribe_event(
+        AudioHelper::EventId::AFE_EventHappened,
+        [this](const std::string &, const std::string &event) {
+            AudioHelper::AFE_Event afe_event;
+            if (!BROOKESIA_DESCRIBE_STR_TO_ENUM(event, afe_event)) {
+                return;
+            }
+            if (afe_event == AudioHelper::AFE_Event::VAD_Start) {
+                afe_vad_seen_.store(true);
+                afe_vad_active_.store(true);
+            } else if (afe_event == AudioHelper::AFE_Event::VAD_End) {
+                afe_vad_seen_.store(true);
+                afe_vad_active_.store(false);
+            }
+        }
+    );
 
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
         if (playback_timer_) {
@@ -453,6 +478,8 @@ void RealTimeAgent::on_shutdown()
 {
     ESP_LOGI(TAG, "Shutting down RealTimeAgent...");
     drop_speech();
+    afe_vad_connection_.disconnect();
+    playback_cancelled_.store(true);
 
     is_ws_connected_.store(false);
     session_configured_.store(false);
@@ -585,9 +612,9 @@ bool RealTimeAgent::send_session_update()
     }
 
     cJSON_AddStringToObject(turn_detection, "type", "server_vad");
-    cJSON_AddNumberToObject(turn_detection, "threshold", 0.6);
+    cJSON_AddNumberToObject(turn_detection, "threshold", 0.65);
     cJSON_AddNumberToObject(turn_detection, "prefix_padding_ms", 300);
-    cJSON_AddNumberToObject(turn_detection, "silence_duration_ms", 500);
+    cJSON_AddNumberToObject(turn_detection, "silence_duration_ms", 700);
     cJSON_AddItemToObject(input, "turn_detection", turn_detection);
     cJSON_AddItemToObject(audio, "input", input);
 
@@ -814,6 +841,8 @@ void RealTimeAgent::play_task(void *arg)
             if (size > 0) {
                 size = self->voice_pitch_.raise(piece.data(), size);
                 FacePlayer::get_instance().voice(piece.data(), size);
+                BargeInGate::limit_playback_for_aec(piece.data(), size);
+                self->update_speaker_level(piece.data(), size);
             }
         }
         if (size > 0) {
@@ -928,6 +957,24 @@ void RealTimeAgent::play_later(const uint8_t *data, size_t size)
     }
 }
 
+void RealTimeAgent::update_speaker_level(const uint8_t *data, size_t size)
+{
+    if (!data || size < 8) {
+        return;
+    }
+    float energy = 0.0F;
+    size_t count = 0;
+    for (size_t i = 0; i + 1 < size; i += 8, ++count) {
+        const auto v = static_cast<float>(static_cast<int16_t>(
+            static_cast<uint16_t>(data[i]) | (static_cast<uint16_t>(data[i + 1]) << 8)
+        ));
+        energy += v * v;
+    }
+    const float rms = count > 0 ? std::sqrt(energy / static_cast<float>(count)) : 0.0F;
+    speaker_rms_.store(rms);
+    last_speaker_ms_.store(static_cast<uint64_t>(esp_timer_get_time() / 1000));
+}
+
 void RealTimeAgent::drop_speech()
 {
     const std::lock_guard<std::mutex> lock(speech_mutex_);
@@ -935,6 +982,7 @@ void RealTimeAgent::drop_speech()
         speech_->clear();
         voice_pitch_.reset();
     }
+    speaker_rms_.store(0.0F);
 }
 
 // Somebody interrupted the answer. Without this, the assistant would believe that they heard all of it.
@@ -945,10 +993,13 @@ void RealTimeAgent::forget_unheard_speech()
         const std::lock_guard<std::mutex> lock(speech_mutex_);
         unheard = speech_ ? speech_->size() : 0;
     }
-    if (unheard == 0 || answer_item_.empty() || unheard >= answer_bytes_) {
+    // Skip truncation if less than 100 ms remains: almost everything was heard, and rounding near the end
+    // can make OpenAI reject audio_end_ms as slightly past the item's duration.
+    if (unheard < 48 * 100 || answer_item_.empty() || unheard >= answer_bytes_) {
         return;
     }
-    const auto heard_ms = static_cast<unsigned>((answer_bytes_ - unheard) / 48);
+    const unsigned raw_heard_ms = static_cast<unsigned>((answer_bytes_ - unheard) / 48);
+    const unsigned heard_ms = raw_heard_ms > 40 ? raw_heard_ms - 40 : 0;
     ESP_LOGI(TAG, "Interrupted after %u ms, with %u ms left to say", heard_ms, static_cast<unsigned>(unheard / 48));
     char json[256];
     snprintf(json, sizeof(json),
@@ -1000,7 +1051,33 @@ bool RealTimeAgent::on_encoder_data_ready(const uint8_t *data, size_t data_size)
         return true;
     }
 
-    send_later(data, data_size);
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    if (playback_cancelled_.exchange(false)) {
+        barge_in_gate_.on_playback_stopped();
+    }
+    const uint64_t last_spk = last_speaker_ms_.load();
+    const float spk_rms = (last_spk != 0 && now_ms < last_spk + 300) ? speaker_rms_.load() : 0.0F;
+    const auto gate = barge_in_gate_.process(
+        data, data_size, is_talking,
+        afe_vad_seen_.load(), afe_vad_active_.load(),
+        spk_rms, now_ms, gated_piece_
+    );
+    if (gate.decision == BargeInGate::Decision::BargeInTriggered) {
+        ESP_LOGI(TAG, "Barge-in confirmed: rms=%d thresh=%d spk=%d zcr=%.2f subs=%d hpf=%.2f vad=%d",
+                 static_cast<int>(gate.rms), static_cast<int>(gate.threshold),
+                 static_cast<int>(gate.peak_speaker_rms),
+                 gate.zcr, gate.active_subframes, gate.hpf_ratio, afe_vad_active_.load() ? 1 : 0);
+    } else if (gate.decision == BargeInGate::Decision::Suppressed &&
+               gate.rms >= 600.0F && now_ms >= last_suppress_log_ms_ + 1000) {
+        last_suppress_log_ms_ = now_ms;
+        ESP_LOGI(TAG, "Ignored playback noise: rms=%d thresh=%d spk=%d zcr=%.2f subs=%d hpf=%.2f cf=%d vad=%d",
+                 static_cast<int>(gate.rms), static_cast<int>(gate.threshold),
+                 static_cast<int>(gate.peak_speaker_rms),
+                 gate.zcr, gate.active_subframes, gate.hpf_ratio,
+                 gate.confirm_frames, afe_vad_active_.load() ? 1 : 0);
+    }
+
+    send_later(gated_piece_.data(), gated_piece_.size());
     return true;
 }
 
@@ -1201,6 +1278,7 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
         speech_reminder_.person_spoke();
         forget_unheard_speech();
         drop_speech();
+        playback_cancelled_.store(true);
         FacePlayer::get_instance().quiet();
         FacePlayer::get_instance().person_talks(true);
         if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
