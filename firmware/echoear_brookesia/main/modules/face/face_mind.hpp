@@ -7,6 +7,7 @@
 #include <string_view>
 #include "face.h"
 #include "voice_mouth.hpp"
+#include "../motion/motion_sense.hpp"
 
 class FaceMind {
 public:
@@ -22,6 +23,8 @@ public:
     static constexpr uint64_t SLEEPY_MS = 60000;  // nothing happens
     static constexpr uint64_t YAWN_MS = 85000;
     static constexpr uint64_t ASLEEP_MS = 87600;
+    static constexpr uint64_t ROCK_MS = 3200;           // rocking goes on until nothing came for this long
+    static constexpr uint64_t ROCKED_ASLEEP_MS = 13000;
 
     // The feelings that can be asked for by name, also with the names that other agents use.
     static int find(std::string_view name)
@@ -119,6 +122,40 @@ public:
         poked_ms_ = now_ms;
         active_ms_ = now_ms;
     }
+    // Somebody moves the board.
+    void moved(Movement movement, uint64_t now_ms)
+    {
+        if (movement == Movement::None) {
+            return;
+        }
+        const bool is_strong = strong_expression(now_ms) >= 0;
+        if (movement == Movement::Rocked) {
+            if (is_strong) {
+                return;
+            }
+            if (move_ != Movement::Rocked || now_ms > moved_ms_ + ROCK_MS) {
+                rock_ms_ = now_ms;
+            }
+            move_ = movement;
+            moved_ms_ = now_ms;
+            if (now_ms > rock_ms_ + ROCKED_ASLEEP_MS && now_ms > ASLEEP_MS) {
+                active_ms_ = now_ms - ASLEEP_MS;  // and it sleeps on when the rocking stops
+            }
+            return;
+        }
+        active_ms_ = now_ms;
+        const bool is_gentle = movement == Movement::PickedUp || movement == Movement::PutDown || movement == Movement::Knocked;
+        if (is_strong && is_gentle) {
+            return;
+        }
+        if (movement == Movement::Knocked) {
+            knocks_ = now_ms < knocked_ms_ + 4000 ? knocks_ + 1 : 1;
+            knocked_ms_ = now_ms;
+        }
+        move_ = movement;
+        moved_ms_ = now_ms;
+    }
+
     void rest(bool rests, uint64_t now_ms)
     {
         rests_ = rests;
@@ -143,8 +180,51 @@ public:
     }
 
 private:
+    // Movements that nobody could ignore, not even while talking or asleep. -1: none
+    int strong_expression(uint64_t now_ms) const
+    {
+        const uint64_t age = now_ms - moved_ms_;
+        switch (move_) {
+        case Movement::Falling:
+            return age < 1500 ? FACE_SURPRISED : -1;
+        case Movement::Landed:
+            return age < 700 ? FACE_SURPRISED : age < 3200 ? FACE_CRYING : -1;
+        case Movement::Shaken:
+            return age < 3500 ? FACE_DIZZY : age < 5300 ? FACE_GRUMPY : -1;
+        case Movement::Spun:
+            return age < 3000 ? FACE_DIZZY : age < 4500 ? FACE_SILLY : -1;
+        case Movement::UpsideDown:  // until somebody turns it back
+            return age < 900 ? FACE_SURPRISED : age < 6000 ? FACE_WORRIED : age < 60000 ? FACE_CRYING : -1;
+        default:
+            return -1;
+        }
+    }
+    int gentle_expression(uint64_t now_ms) const
+    {
+        const uint64_t age = now_ms - moved_ms_;
+        const uint64_t rocked = moved_ms_ - rock_ms_;
+        switch (move_) {
+        case Movement::Upright:
+            return age < 2200 ? FACE_PROUD : -1;
+        case Movement::PickedUp:
+            return age < 700 ? FACE_SURPRISED : age < 2800 ? FACE_EXCITED : -1;
+        case Movement::PutDown:
+            return age < 1800 ? FACE_HAPPY : -1;
+        case Movement::Knocked:
+            return age < 900 ? FACE_SURPRISED : age < 2600 ? (knocks_ >= 3 ? FACE_GRUMPY : FACE_CURIOUS) : -1;
+        case Movement::Rocked:
+            return age >= ROCK_MS ? -1 : rocked < 6000 ? FACE_LOVING : rocked < ROCKED_ASLEEP_MS ? FACE_SLEEPY : FACE_ASLEEP;
+        default:
+            return -1;
+        }
+    }
+
     int state_expression(uint64_t now_ms) const
     {
+        const int strong = strong_expression(now_ms);
+        if (strong >= 0) {
+            return strong;
+        }
         if (rests_) {
             return now_ms < rest_ms_ + 2600 ? FACE_YAWNING : FACE_ASLEEP;
         }
@@ -153,6 +233,10 @@ private:
         }
         if (person_talks_) {
             return was_asleep_ && now_ms < heard_ms_ + 600 ? FACE_SURPRISED : FACE_LISTENING;
+        }
+        const int gentle = gentle_expression(now_ms);
+        if (gentle >= 0) {
+            return gentle;
         }
         if (pokes_ >= 4 && now_ms < poked_ms_ + 3000) {
             return FACE_DIZZY;
@@ -192,6 +276,8 @@ private:
     VoiceMouth mouth_;
     int feeling_ = -1;
     int pokes_ = 0;
+    int knocks_ = 0;
+    Movement move_ = Movement::None;
     float hear_ = 0;
     bool person_talks_ = false;
     bool thinks_ = false;
@@ -203,5 +289,8 @@ private:
     uint64_t heard_ms_ = 0;
     uint64_t poked_ms_ = 0;
     uint64_t rest_ms_ = 0;
+    uint64_t moved_ms_ = 0;
+    uint64_t knocked_ms_ = 0;
+    uint64_t rock_ms_ = 0;
     uint64_t active_ms_ = 0;
 };

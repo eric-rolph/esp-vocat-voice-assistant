@@ -44,6 +44,30 @@ jobs:
             -I firmware/echoear_brookesia/main/modules \
             tests/test_voice_pitch.cpp -o /tmp/test_voice_pitch
           /tmp/test_voice_pitch
+      - name: Compile & run sound message tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I firmware/echoear_brookesia/main/modules \
+            tests/test_sound_message.cpp -o /tmp/test_sound_message
+          /tmp/test_sound_message
+      - name: Compile & run voice input tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I firmware/echoear_brookesia/main/modules \
+            tests/test_voice_input.cpp -o /tmp/test_voice_input
+          /tmp/test_voice_input
+      - name: Compile & run speech buffer tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I firmware/echoear_brookesia/main/modules \
+            tests/test_speech_buffer.cpp -o /tmp/test_speech_buffer
+          /tmp/test_speech_buffer
+      - name: Compile & run motion tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I firmware/echoear_brookesia/main/modules \
+            tests/test_motion.cpp -o /tmp/test_motion
+          /tmp/test_motion
       - name: Compile & run live face tests (mouth, feelings, drawing)
         run: |
           gcc -std=gnu11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \

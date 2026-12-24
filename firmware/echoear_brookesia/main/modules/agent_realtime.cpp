@@ -2,14 +2,19 @@
 #include "agent_realtime.hpp"
 #include "face/face_player.hpp"
 #include "brookesia/agent_helper/manager.hpp"
+#include "brookesia/hal_interface.hpp"
 #include "esp_log.h"
 #include "brookesia/lib_utils/task_scheduler.hpp"
 #include "cJSON.h"
 #include "esp_timer.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
-#include "mbedtls/base64.h"
+#include "sound_message.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <vector>
+#include "freertos/idf_additions.h"
 
 #define TAG "RealTimeAgent"
 
@@ -22,7 +27,8 @@
 #define JSON_ACCUMULATOR_MAX_SIZE (128 * 1024)          // Guard against unbounded WS text accumulation
 #define DECODE_BUF_SIZE           esp_brookesia::agent::compute_base64_decode_buf_size(JSON_ACCUMULATOR_MAX_SIZE)
 #define JSON_SEND_BUF_SIZE        (BASE64_BUF_SIZE + 128)  // Base64 + JSON wrapper
-#define WS_AUDIO_SEND_TIMEOUT_MS  50
+#define WS_AUDIO_LOCK_TIMEOUT_MS  1000   // Wait for another message. The sound that comes in meanwhile is kept
+#define WS_AUDIO_SEND_TIMEOUT_MS  5000   // The client drops the connection when a send takes longer
 #define WS_CTRL_SEND_TIMEOUT_MS   2000
 #define PLAYBACK_END_PADDING_MS   500ULL
 #define AUDIO_IDLE_WATCHDOG_MS    2000ULL
@@ -62,7 +68,9 @@ constexpr bool is_hardware_aec_active() {
 constexpr const char *FACE_INSTRUCTIONS =
     " You have a kitten's face on a small round screen. Start every answer by calling show_feeling once with the "
     "feeling that fits what you are about to say, and give your spoken answer in the same response. "
-    "Never mention the function or read the feeling out.";
+    "Never mention the function or read the feeling out."
+    " Notes in [square brackets] tell you how somebody moves you. Mention one playfully when it fits, "
+    "but never read it out.";
 
 #if CONFIG_EXAMPLE_KITTEN_VOICE
 constexpr const char *KITTEN_INSTRUCTIONS =
@@ -124,7 +132,9 @@ RealTimeAgent::RealTimeAgent()
                 .general = {
                     .channels = 1,
                     .sample_bits = 16,
-                    .sample_rate = 24000,
+                    // The microphone's own rate. The audio library's converter to 24000 writes past the end of its
+                    // buffer when the pieces of sound vary in length, so VoiceInput does that.
+                    .sample_rate = 16000,
                     .frame_duration = 60,
                 }
             },
@@ -181,11 +191,6 @@ RealTimeAgent::~RealTimeAgent()
 
 void RealTimeAgent::free_psram_buffers()
 {
-    if (base64_buf_) {
-        heap_caps_free(base64_buf_);
-        base64_buf_ = nullptr;
-        base64_buf_size_ = 0;
-    }
     if (decode_buf_) {
         heap_caps_free(decode_buf_);
         decode_buf_ = nullptr;
@@ -307,6 +312,9 @@ bool RealTimeAgent::on_activate()
         ESP_LOGE(TAG, "Failed to create FreeRTOS mutexes");
         return false;
     }
+    if (!start_playing()) {
+        return false;
+    }
 
     is_ws_connected_.store(false);
     session_configured_.store(false);
@@ -351,14 +359,6 @@ bool RealTimeAgent::on_activate()
     }
 
     // Allocate reusable buffers in PSRAM to avoid heap fragmentation
-    base64_buf_size_ = BASE64_BUF_SIZE;
-    base64_buf_ = (char *)heap_caps_malloc(base64_buf_size_, MALLOC_CAP_SPIRAM);
-    if (!base64_buf_) {
-        ESP_LOGE(TAG, "Failed to allocate base64 encode buffer in PSRAM");
-        free_psram_buffers();
-        return false;
-    }
-
     decode_buf_size_ = DECODE_BUF_SIZE;
     decode_buf_ = (uint8_t *)heap_caps_malloc(decode_buf_size_, MALLOC_CAP_SPIRAM);
     if (!decode_buf_) {
@@ -400,9 +400,10 @@ bool RealTimeAgent::on_activate()
     ws_cfg.headers = auth_header_.c_str();
     ws_cfg.crt_bundle_attach = esp_crt_bundle_attach;
     ws_cfg.buffer_size = 8192;          // Larger buffer for TLS + JSON payloads
-    ws_cfg.task_stack = 16384;          // TLS handshake needs ~12-16KB stack
+    ws_cfg.task_stack = 6144;           // Internal memory. The TLS handshake used less than 4KB of it
     ws_cfg.network_timeout_ms = 30000;  // 30s timeout for TLS handshake
-    ws_cfg.reconnect_timeout_ms = 5000; // Retry after 5s on disconnect
+    ws_cfg.reconnect_timeout_ms = 2000; // Retry after 2s on disconnect
+    ws_cfg.enable_close_reconnect = true; // OpenAI closes every session after 60 minutes
 
     ws_client_ = esp_websocket_client_init(&ws_cfg);
     if (!ws_client_) {
@@ -437,8 +438,10 @@ bool RealTimeAgent::on_startup()
     ESP_LOGI(TAG, "Starting RealTimeAgent...");
 
     is_active_.store(true);
-    if (ws_client_ && !fatal_error_.load()) {
-        esp_websocket_client_start(ws_client_);
+    is_microphone_on_.store(false);
+    startup_ms_.store(static_cast<uint64_t>(esp_timer_get_time() / 1000));
+    if (send_task_) {
+        xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));  // it connects once the microphone is on
     }
 
     set_listening(true);
@@ -449,6 +452,7 @@ bool RealTimeAgent::on_startup()
 void RealTimeAgent::on_shutdown()
 {
     ESP_LOGI(TAG, "Shutting down RealTimeAgent...");
+    drop_speech();
 
     is_ws_connected_.store(false);
     session_configured_.store(false);
@@ -497,6 +501,7 @@ void RealTimeAgent::on_shutdown()
 bool RealTimeAgent::on_sleep()
 {
     ESP_LOGI(TAG, "Sleeping RealTimeAgent...");
+    drop_speech();
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
         if (playback_timer_) {
             esp_timer_stop(playback_timer_);
@@ -573,9 +578,14 @@ bool RealTimeAgent::send_session_update()
     cJSON_AddStringToObject(input_format, "type", "audio/pcm");
     cJSON_AddNumberToObject(input_format, "rate", 24000);
     cJSON_AddItemToObject(input, "format", input_format);
+    cJSON *noise_reduction = cJSON_CreateObject();
+    if (noise_reduction) {
+        cJSON_AddStringToObject(noise_reduction, "type", "far_field");  // people talk to it from across a table
+        cJSON_AddItemToObject(input, "noise_reduction", noise_reduction);
+    }
 
     cJSON_AddStringToObject(turn_detection, "type", "server_vad");
-    cJSON_AddNumberToObject(turn_detection, "threshold", 0.5);
+    cJSON_AddNumberToObject(turn_detection, "threshold", 0.6);
     cJSON_AddNumberToObject(turn_detection, "prefix_padding_ms", 300);
     cJSON_AddNumberToObject(turn_detection, "silence_duration_ms", 500);
     cJSON_AddItemToObject(input, "turn_detection", turn_detection);
@@ -633,6 +643,31 @@ bool RealTimeAgent::send_control(const char *json)
     return sent >= 0;
 }
 
+void RealTimeAgent::notice(Movement movement)
+{
+    const char *what = nullptr;
+    switch (movement) {
+    case Movement::PickedUp: what = "picked you up"; break;
+    case Movement::Shaken: what = "shook you, and you feel dizzy"; break;
+    case Movement::Spun: what = "spun you around"; break;
+    case Movement::UpsideDown: what = "is holding you upside down"; break;
+    case Movement::Upright: what = "turned you the right way up again"; break;
+    case Movement::Landed: what = "let you fall"; break;
+    default: return;
+    }
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    if (!session_configured_.load() || (noticed_ms_ != 0 && now_ms < noticed_ms_ + (movement == noticed_ ? 30000 : 3000))) {
+        return;
+    }
+    noticed_ms_ = now_ms;
+    noticed_ = movement;
+    char json[256];
+    snprintf(json, sizeof(json),
+             "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"message\",\"role\":\"system\","
+             "\"content\":[{\"type\":\"input_text\",\"text\":\"[The person just %s.]\"}]}}", what);
+    send_control(json);
+}
+
 // The assistant chose a feeling for its face.
 void RealTimeAgent::show_feeling(const cJSON *item)
 {
@@ -650,7 +685,11 @@ void RealTimeAgent::show_feeling(const cJSON *item)
 // Every call needs a result. If the assistant only chose a feeling and said nothing, it is asked to go on.
 void RealTimeAgent::finish_feeling_calls(const cJSON *response)
 {
-    if (strcmp(cjson_str_or_empty(response, "status"), "completed") != 0) {
+    const char *status = cjson_str_or_empty(response, "status");
+    if (strcmp(status, "completed") != 0) {
+        const cJSON *details = cJSON_GetObjectItemCaseSensitive(response, "status_details");
+        const cJSON *error = cJSON_GetObjectItemCaseSensitive(details, "error");
+        ESP_LOGI(TAG, "Answer %s: %s %s", status, cjson_str_or_empty(details, "reason"), cjson_str_or_empty(error, "code"));
         return;
     }
     bool has_call = false;
@@ -676,8 +715,7 @@ void RealTimeAgent::finish_feeling_calls(const cJSON *response)
             cJSON_free(json);
         }
     }
-    silent_answers_ = (has_call && !has_message) ? silent_answers_ + 1 : 0;
-    if (silent_answers_ > 0 && silent_answers_ < 3) {
+    if (speech_reminder_.should_ask(has_call, has_message)) {
         send_control("{\"type\":\"response.create\"}");
     }
 }
@@ -689,35 +727,28 @@ bool RealTimeAgent::encode_and_send_audio(const uint8_t *data, size_t len)
         return false;
     }
 
-    if (ws_send_mutex_ && xSemaphoreTake(ws_send_mutex_, pdMS_TO_TICKS(WS_AUDIO_SEND_TIMEOUT_MS)) != pdTRUE) {
+    if (ws_send_mutex_ && xSemaphoreTake(ws_send_mutex_, pdMS_TO_TICKS(WS_AUDIO_LOCK_TIMEOUT_MS)) != pdTRUE) {
         return false;
     }
 
     bool ok = false;
     if (is_ws_connected_.load() && session_configured_.load() && !fatal_error_.load() &&
-        ws_client_ && base64_buf_ && json_send_buf_) {
-        // Base64 encode the raw PCM data
-        size_t b64_len = 0;
-        int ret = mbedtls_base64_encode(
-            (unsigned char *)base64_buf_, base64_buf_size_, &b64_len,
-            data, len
-        );
-        if (ret != 0) {
-            ESP_LOGE(TAG, "Base64 encode failed: %d", ret);
+        ws_client_ && json_send_buf_) {
+        static constexpr std::string_view START = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"";
+        static constexpr std::string_view END = "\"}";
+        std::memcpy(json_send_buf_, START.data(), START.size());
+        const size_t length = sound_message::encode(
+                                  data, len, json_send_buf_ + START.size(), json_send_buf_size_ - START.size() - END.size()
+                              );
+        if (length == 0) {
+            ESP_LOGE(TAG, "A piece of %u bytes of sound is too long to send", (unsigned)len);
         } else {
-            // Build JSON: {"type":"input_audio_buffer.append","audio":"<base64>"}
-            int json_len = snprintf(json_send_buf_, json_send_buf_size_,
-                "{\"type\":\"input_audio_buffer.append\",\"audio\":\"%.*s\"}",
-                (int)b64_len, base64_buf_);
-
-            if (json_len <= 0 || (size_t)json_len >= json_send_buf_size_) {
-                ESP_LOGE(TAG, "JSON buffer overflow: %d >= %d", json_len, (int)json_send_buf_size_);
-            } else {
-                int sent = esp_websocket_client_send_text(
-                    ws_client_, json_send_buf_, json_len, pdMS_TO_TICKS(WS_AUDIO_SEND_TIMEOUT_MS)
-                );
-                ok = (sent >= 0);
-            }
+            std::memcpy(json_send_buf_ + START.size() + length, END.data(), END.size());
+            const int sent = esp_websocket_client_send_text(
+                                 ws_client_, json_send_buf_, static_cast<int>(START.size() + length + END.size()),
+                                 pdMS_TO_TICKS(WS_AUDIO_SEND_TIMEOUT_MS)
+                             );
+            ok = (sent >= 0);
         }
     }
 
@@ -727,19 +758,249 @@ bool RealTimeAgent::encode_and_send_audio(const uint8_t *data, size_t len)
     return ok;
 }
 
+bool RealTimeAgent::start_playing()
+{
+    static constexpr size_t SPEECH_BYTES = 40 * 48000;  // 40 seconds, in PSRAM
+    if (!speech_) {
+        auto *memory = static_cast<uint8_t *>(heap_caps_malloc(SPEECH_BYTES, MALLOC_CAP_SPIRAM));
+        if (!memory) {
+            ESP_LOGE(TAG, "Not enough memory for the speech");
+            return false;
+        }
+        speech_ = std::make_unique<SpeechBuffer>(memory, SPEECH_BYTES);
+    }
+    static constexpr size_t HEARD_BYTES = 3 * 48000;  // 3 seconds, in PSRAM
+    if (!heard_) {
+        auto *memory = static_cast<uint8_t *>(heap_caps_malloc(HEARD_BYTES, MALLOC_CAP_SPIRAM));
+        if (!memory) {
+            ESP_LOGE(TAG, "Not enough memory for the microphone's sound");
+            return false;
+        }
+        heard_ = std::make_unique<ByteRing>(memory, HEARD_BYTES);
+    }
+    TaskHandle_t task = nullptr;
+    if (!send_task_ && xTaskCreatePinnedToCoreWithCaps(
+                send_task, "SendVoice", 8192, this, 8, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+            ) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start the task that sends the microphone's sound");
+        return false;
+    }
+    if (task) {
+        send_task_ = task;
+        task = nullptr;
+    }
+    if (!play_task_ && xTaskCreatePinnedToCoreWithCaps(
+                play_task, "PlaySpeech", 6144, this, 6, &task, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+            ) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start the task that plays the speech");
+        return false;
+    }
+    if (task) {
+        play_task_ = task;
+    }
+    return true;
+}
+
+void RealTimeAgent::play_task(void *arg)
+{
+    auto *self = static_cast<RealTimeAgent *>(arg);
+    static constexpr size_t PIECE_BYTES = 1920;  // 40 ms
+    std::vector<uint8_t> piece(PIECE_BYTES);
+    while (true) {
+        size_t size = 0;
+        {
+            const std::lock_guard<std::mutex> lock(self->speech_mutex_);
+            size = self->speech_->take(piece.data(), piece.size(), static_cast<uint64_t>(esp_timer_get_time() / 1000));
+            if (size > 0) {
+                size = self->voice_pitch_.raise(piece.data(), size);
+                FacePlayer::get_instance().voice(piece.data(), size);
+            }
+        }
+        if (size > 0) {
+            self->feed_audio_decoder_data(piece.data(), size);  // waits while the loudspeaker has enough
+        } else {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+        }
+    }
+}
+
+// Sending can take a while on a slow network. The microphone must not wait for that: when its sound piles up,
+// the audio library stops it for good.
+void RealTimeAgent::send_later(const uint8_t *data, size_t size)
+{
+    {
+        const std::lock_guard<std::mutex> lock(heard_mutex_);
+        if (heard_->space() < size) {
+            ESP_LOGW(TAG, "The network is too slow, so %u ms of sound got lost", static_cast<unsigned>(heard_->size() / 48));
+            heard_->clear();
+        }
+        heard_->push(data, size);
+    }
+    if (send_task_) {
+        xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));
+    }
+}
+
+// Boards with this layout have the loudspeaker right next to their two microphones, and their default gain of
+// 36 dB cuts the assistant's own voice off. The third channel carries the loudspeaker's signal and is fine.
+void RealTimeAgent::quiet_microphone()
+{
+    static constexpr float GAIN_DB = 12.0F;
+    static constexpr float LOUDER = 8.0F;
+    auto [name, recorder] = esp_brookesia::hal::get_first_interface<esp_brookesia::hal::AudioCodecRecorderIface>();
+    if (!recorder || recorder->get_info().mic_layout != "RMNN") {
+        return;
+    }
+    if (recorder->set_channel_gains({{0, GAIN_DB}, {1, GAIN_DB}})) {
+        voice_input_.make_louder(LOUDER);
+        ESP_LOGI(TAG, "Microphone gain: %.0f dB, and %.0f times louder after the echo canceller", GAIN_DB, LOUDER);
+    }
+}
+
+// The echo canceller needs large blocks of internal memory and crashes without them, so the connection waits until
+// the microphone is on. Returns how long to wait before trying again, or portMAX_DELAY if there is nothing to do.
+uint32_t RealTimeAgent::connect_when_ready()
+{
+    static constexpr uint64_t LONGEST_WAIT_MS = 5000;  // then it connects without a microphone
+    const uint64_t startup_ms = startup_ms_.load();
+    if (startup_ms == 0) {
+        return portMAX_DELAY;
+    }
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    if (!is_microphone_on_.load() && now_ms < startup_ms + LONGEST_WAIT_MS) {
+        return pdMS_TO_TICKS(100);
+    }
+    if (!ws_send_mutex_ || xSemaphoreTake(ws_send_mutex_, pdMS_TO_TICKS(WS_CTRL_SEND_TIMEOUT_MS)) != pdTRUE) {
+        return pdMS_TO_TICKS(100);
+    }
+    esp_err_t result = ESP_OK;
+    if (ws_client_ && is_active_.load() && !fatal_error_.load()) {
+        ESP_LOGI(TAG, "Connecting with %u bytes of internal memory free, at most %u in one piece",
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        result = esp_websocket_client_start(ws_client_);
+    }
+    xSemaphoreGive(ws_send_mutex_);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start the connection: %s", esp_err_to_name(result));
+        return pdMS_TO_TICKS(2000);
+    }
+    startup_ms_.store(0);
+    return portMAX_DELAY;
+}
+
+void RealTimeAgent::send_task(void *arg)
+{
+    auto *self = static_cast<RealTimeAgent *>(arg);
+    static constexpr size_t PIECE_BYTES = 2880;  // 60 ms
+    std::vector<uint8_t> piece(PIECE_BYTES);
+    while (true) {
+        const uint32_t wait = self->connect_when_ready();
+        size_t size = 0;
+        {
+            const std::lock_guard<std::mutex> lock(self->heard_mutex_);
+            size = self->heard_->pop(piece.data(), piece.size());
+        }
+        if (size > 0) {
+            self->encode_and_send_audio(piece.data(), size);
+        } else {
+            ulTaskNotifyTake(pdTRUE, wait);
+        }
+    }
+}
+
+void RealTimeAgent::play_later(const uint8_t *data, size_t size)
+{
+    while (size > 0 && is_active_.load()) {
+        size_t count = 0;
+        {
+            const std::lock_guard<std::mutex> lock(speech_mutex_);
+            count = speech_->push(data, size, static_cast<uint64_t>(esp_timer_get_time() / 1000));
+        }
+        data += count;
+        size -= count;
+        if (play_task_) {
+            xTaskNotifyGive(static_cast<TaskHandle_t>(play_task_));
+        }
+        if (size > 0) {
+            vTaskDelay(pdMS_TO_TICKS(40));  // a very long answer: wait until some of it was played
+        }
+    }
+}
+
+void RealTimeAgent::drop_speech()
+{
+    const std::lock_guard<std::mutex> lock(speech_mutex_);
+    if (speech_) {
+        speech_->clear();
+        voice_pitch_.reset();
+    }
+}
+
+// Somebody interrupted the answer. Without this, the assistant would believe that they heard all of it.
+void RealTimeAgent::forget_unheard_speech()
+{
+    size_t unheard = 0;
+    {
+        const std::lock_guard<std::mutex> lock(speech_mutex_);
+        unheard = speech_ ? speech_->size() : 0;
+    }
+    if (unheard == 0 || answer_item_.empty() || unheard >= answer_bytes_) {
+        return;
+    }
+    const auto heard_ms = static_cast<unsigned>((answer_bytes_ - unheard) / 48);
+    ESP_LOGI(TAG, "Interrupted after %u ms, with %u ms left to say", heard_ms, static_cast<unsigned>(unheard / 48));
+    char json[256];
+    snprintf(json, sizeof(json),
+             "{\"type\":\"conversation.item.truncate\",\"item_id\":\"%s\",\"content_index\":0,\"audio_end_ms\":%u}",
+             answer_item_.c_str(), heard_ms);
+    send_control(json);
+}
+
+// Writes to the log how loud the microphone was, once for each time it talked or listened.
+void RealTimeAgent::measure_microphone(const uint8_t *data, size_t size, bool is_talking)
+{
+    if (is_talking != was_talking_) {
+        if (loudness_count_ > 0) {
+            ESP_LOGI(TAG, "Microphone while it %s: %d on average, %d at most", was_talking_ ? "talked" : "listened",
+                     static_cast<int>(loudness_sum_ / static_cast<float>(loudness_count_)), static_cast<int>(loudest_));
+        }
+        was_talking_ = is_talking;
+        loudest_ = loudness_sum_ = 0;
+        loudness_count_ = 0;
+    }
+    float energy = 0;
+    for (size_t i = 0; i + 1 < size; i += 2) {
+        const auto v = static_cast<float>(static_cast<int16_t>(data[i] | (data[i + 1] << 8)));
+        energy += v * v;
+    }
+    const float loudness = size >= 2 ? std::sqrt(energy / static_cast<float>(size / 2)) : 0.0F;
+    loudest_ = std::max(loudest_, loudness);
+    loudness_sum_ += loudness;
+    loudness_count_++;
+}
+
 bool RealTimeAgent::on_encoder_data_ready(const uint8_t *data, size_t data_size)
 {
+    if (!is_microphone_on_.exchange(true)) {
+        quiet_microphone();
+    }
+    voice_piece_.clear();
+    voice_input_.convert(data, data_size, voice_piece_);
+    data = voice_piece_.data();
+    data_size = voice_piece_.size();
+    const bool is_talking = is_speaking_.load() || is_speaking();
     FacePlayer::get_instance().hear(data, data_size);
+    measure_microphone(data, data_size, is_talking);
     if (should_drop_mic_while_speaking(
-            is_speaking_.load() || is_speaking(),
+            is_talking,
             is_barge_in_enabled(),
             is_hardware_aec_active())) {
         // Discard microphone audio during playback when hardware AEC barge-in is inactive
         return true;
     }
 
-    // Base64 encode and send as JSON to OpenAI directly
-    encode_and_send_audio(data, data_size);
+    send_later(data, data_size);
     return true;
 }
 
@@ -775,8 +1036,8 @@ bool RealTimeAgent::on_websocket_event(int32_t event_id, void *event_data)
         is_ws_connected_.store(false);
         session_configured_.store(false);
         ws_rx_accumulator_.reset();
+        drop_speech();
         FacePlayer::get_instance().reset();
-        voice_pitch_.reset();
         if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
             if (playback_timer_) {
                 esp_timer_stop(playback_timer_);
@@ -835,10 +1096,56 @@ bool RealTimeAgent::on_websocket_event(int32_t event_id, void *event_data)
     return true;
 }
 
+// A piece of the answer's speech
+void RealTimeAgent::handle_sound(const sound_message::Sound &sound)
+{
+    if (sound.base64.empty() || !decode_buf_) {
+        return;
+    }
+    const auto size = sound_message::decode(sound.base64, decode_buf_, decode_buf_size_);
+    if (!size) {
+        ESP_LOGE(TAG, "Unreadable sound of %u letters", static_cast<unsigned>(sound.base64.size()));
+        return;
+    }
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+
+    if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
+        // A higher pitch makes the speech shorter.
+        const auto outcome = playback_watchdog_.on_audio_delta(*size * 100 / VOICE_PITCH_PERCENT, now_ms, sound.response_id);
+        if (outcome.started_speaking) {
+            ESP_LOGI(TAG, "First audio delta received (gen=%llu), setting speaking=true",
+                     (unsigned long long)outcome.generation);
+            is_speaking_.store(true);
+            set_listening(false);
+            set_speaking(true);
+        } else if (outcome.new_generation) {
+            ESP_LOGI(TAG, "New response audio generation=%llu", (unsigned long long)outcome.generation);
+            is_speaking_.store(true);
+        }
+        if (outcome.new_generation && playback_timer_) {
+            esp_timer_stop(playback_timer_);
+            esp_timer_start_once(playback_timer_, ms_to_us_saturating(outcome.watchdog_delay_ms));
+        }
+        last_audio_recv_time_.store(now_ms);
+        xSemaphoreGive(playback_mutex_);
+    }
+    if (answer_item_ != sound.item_id) {
+        answer_item_ = sound.item_id;
+        answer_bytes_ = 0;
+    }
+    answer_bytes_ += *size;
+    play_later(decode_buf_, *size);
+}
+
 bool RealTimeAgent::parse_server_message(const char *data, size_t len)
 {
     if (!data || len == 0 || !is_active_.load()) {
         return false;
+    }
+
+    if (const auto sound = sound_message::read({data, len})) {
+        handle_sound(*sound);
+        return true;
     }
 
     cJSON *root = cJSON_ParseWithLength(data, len);
@@ -859,52 +1166,8 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
         ESP_LOGI(TAG, "Session event: %s", type->valuestring);
     }
     else if (type_sv == "response.audio.delta" || type_sv == "response.output_audio.delta") {
-        // Decode Base64 audio delta and feed to the audio decoder
-        cJSON *delta = cJSON_GetObjectItemCaseSensitive(root, "delta");
-        if (delta && cJSON_IsString(delta) && delta->valuestring && decode_buf_) {
-            size_t b64_input_len = strlen(delta->valuestring);
-            size_t decoded_len = 0;
-
-            int ret = mbedtls_base64_decode(
-                decode_buf_, decode_buf_size_, &decoded_len,
-                (const unsigned char *)delta->valuestring, b64_input_len
-            );
-            if (ret == 0) {
-                decoded_len = voice_pitch_.raise(decode_buf_, decoded_len);
-            }
-            if (ret == 0 && decoded_len > 0) {
-                const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
-                const char *response_id = cjson_str_or_empty(root, "response_id");
-
-                if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
-                    const auto outcome = playback_watchdog_.on_audio_delta(
-                        decoded_len, now_ms, response_id
-                    );
-                    if (outcome.started_speaking) {
-                        ESP_LOGI(TAG, "First audio delta received (gen=%llu), setting speaking=true",
-                                 (unsigned long long)outcome.generation);
-                        is_speaking_.store(true);
-                        set_listening(false);
-                        set_speaking(true);
-                    } else if (outcome.new_generation) {
-                        ESP_LOGI(TAG, "New response audio generation=%llu",
-                                 (unsigned long long)outcome.generation);
-                        is_speaking_.store(true);
-                    }
-                    if (outcome.new_generation && playback_timer_) {
-                        esp_timer_stop(playback_timer_);
-                        esp_timer_start_once(playback_timer_, ms_to_us_saturating(outcome.watchdog_delay_ms));
-                    }
-                    last_audio_recv_time_.store(now_ms);
-                    xSemaphoreGive(playback_mutex_);
-                }
-                FacePlayer::get_instance().voice(decode_buf_, decoded_len);
-                feed_audio_decoder_data(decode_buf_, decoded_len);
-            } else if (ret != 0) {
-                ESP_LOGE(TAG, "Base64 decode failed: ret=%d, input_len=%d, decode_buf_size=%u",
-                         ret, (int)b64_input_len, (unsigned)decode_buf_size_);
-            }
-        }
+        handle_sound({cjson_str_or_empty(root, "response_id"), cjson_str_or_empty(root, "item_id"),
+                      cjson_str_or_empty(root, "delta")});
     }
     else if (type_sv == "response.audio.done" || type_sv == "response.output_audio.done") {
         ESP_LOGI(TAG, "Response audio stream finished");
@@ -935,8 +1198,10 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
     }
     else if (type_sv == "input_audio_buffer.speech_started") {
         ESP_LOGI(TAG, "User speech detected by server VAD");
+        speech_reminder_.person_spoke();
+        forget_unheard_speech();
+        drop_speech();
         FacePlayer::get_instance().quiet();
-        voice_pitch_.reset();
         FacePlayer::get_instance().person_talks(true);
         if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
             if (playback_timer_) {

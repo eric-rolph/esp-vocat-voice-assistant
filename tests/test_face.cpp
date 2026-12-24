@@ -135,6 +135,54 @@ void test_pokes()
 }
 
 // The drawn mouth itself, for every feeling: open while it talks, shut in a pause.
+void test_movements()
+{
+    const auto at = [](Movement movement, uint64_t after_ms) {
+        FaceMind mind;
+        mind.touch(100000);
+        mind.moved(movement, 100000);
+        return mind.look(100000 + after_ms).expression;
+    };
+    assert(at(Movement::PickedUp, 100) == FACE_SURPRISED && at(Movement::PickedUp, 1500) == FACE_EXCITED);
+    assert(at(Movement::Knocked, 100) == FACE_SURPRISED && at(Movement::Knocked, 1500) == FACE_CURIOUS);
+    assert(at(Movement::Shaken, 1000) == FACE_DIZZY && at(Movement::Shaken, 4500) == FACE_GRUMPY);
+    assert(at(Movement::Spun, 1000) == FACE_DIZZY && at(Movement::Spun, 4000) == FACE_SILLY);
+    assert(at(Movement::UpsideDown, 3000) == FACE_WORRIED && at(Movement::UpsideDown, 20000) == FACE_CRYING);
+    assert(at(Movement::Falling, 300) == FACE_SURPRISED && at(Movement::Landed, 2000) == FACE_CRYING);
+    assert(at(Movement::PutDown, 500) == FACE_HAPPY && at(Movement::PutDown, 3000) == FACE_NEUTRAL);
+    assert(at(Movement::Shaken, 6000) == FACE_NEUTRAL && at(Movement::None, 500) == FACE_NEUTRAL);
+
+    // Turning it back ends the fright at once.
+    FaceMind mind;
+    uint64_t now = 200000;
+    mind.moved(Movement::UpsideDown, now);
+    mind.moved(Movement::Knocked, now + 2000);  // no surprise while it is upside down
+    assert(mind.look(now + 2100).expression == FACE_WORRIED);
+    mind.moved(Movement::Upright, now + 3000);
+    assert(mind.look(now + 3100).expression == FACE_PROUD);
+
+    // Rocking makes it content, then sleepy, and then it sleeps on until something happens.
+    now = 300000;
+    for (int i = 0; i <= 20; i++, now += 900) {
+        mind.moved(Movement::Rocked, now);
+        const int expression = mind.look(now + 100).expression;
+        assert(expression == (i < 7 ? FACE_LOVING : i < 15 ? FACE_SLEEPY : FACE_ASLEEP));
+    }
+    assert(mind.look(now + 20000).expression == FACE_ASLEEP);
+    mind.moved(Movement::PickedUp, now + 21000);
+    assert(mind.look(now + 21100).expression == FACE_SURPRISED && mind.look(now + 25000).expression == FACE_NEUTRAL);
+
+    // While it talks, only strong movements change its face, and its mouth goes on.
+    const auto sound = tone(300, 8000, 4000);
+    now = 400000;
+    mind.feel("happy", now);
+    mind.voice(sound.data(), sound.size(), now);
+    mind.moved(Movement::PickedUp, now + 500);
+    assert(mind.look(now + 600).expression == FACE_HAPPY);
+    mind.moved(Movement::Shaken, now + 1000);
+    assert(mind.look(now + 1500).expression == FACE_DIZZY && mind.look(now + 1500).talk > 0.8F);
+}
+
 void test_drawn_mouth_moves()
 {
     static uint16_t rows[FACE_W * 20];
@@ -175,6 +223,7 @@ int main()
     test_feelings();
     test_agents_without_sound_still_move_the_mouth();
     test_pokes();
+    test_movements();
     test_drawn_mouth_moves();
     std::printf("All face tests passed\n");
     return 0;

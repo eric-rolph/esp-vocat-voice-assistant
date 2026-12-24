@@ -17,6 +17,36 @@ enum class WsFrameFeedResult {
 };
 
 /**
+ * Decides whether to ask for the spoken answer when the assistant only chose a feeling.
+ *
+ * It asks twice at most, so that an assistant that never speaks can't go on for ever. Every new turn of the
+ * person starts from zero: an interrupted answer never completes, so it can't do that.
+ */
+class SpeechReminder {
+public:
+    void person_spoke() {
+        reminders_ = 0;
+    }
+
+    // Call it for every completed response. True: ask for the spoken answer.
+    bool should_ask(bool has_call, bool has_message) {
+        if (!has_call || has_message) {
+            reminders_ = 0;
+            return false;
+        }
+        if (reminders_ >= MAX_REMINDERS) {
+            return false;
+        }
+        reminders_++;
+        return true;
+    }
+
+private:
+    static constexpr int MAX_REMINDERS = 2;
+    int reminders_ = 0;
+};
+
+/**
  * Bounded RFC 6455 WebSocket text-frame reassembler.
  *
  * Handles both chunked single frames (op_code 0x01 with advancing payload_offset)

@@ -16,7 +16,7 @@ The board talks straight to OpenAI's Realtime API. You don't need a server or pr
 >
 > **Your API key is stored on the board** as part of the firmware. Use a separate key that you can revoke, and don't share the board or its `build` files.
 
-**Project status:** still being worked on. On a real ESP-VoCat v1.2, this version joins Wi-Fi, connects to OpenAI, hears you, and starts to answer with the live face and the kitten voice. But in a one-minute test all 8 connections to OpenAI dropped, so no answer finished. Seven of them dropped because the board ran out of internal memory. The board reconnects by itself, and a fix is next. The face draws about 11 frames a second.
+**Project status:** still being worked on. On a real ESP-VoCat v1.2, this version connects to OpenAI, holds a conversation, finishes its answers and stops when you interrupt it. Its connection did not drop in our tests, which lasted a few minutes each. The face draws about 12 to 15 frames a second, and 6 to 9 while it talks. It can still take a noise for speech and interrupt itself now and then.
 
 ## What you need
 
@@ -121,10 +121,24 @@ The board draws the face live from shapes, so there are no video clips to store.
 - **It has feelings.** The assistant picks one of 21 for each answer, by calling a function named `show_feeling`.
 - **It listens.** A ring around the screen moves with your voice. Then it looks up and thinks until the answer starts.
 - **It feels touch.** Stroke it, poke it, or let its eyes follow your finger. If you leave it alone, it falls asleep.
+- **It feels movement.** The board's motion sensor tells it what you do, and it reacts to each movement in its own way:
+
+| What you do | What the kitten does |
+| --- | --- |
+| Pick it up | Surprised, then excited |
+| Put it down | Happy |
+| Rock it gently | Content, then sleepy, then asleep |
+| Shake it | Dizzy, then grumpy |
+| Spin it around | Dizzy, then silly |
+| Hold it upside down | Worried, then in tears until you turn it back |
+| Knock it | Startled, then curious. Grumpy if you keep doing it |
+| Drop it | Surprised, then in tears |
+
+Its eyes slide to the side you tilt it to. The assistant also gets a short note about the bigger movements, so it can mention them in its next answer.
 
 To open the settings, swipe in from the edge of the screen. Swipes that start in the middle stroke the face.
 
-Choose the fur colour in `idf.py menuconfig` under **Example Configuration**: Apricot, Midnight or Blossom. You can also switch the live face off there, which brings back Espressif's animated expressions. Those also stay in use on boards without a 360×360 SPI screen, and for messages about Wi-Fi and errors.
+Choose the fur colour in `idf.py menuconfig` under **Example Configuration**: Apricot, Midnight or Blossom. You can also switch off **React to movement** there, or the whole live face, which brings back Espressif's animated expressions. Those also stay in use on boards without a 360×360 SPI screen, and for messages about Wi-Fi and errors.
 
 **The voice** is one of OpenAI's, asked to talk like a playful kitten. The board then raises its pitch by 20%, for a smaller and brighter voice at a normal talking speed. Change the amount with **Pitch of the kitten voice** in `menuconfig`, from 100% (unchanged) to 140%, or turn **Kitten voice** off.
 
@@ -132,10 +146,10 @@ An `sdkconfig` from an earlier build keeps its old voice. `marin` suits the kitt
 
 ## How it works
 
-1. The board cancels echo from its own speaker and cleans up the microphone sound.
+1. The board removes its own voice from the microphone sound with Espressif's full duplex echo canceller, so it can listen while it talks.
 2. It sends the audio to OpenAI over an encrypted WebSocket (TLS), as 24 kHz, 16-bit mono PCM in Base64.
 3. OpenAI's server decides when you have finished talking.
-4. The reply comes back in small audio pieces, which the board plays as they arrive. The same audio moves the mouth on the screen.
+4. The reply comes back faster than it is spoken, so the board keeps up to 40 seconds of it and plays it from there. The same audio moves the mouth on the screen. If you interrupt it, the board drops the rest and tells OpenAI how much you heard.
 
 By default the microphone stays on while it talks, so you can interrupt it. With that setting off, the firmware ignores the microphone until playback ends. The large audio buffers are in PSRAM, and the server's certificate is checked against the clock set over SNTP.
 
@@ -148,9 +162,9 @@ By default the microphone stays on while it talks, so you can interrupt it. With
 | [`firmware/echoear_proxy/`](firmware/echoear_proxy/) | Legacy ESP-IDF client. It also needs a relay server |
 | `firmware/src/` | Early push-to-talk code for the M5Stack Atom Echo |
 | [`server-micropython/`](server-micropython/) | Placeholder for the relay server. Its `app.py` is empty |
-| `tests/` | C++ tests for audio Base64, the Realtime message handling, the voice pitch and the face |
+| `tests/` | C++ tests for audio Base64, the Realtime message handling, the voice pitch, the movements and the face |
 | `tools/pdm_diagnostics/` | PDM microphone test scripts |
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+MIT License. See [LICENSE](LICENSE). The setup data for the motion sensor, in `bmi270_setup.h`, comes from Bosch under the BSD 3-Clause License.
