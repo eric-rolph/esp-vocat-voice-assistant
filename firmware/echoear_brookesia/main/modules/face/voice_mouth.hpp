@@ -61,7 +61,8 @@ public:
         entries_.clear();
         start_ms_ = 0;
         count_ = 0;
-        energy_ = rise_ = 0;
+        energy_i_ = rise_i_ = 0;
+        last_i_ = 0;
         has_half_ = false;
     }
 
@@ -98,21 +99,24 @@ private:
 
     void add_sample(int16_t sample)
     {
-        const float v = sample;
-        const float d = v - last_;
-        last_ = v;
-        energy_ += v * v;
-        rise_ += d * d;
+        // Integer accumulation avoids 48,000 float ops/sec inside websocket_task; convert once per 20 ms window.
+        const int32_t v = sample;
+        const int32_t d = v - last_i_;
+        last_i_ = v;
+        energy_i_ += static_cast<uint64_t>(static_cast<int64_t>(v) * v);
+        rise_i_ += static_cast<uint64_t>(static_cast<int64_t>(d) * d);
         if (++count_ < samples_per_entry_) {
             return;
         }
 
-        const float loud = std::sqrt(energy_ / static_cast<float>(count_));
+        const float energy = static_cast<float>(energy_i_);
+        const float rise = static_cast<float>(rise_i_);
+        const float loud = std::sqrt(energy / static_cast<float>(count_));
         // Follows how loud this voice usually is, so quiet and loud voices both use the whole mouth.
         usual_ = std::max({loud, usual_ * 0.998F, 900.0F});
         const float level = std::clamp((loud / usual_ - 0.06F) / 0.80F, 0.0F, 1.0F);
         // Quick changes mean a bright sound: low for "oo", higher for "ee", highest for "s".
-        const float bright = std::log10(std::max(rise_, 1.0F) / std::max(energy_, 1.0F));
+        const float bright = std::log10(std::max(rise, 1.0F) / std::max(energy, 1.0F));
         const float shape = level > 0 ? std::clamp((bright + 2.3F) / 1.7F, 0.0F, 1.0F) : 0.5F;
         const float hiss = std::clamp((bright + 0.45F) / 0.5F, 0.0F, 1.0F);  // teeth nearly closed
         if (entries_.size() < config_.max_entries) {
@@ -122,7 +126,7 @@ private:
             });
         }
         count_ = 0;
-        energy_ = rise_ = 0;
+        energy_i_ = rise_i_ = 0;
     }
 
     Config config_;
@@ -130,9 +134,9 @@ private:
     std::vector<Entry> entries_;
     uint64_t start_ms_ = 0;
     uint32_t count_ = 0;
-    float energy_ = 0;
-    float rise_ = 0;
-    float last_ = 0;
+    uint64_t energy_i_ = 0;
+    uint64_t rise_i_ = 0;
+    int32_t last_i_ = 0;
     float usual_ = 0;
     uint8_t half_ = 0;
     bool has_half_ = false;

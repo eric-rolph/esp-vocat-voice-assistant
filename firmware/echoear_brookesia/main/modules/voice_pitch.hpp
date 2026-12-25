@@ -30,22 +30,30 @@ public:
             return size;
         }
         size_t written = 0;
+        float a = a_, b = b_, c = c_, d = d_, at = at_;
+        const float step = step_;
         for (size_t i = 0; i + 1 < size; i += 2) {
-            a_ = b_;
-            b_ = c_;
-            c_ = d_;
-            d_ = static_cast<float>(static_cast<int16_t>(data[i] | (data[i + 1] << 8)));
-            if (at_ < 1.0F) {  // the next sample to play lies between b and c
-                const float t = at_;
-                const float smooth = b_ + 0.5F * t * (c_ - a_ + t * (2 * a_ - 5 * b_ + 4 * c_ - d_ +
-                                                      t * (3 * (b_ - c_) + d_ - a_)));
-                const auto sample = static_cast<int16_t>(std::clamp(smooth, -32768.0F, 32767.0F));
+            a = b;
+            b = c;
+            c = d;
+            d = static_cast<float>(static_cast<int16_t>(
+                static_cast<uint16_t>(data[i]) | (static_cast<uint16_t>(data[i + 1]) << 8)
+            ));
+            if (at < 1.0F) {  // the next sample to play lies between b and c
+                const float t = at;
+                const float c1 = c - a;
+                const float c2 = 2.0F * a - 5.0F * b + 4.0F * c - d;
+                const float c3 = 3.0F * (b - c) + d - a;
+                const float smooth = b + 0.5F * t * (c1 + t * (c2 + t * c3));
+                const float clamped = smooth < -32768.0F ? -32768.0F : (smooth > 32767.0F ? 32767.0F : smooth);
+                const auto sample = static_cast<int16_t>(clamped);
                 data[written++] = static_cast<uint8_t>(sample & 255);
                 data[written++] = static_cast<uint8_t>((sample >> 8) & 255);
-                at_ += step_;
+                at += step;
             }
-            at_ -= 1.0F;
+            at -= 1.0F;
         }
+        a_ = a; b_ = b; c_ = c; d_ = d; at_ = at;
         return written;
     }
 
