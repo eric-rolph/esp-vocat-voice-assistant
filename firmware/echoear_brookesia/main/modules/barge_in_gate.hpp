@@ -308,6 +308,35 @@ public:
         }
     }
 
+    // Smoothly ramps playback gain sample-by-sample from current_gain to target_gain across one PCM chunk
+    // so soft barge-in ducking (-15 dB) has zero clicks or pops.
+    static float duck_playback_smooth(
+        uint8_t *pcm,
+        size_t size,
+        float current_gain,
+        float target_gain
+    ) {
+        if (!pcm || size < 2) {
+            return target_gain;
+        }
+        if (std::fabs(target_gain - current_gain) < 1e-4F && std::fabs(target_gain - 1.0F) < 1e-4F) {
+            return target_gain;
+        }
+        const size_t samples = size / 2;
+        const float inv = 1.0F / static_cast<float>(samples);
+        const float delta = target_gain - current_gain;
+        for (size_t i = 0; i < samples; ++i) {
+            const float g = current_gain + delta * (static_cast<float>(i + 1) * inv);
+            const float x = static_cast<float>(static_cast<int16_t>(
+                static_cast<uint16_t>(pcm[2 * i]) | (static_cast<uint16_t>(pcm[2 * i + 1]) << 8)
+            ));
+            const auto s16 = static_cast<int16_t>(std::clamp(x * g, -32768.0F, 32767.0F));
+            pcm[2 * i] = static_cast<uint8_t>(s16 & 0xFF);
+            pcm[2 * i + 1] = static_cast<uint8_t>((s16 >> 8) & 0xFF);
+        }
+        return target_gain;
+    }
+
     float echo_floor() const { return echo_floor_; }
     bool is_barge_in_open() const { return barge_in_open_; }
 

@@ -43,6 +43,8 @@ void face_hear(float level);               // 0 to 1: loudness of the person tal
 void face_look(float x, float y, int on);  // -1 to 1: something to follow with its eyes
 void face_pet(float amount);
 void face_poke(void);
+void face_timer(float progress, int urgent);  // 0 hides ring; (0..1] shows countdown arc; urgent pulses
+void face_status(int connecting);  // 1 shows rotating cyan connecting radar arc; 0 hides
 
 void face_step(float seconds);  // move on
 void face_prepare(void);        // work out the shapes of this moment

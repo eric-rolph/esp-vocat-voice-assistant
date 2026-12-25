@@ -21,6 +21,7 @@ constexpr uint8_t VOLUME_MAX = 100;
 constexpr uint8_t VOLUME_MIN = 0;
 constexpr uint8_t BRIGHTNESS_MAX = 100;
 constexpr uint8_t BRIGHTNESS_MIN = 0;
+constexpr int SETTING_STEP = 5;
 
 ScreenSettings::ScreenSettings():
     StateBase(BROOKESIA_DESCRIBE_TO_STR(DisplayScreen::Settings))
@@ -364,7 +365,7 @@ bool ScreenSettings::init_brightness()
             return;
         }
 
-        const auto brightness = context->current_brightness_ + 1;
+        const int brightness = std::min<int>(BRIGHTNESS_MAX, context->current_brightness_ + SETTING_STEP);
         auto set_brightness_result = DeviceHelper::call_function_sync(
                                          DeviceHelper::FunctionId::SetDisplayBacklightBrightness, brightness
                                      );
@@ -385,7 +386,7 @@ bool ScreenSettings::init_brightness()
             return;
         }
 
-        const auto brightness = context->current_brightness_ - 1;
+        const int brightness = std::max<int>(BRIGHTNESS_MIN, context->current_brightness_ - SETTING_STEP);
         auto set_brightness_result = DeviceHelper::call_function_sync(
                                          DeviceHelper::FunctionId::SetDisplayBacklightBrightness, brightness
                                      );
@@ -413,7 +414,7 @@ bool ScreenSettings::init_volume()
             return;
         }
 
-        const auto volume = context->current_volume_ + 1;
+        const int volume = std::min<int>(VOLUME_MAX, context->current_volume_ + SETTING_STEP);
         auto set_volume_result = DeviceHelper::call_function_sync(
                                      DeviceHelper::FunctionId::SetAudioPlayerVolume, volume
                                  );
@@ -434,7 +435,7 @@ bool ScreenSettings::init_volume()
             return;
         }
 
-        const auto volume = context->current_volume_ - 1;
+        const int volume = std::max<int>(VOLUME_MIN, context->current_volume_ - SETTING_STEP);
         auto set_volume_result = DeviceHelper::call_function_sync(
                                      DeviceHelper::FunctionId::SetAudioPlayerVolume, volume
                                  );

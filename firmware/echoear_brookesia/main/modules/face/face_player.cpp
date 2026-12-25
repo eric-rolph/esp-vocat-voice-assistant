@@ -19,7 +19,7 @@ namespace {
 constexpr const char *TAG = "Face";
 constexpr int BAND_ROWS = 8;  // one transfer to the screen. The buffers take 720 bytes a row of internal memory
 constexpr int BANDS = FACE_H / BAND_ROWS;
-constexpr int HELP_STOP_BAND = BANDS - 6;  // leave tail bands to Core 0 so Core 1 preemption never stalls frame end
+constexpr int HELP_STOP_BAND = BANDS - 4;  // leave 4 tail bands to Core 0 so Core 1 IDLE stays >= 1%
 constexpr int BUFFERS = 3;  // one for each core and one on its way to the screen
 constexpr size_t BUFFER_BYTES = FACE_W * BAND_ROWS * sizeof(uint16_t);
 constexpr uint32_t FRAME_MS = 33;
@@ -83,7 +83,9 @@ bool FacePlayer::start(const Config &config)
     TaskHandle_t helper = nullptr;
     // Pin FaceDraw to Core 0 and FaceHelp to Core 1 (both prio 3, below all audio/network/display tasks at 5..23)
     // so both cores cooperate on every frame without stalling AEC, Wi-Fi, or SPI DMA.
-    if (xTaskCreatePinnedToCore(send_task, "FaceSend", 2048, this, 7, nullptr, portNUM_PROCESSORS - 1) != pdPASS ||
+    if (xTaskCreatePinnedToCoreWithCaps(
+                send_task, "FaceSend", 2048, this, 7, nullptr, portNUM_PROCESSORS - 1, STACK_CAPS
+            ) != pdPASS ||
             xTaskCreatePinnedToCoreWithCaps(
                 help_task, "FaceHelp", HELP_STACK_BYTES, this, 3, &helper, portNUM_PROCESSORS - 1, STACK_CAPS
             ) != pdPASS) {
@@ -243,6 +245,17 @@ void FacePlayer::touch_up(bool is_tap)
     }
 }
 
+void FacePlayer::set_timer(float progress, bool urgent)
+{
+    timer_progress_.store(std::clamp(progress, 0.0F, 1.0F));
+    timer_urgent_.store(urgent);
+}
+
+void FacePlayer::set_connecting(bool connecting)
+{
+    connecting_.store(connecting);
+}
+
 void FacePlayer::draw_bands(int thread, int stop_band)
 {
     while (true) {
@@ -339,6 +352,8 @@ void FacePlayer::draw_task(void *arg)
         if (poked) {
             face_poke();
         }
+        face_timer(self->timer_progress_.load(), self->timer_urgent_.load() ? 1 : 0);
+        face_status(self->connecting_.load() ? 1 : 0);
         face_step(static_cast<float>(start_us - last_us) / 1.0e6F);
         last_us = start_us;
         face_prepare();
@@ -367,8 +382,9 @@ void FacePlayer::draw_task(void *arg)
                      static_cast<int>(drawing_ms / frames));
             frames = 0;
         }
-        // Always leave headroom for Core 0 idle/background tasks so the thread profiler never stalls UART.
-        vTaskDelay(pdMS_TO_TICKS(spent_ms + 3 < FRAME_MS ? FRAME_MS - spent_ms : 3));
+        // Pace asleep rendering at ~12 fps so Core 1 stays wide open for wake word; awake targets 30 fps.
+        const uint32_t target_frame_ms = (look.expression == FACE_ASLEEP) ? 83U : FRAME_MS;
+        vTaskDelay(pdMS_TO_TICKS(spent_ms + 1 < target_frame_ms ? target_frame_ms - spent_ms : 1));
     }
 }
 

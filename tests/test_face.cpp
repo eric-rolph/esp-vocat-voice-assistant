@@ -213,6 +213,78 @@ void test_drawn_mouth_moves()
     }
 }
 
+void test_listening_and_timer_rim()
+{
+    static uint16_t base_mid[FACE_W * 20];
+    static uint16_t listen_mid[FACE_W * 20];
+    static uint16_t timer_mid[FACE_W * 20];
+    static uint16_t urgent_top[FACE_W * 20];
+
+    // Baseline neutral face with no timer ring.
+    face_init(11);
+    face_expression(FACE_NEUTRAL);
+    face_timer(0.0F, 0);
+    face_step(1 / 30.0F);
+    face_prepare();
+    face_rows(170, 190, base_mid);
+
+    // Analytical listening ring lights up the outer rim at 3 o'clock and 9 o'clock.
+    face_expression(FACE_LISTENING);
+    face_hear(0.8F);
+    for (int i = 0; i < 10; ++i) {
+        face_step(1 / 30.0F);
+    }
+    face_prepare();
+    for (int y = 0; y < FACE_H; y += 20) {
+        face_rows(y, y + 20, listen_mid);
+        if (y == 170) {
+            break;
+        }
+    }
+    face_rows(170, 190, listen_mid);
+    const size_t row_off = 10 * FACE_W;  // y = 180
+    assert(listen_mid[row_off + 357] != base_mid[row_off + 357]);
+    assert(listen_mid[row_off + 2] != base_mid[row_off + 2]);
+
+    // Countdown timer ring at 50%: 3 o'clock is active spark, 9 o'clock is faint track.
+    face_init(11);
+    face_expression(FACE_NEUTRAL);
+    face_timer(0.5F, 0);
+    face_step(1 / 30.0F);
+    face_prepare();
+    face_rows(170, 190, timer_mid);
+    assert(timer_mid[row_off + 357] != base_mid[row_off + 357]);
+    assert(timer_mid[row_off + 357] != timer_mid[row_off + 2]);
+
+    // Urgent timer ring at 10% across full 360 rows under ASan/UBSan.
+    face_timer(0.1F, 1);
+    face_step(1 / 30.0F);
+    face_prepare();
+    for (int y = 0; y < FACE_H; y += 20) {
+        face_rows(y, y + 20, urgent_top);
+    }
+    face_timer(0.0F, 0);
+
+    // Connecting radar arc sweeps cleanly across 360 rows under ASan/UBSan.
+    face_status(1);
+    for (int k = 0; k < 5; ++k) {
+        face_step(1 / 30.0F);
+    }
+    face_prepare();
+    for (int y = 0; y < FACE_H; y += 20) {
+        face_rows(y, y + 20, urgent_top);
+    }
+    face_status(0);
+
+    // Waking from rest triggers a brief excited joy greeting.
+    FaceMind mind;
+    mind.rest(true, 10000);
+    assert(mind.look(15000).expression == FACE_ASLEEP);
+    mind.rest(false, 16000);
+    assert(mind.look(16200).expression == FACE_EXCITED);
+    assert(mind.look(16000 + FaceMind::WAKE_GREET_MS + 100).expression != FACE_EXCITED);
+}
+
 } // namespace
 
 int main()
@@ -225,6 +297,7 @@ int main()
     test_pokes();
     test_movements();
     test_drawn_mouth_moves();
+    test_listening_and_timer_rim();
     std::printf("All face tests passed\n");
     return 0;
 }

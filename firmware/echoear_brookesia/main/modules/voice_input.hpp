@@ -21,6 +21,10 @@ public:
     // Takes 16-bit little-endian sound and adds the result to `out`. Pieces join without a click.
     void convert(const uint8_t *data, size_t size, std::vector<uint8_t> &out)
     {
+        if (!data || size < 2) {
+            return;
+        }
+        out.reserve(out.size() + (size / 2) * 3 + 4);
         for (size_t i = 0; i + 1 < size; i += 2) {
             a_ = b_;
             b_ = c_;

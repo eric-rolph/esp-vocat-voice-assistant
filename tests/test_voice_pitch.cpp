@@ -87,6 +87,22 @@ void test_edges()
     assert(pitch.raise(one, 1) == 0 && pitch.raise(nullptr, 0) == 0);
 }
 
+void test_runtime_set_percent()
+{
+    VoicePitch pitch(120);
+    assert(pitch.percent() == 120);
+    auto sound = tone(440, 10000, 12000);
+    const auto orig = sound;
+    pitch.set_percent(100);
+    assert(pitch.percent() == 100);
+    assert(pitch.raise(sound.data(), sound.size()) == orig.size() && sound == orig);
+
+    pitch.set_percent(130);
+    assert(pitch.percent() == 130);
+    const size_t n = pitch.raise(sound.data(), sound.size());
+    assert(std::abs(static_cast<int>(n / 2) - static_cast<int>(12000 / 1.3)) <= 3);
+}
+
 } // namespace
 
 int main()
@@ -94,6 +110,7 @@ int main()
     test_pitch_and_length();
     test_pieces_join_without_a_click();
     test_edges();
+    test_runtime_set_percent();
     std::printf("All voice pitch tests passed\n");
     return 0;
 }

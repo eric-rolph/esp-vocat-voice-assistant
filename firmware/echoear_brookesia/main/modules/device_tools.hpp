@@ -66,6 +66,124 @@ inline int compute_percent(
     return std::clamp(current, min_val, max_val);
 }
 
+inline int clamp_idle_sleep_seconds(int seconds)
+{
+    if (seconds <= 0) {
+        return 0;
+    }
+    return std::clamp(seconds, 15, 3600);
+}
+
+inline int clamp_voice_pitch(int percent)
+{
+    return std::clamp(percent, 100, 140);
+}
+
+inline bool parse_timezone(std::string_view input, std::string &posix_tz, std::string &label)
+{
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) {
+        input.remove_prefix(1);
+    }
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) {
+        input.remove_suffix(1);
+    }
+    if (input.empty()) {
+        return false;
+    }
+
+    struct TzEntry {
+        const char *alias;
+        const char *posix;
+        const char *label;
+    };
+    static constexpr TzEntry ENTRIES[] = {
+        {"pacific", "PST8PDT,M3.2.0,M11.1.0", "America/Los_Angeles (Pacific)"},
+        {"pst", "PST8PDT,M3.2.0,M11.1.0", "America/Los_Angeles (Pacific)"},
+        {"pdt", "PST8PDT,M3.2.0,M11.1.0", "America/Los_Angeles (Pacific)"},
+        {"los angeles", "PST8PDT,M3.2.0,M11.1.0", "America/Los_Angeles (Pacific)"},
+        {"los_angeles", "PST8PDT,M3.2.0,M11.1.0", "America/Los_Angeles (Pacific)"},
+        {"seattle", "PST8PDT,M3.2.0,M11.1.0", "America/Los_Angeles (Pacific)"},
+        {"san francisco", "PST8PDT,M3.2.0,M11.1.0", "America/Los_Angeles (Pacific)"},
+        {"mountain", "MST7MDT,M3.2.0,M11.1.0", "America/Denver (Mountain)"},
+        {"mst", "MST7MDT,M3.2.0,M11.1.0", "America/Denver (Mountain)"},
+        {"mdt", "MST7MDT,M3.2.0,M11.1.0", "America/Denver (Mountain)"},
+        {"denver", "MST7MDT,M3.2.0,M11.1.0", "America/Denver (Mountain)"},
+        {"colorado", "MST7MDT,M3.2.0,M11.1.0", "America/Denver (Mountain)"},
+        {"arizona", "MST7", "America/Phoenix (Arizona)"},
+        {"phoenix", "MST7", "America/Phoenix (Arizona)"},
+        {"central", "CST6CDT,M3.2.0,M11.1.0", "America/Chicago (Central)"},
+        {"cst", "CST6CDT,M3.2.0,M11.1.0", "America/Chicago (Central)"},
+        {"cdt", "CST6CDT,M3.2.0,M11.1.0", "America/Chicago (Central)"},
+        {"chicago", "CST6CDT,M3.2.0,M11.1.0", "America/Chicago (Central)"},
+        {"eastern", "EST5EDT,M3.2.0,M11.1.0", "America/New_York (Eastern)"},
+        {"est", "EST5EDT,M3.2.0,M11.1.0", "America/New_York (Eastern)"},
+        {"edt", "EST5EDT,M3.2.0,M11.1.0", "America/New_York (Eastern)"},
+        {"new york", "EST5EDT,M3.2.0,M11.1.0", "America/New_York (Eastern)"},
+        {"new_york", "EST5EDT,M3.2.0,M11.1.0", "America/New_York (Eastern)"},
+        {"alaska", "AKST9AKDT,M3.2.0,M11.1.0", "America/Anchorage (Alaska)"},
+        {"hawaii", "HST10", "Pacific/Honolulu (Hawaii)"},
+        {"utc", "UTC0", "UTC"},
+        {"gmt", "UTC0", "UTC"},
+        {"london", "GMT0BST,M3.5.0/1,M10.5.0", "Europe/London"},
+        {"uk", "GMT0BST,M3.5.0/1,M10.5.0", "Europe/London"},
+        {"europe", "CET-1CEST,M3.5.0,M10.5.0/3", "Europe/Paris (CET)"},
+        {"paris", "CET-1CEST,M3.5.0,M10.5.0/3", "Europe/Paris (CET)"},
+        {"berlin", "CET-1CEST,M3.5.0,M10.5.0/3", "Europe/Berlin (CET)"},
+        {"cet", "CET-1CEST,M3.5.0,M10.5.0/3", "Europe/Paris (CET)"},
+        {"tokyo", "JST-9", "Asia/Tokyo (JST)"},
+        {"japan", "JST-9", "Asia/Tokyo (JST)"},
+        {"jst", "JST-9", "Asia/Tokyo (JST)"},
+        {"sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3", "Australia/Sydney"},
+        {"australia", "AEST-10AEDT,M10.1.0,M4.1.0/3", "Australia/Sydney"},
+        {"china", "CST-8", "Asia/Shanghai (CST)"},
+        {"shanghai", "CST-8", "Asia/Shanghai (CST)"},
+        {"beijing", "CST-8", "Asia/Shanghai (CST)"},
+        {"india", "IST-5:30", "Asia/Kolkata (IST)"},
+        {"ist", "IST-5:30", "Asia/Kolkata (IST)"},
+    };
+    for (const auto &entry : ENTRIES) {
+        if (detail::iequals(input, entry.alias)) {
+            posix_tz = entry.posix;
+            label = entry.label;
+            return true;
+        }
+    }
+
+    // Check raw POSIX TZ strings (e.g. "PST8PDT,M3.2.0,M11.1.0", "CST-8", "UTC0") before substring matching.
+    if (input.size() >= 4 && input.size() <= 48) {
+        size_t letters = 0;
+        while (letters < input.size() && std::isalpha(static_cast<unsigned char>(input[letters]))) {
+            letters++;
+        }
+        bool safe = letters >= 3 && letters < input.size() &&
+                    (std::isdigit(static_cast<unsigned char>(input[letters])) ||
+                     input[letters] == '+' || input[letters] == '-');
+        if (safe) {
+            for (char ch : input) {
+                const auto uc = static_cast<unsigned char>(ch);
+                if (uc <= 0x20 || uc >= 0x7F || ch == '"' || ch == '\'' || ch == '\\') {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if (safe) {
+            posix_tz = std::string(input);
+            label = std::string(input);
+            return true;
+        }
+    }
+
+    for (const auto &entry : ENTRIES) {
+        if (detail::icontains(input, entry.alias)) {
+            posix_tz = entry.posix;
+            label = entry.label;
+            return true;
+        }
+    }
+    return false;
+}
+
 inline const char *coat_name(int coat)
 {
     switch (coat) {
@@ -227,6 +345,34 @@ public:
         return out.empty() ? std::string("none") : out;
     }
 
+    // Returns progress in [0..1] (1 = just started, 0 = done) for the soonest active timer.
+    bool nearest_active_progress(uint64_t now_ms, float &progress_out, uint32_t &remaining_sec_out) const
+    {
+        bool found = false;
+        uint64_t best_rem_ms = 0;
+        uint32_t best_dur_sec = 1;
+        for (const auto &slot : slots_) {
+            if (!slot.active) {
+                continue;
+            }
+            const uint64_t rem_ms = slot.deadline_ms > now_ms ? (slot.deadline_ms - now_ms) : 0ULL;
+            if (!found || rem_ms < best_rem_ms) {
+                found = true;
+                best_rem_ms = rem_ms;
+                best_dur_sec = std::max<uint32_t>(1U, slot.duration_sec);
+            }
+        }
+        if (!found) {
+            progress_out = 0.0F;
+            remaining_sec_out = 0U;
+            return false;
+        }
+        const double total_ms = static_cast<double>(best_dur_sec) * 1000.0;
+        progress_out = std::clamp(static_cast<float>(static_cast<double>(best_rem_ms) / total_ms), 0.0F, 1.0F);
+        remaining_sec_out = static_cast<uint32_t>((best_rem_ms + 999ULL) / 1000ULL);
+        return true;
+    }
+
 private:
     struct Slot {
         bool active = false;
@@ -236,6 +382,148 @@ private:
     };
 
     std::array<Slot, MAX_TIMERS> slots_{};
+};
+
+// Bounded persistent memory of short user facts (saved in NVS as newline-separated text).
+class MemoryStore {
+public:
+    static constexpr size_t MAX_MEMORIES = 8;
+    static constexpr size_t MAX_FACT_LEN = 96;
+
+    bool remember(std::string_view fact, std::string &out_msg)
+    {
+        std::string clean = sanitize(fact);
+        if (clean.empty()) {
+            out_msg = "Nothing to remember.";
+            return false;
+        }
+        // Update matching entry in place (case-insensitive exact match).
+        for (auto &entry : facts_) {
+            if (detail::iequals(entry, clean)) {
+                entry = clean;
+                out_msg = "I already remembered: \"" + clean + "\".";
+                return true;
+            }
+        }
+        if (facts_.size() >= MAX_MEMORIES) {
+            facts_.erase(facts_.begin());
+        }
+        facts_.push_back(clean);
+        out_msg = "Remembered: \"" + clean + "\".";
+        return true;
+    }
+
+    int forget(std::string_view query)
+    {
+        std::string clean = sanitize(query);
+        if (clean.empty() || detail::iequals(clean, "all")) {
+            const int n = static_cast<int>(facts_.size());
+            facts_.clear();
+            return n;
+        }
+        int removed = 0;
+        for (auto it = facts_.begin(); it != facts_.end();) {
+            if (detail::icontains(*it, clean)) {
+                it = facts_.erase(it);
+                removed++;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    }
+
+    std::string list() const
+    {
+        if (facts_.empty()) {
+            return "none";
+        }
+        std::string out;
+        for (size_t i = 0; i < facts_.size(); ++i) {
+            if (i > 0) {
+                out += "; ";
+            }
+            out += facts_[i];
+        }
+        return out;
+    }
+
+    std::string format_for_prompt() const
+    {
+        if (facts_.empty()) {
+            return {};
+        }
+        std::string out = " Things you remember about the person:";
+        for (size_t i = 0; i < facts_.size(); ++i) {
+            out += (i == 0) ? " - " : "; - ";
+            out += facts_[i];
+        }
+        out += '.';
+        return out;
+    }
+
+    std::string serialize() const
+    {
+        std::string out;
+        for (size_t i = 0; i < facts_.size(); ++i) {
+            if (i > 0) {
+                out += '\n';
+            }
+            out += facts_[i];
+        }
+        return out;
+    }
+
+    void deserialize(std::string_view data)
+    {
+        facts_.clear();
+        size_t pos = 0;
+        while (pos < data.size() && facts_.size() < MAX_MEMORIES) {
+            const size_t nl = data.find('\n', pos);
+            const std::string_view line = (nl == std::string_view::npos)
+                ? data.substr(pos)
+                : data.substr(pos, nl - pos);
+            const std::string clean = sanitize(line);
+            if (!clean.empty()) {
+                facts_.push_back(clean);
+            }
+            if (nl == std::string_view::npos) {
+                break;
+            }
+            pos = nl + 1;
+        }
+    }
+
+    size_t count() const { return facts_.size(); }
+
+private:
+    static std::string sanitize(std::string_view raw)
+    {
+        std::string out;
+        out.reserve(std::min(raw.size(), MAX_FACT_LEN));
+        for (char ch : raw) {
+            if (ch == '\r' || ch == '\n') {
+                out += ' ';
+                continue;
+            }
+            if (static_cast<unsigned char>(ch) < 0x20) {
+                continue;
+            }
+            out += ch;
+            if (out.size() >= MAX_FACT_LEN) {
+                break;
+            }
+        }
+        while (!out.empty() && std::isspace(static_cast<unsigned char>(out.front()))) {
+            out.erase(out.begin());
+        }
+        while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back()))) {
+            out.pop_back();
+        }
+        return out;
+    }
+
+    std::vector<std::string> facts_;
 };
 
 } // namespace esp_brookesia::agent::device_tools
