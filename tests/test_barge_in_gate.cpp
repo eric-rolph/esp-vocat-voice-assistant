@@ -171,9 +171,9 @@ void test_sustained_human_barge_in_flushes_preroll()
     std::vector<uint8_t> out;
     uint64_t t = 10000;
 
-    // Warm up playback past the 240 ms start hold window with low residual echo.
+    // Warm up playback past the 700 ms start hold window with low residual echo.
     const auto echo = make_speech(400.0);
-    for (int k = 0; k < 6; ++k, t += 60) {
+    for (int k = 0; k < 13; ++k, t += 60) {
         const auto st = gate.process(echo.data(), echo.size(), true, true, false, 7000.0F, t, out);
         assert(st.decision == BargeInGate::Decision::Suppressed);
     }
@@ -228,7 +228,7 @@ void test_negative_vad_requires_stronger_sustained_speech()
     uint64_t t = 30000;
 
     const auto echo = make_speech(300.0);
-    for (int k = 0; k < 6; ++k, t += 60) {
+    for (int k = 0; k < 13; ++k, t += 60) {
         gate.process(echo.data(), echo.size(), true, true, false, 5000.0F, t, out);
     }
 
@@ -256,7 +256,7 @@ void test_clipping_spike_does_not_poison_echo_floor()
 
     // Warm up playback past start hold.
     const auto echo = make_speech(400.0);
-    for (int k = 0; k < 6; ++k, t += 60) {
+    for (int k = 0; k < 13; ++k, t += 60) {
         gate.process(echo.data(), echo.size(), true, true, false, 4000.0F, t, out);
     }
 
@@ -336,6 +336,56 @@ void test_duck_playback_smooth()
     assert(std::fabs(g2 - 1.0F) < 1e-4F);
 }
 
+void test_startup_hold_and_post_duck_cancel_verification()
+{
+    BargeInGate gate;
+    std::vector<uint8_t> out;
+    uint64_t t = 50000;
+
+    // Startup AEC burst at t=+420 ms (rms ~900 < 650*1.65=1072) is cleanly suppressed.
+    const auto quiet = make_speech(200.0);
+    gate.process(quiet.data(), quiet.size(), true, true, false, 1500.0F, t, out);
+    t += 420;
+    const auto startup_burst = make_speech(2050.0);  // ~900 RMS
+    assert(gate.process(startup_burst.data(), startup_burst.size(), true, true, true, 1500.0F, t, out).decision == BargeInGate::Decision::Suppressed);
+    t += 60;
+    assert(gate.process(startup_burst.data(), startup_burst.size(), true, true, true, 1500.0F, t, out).decision == BargeInGate::Decision::Suppressed);
+
+    // Clear 700 ms start hold window cleanly.
+    t += 300;
+    gate.process(quiet.data(), quiet.size(), true, true, false, 1500.0F, t, out);
+    t += 60;
+
+    // Case 1: Stage-1 opens on a brief noise burst, then echo vanishes after -22 dB duck -> NO cancel!
+    const auto user = make_speech(4000.0);  // ~1760 RMS, zcr >= 0.030
+    assert(gate.process(user.data(), user.size(), true, true, true, 1500.0F, t, out).decision == BargeInGate::Decision::Suppressed);
+    t += 60;
+    const auto trig1 = gate.process(user.data(), user.size(), true, true, true, 1500.0F, t, out);
+    assert(trig1.decision == BargeInGate::Decision::BargeInTriggered);
+    assert(!trig1.should_cancel_response);
+    t += 60;
+    for (int k = 0; k < 12; ++k, t += 60) {
+        const auto tail = gate.process(quiet.data(), quiet.size(), true, true, false, 200.0F, t, out);
+        assert(!tail.should_cancel_response);
+    }
+    assert(!gate.is_barge_in_open());
+
+    // Case 2: Real human speech persists post-duck -> should_cancel_response fires ONCE on frame 3.
+    assert(gate.process(user.data(), user.size(), true, true, true, 1500.0F, t, out).decision == BargeInGate::Decision::Suppressed);
+    t += 60;
+    const auto trig2 = gate.process(user.data(), user.size(), true, true, true, 1500.0F, t, out);
+    assert(trig2.decision == BargeInGate::Decision::BargeInTriggered);
+    assert(!trig2.should_cancel_response);
+    t += 60;
+    assert(!gate.process(user.data(), user.size(), true, true, true, 1500.0F, t, out).should_cancel_response);
+    t += 60;
+    assert(!gate.process(user.data(), user.size(), true, true, true, 1500.0F, t, out).should_cancel_response);
+    t += 60;
+    assert(gate.process(user.data(), user.size(), true, true, true, 1500.0F, t, out).should_cancel_response);
+    t += 60;
+    assert(!gate.process(user.data(), user.size(), true, true, true, 1500.0F, t, out).should_cancel_response);
+}
+
 } // namespace
 
 int main()
@@ -348,6 +398,7 @@ int main()
     test_clipping_spike_does_not_poison_echo_floor();
     test_limit_playback_for_aec();
     test_duck_playback_smooth();
+    test_startup_hold_and_post_duck_cancel_verification();
     std::puts("All barge-in gate tests passed");
     return 0;
 }

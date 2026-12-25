@@ -69,6 +69,21 @@ void test_interruption()
     assert(speech.size() == 0 && speech.take(played, sizeof(played), 9000) == 0);
 }
 
+void test_push_immediate()
+{
+    SpeechBuffer speech(memory.data(), memory.size());
+    const std::vector<uint8_t> chime(1200, 3);
+    uint8_t played[1920];
+    // Regular push buffers below START_BYTES.
+    assert(speech.push(chime.data(), chime.size(), 1000) == chime.size());
+    assert(speech.take(played, sizeof(played), 1000) == 0);
+    speech.clear();
+    // push_immediate starts playback at 0 ms delay even below START_BYTES.
+    assert(speech.push_immediate(chime.data(), chime.size(), 2000) == chime.size());
+    assert(speech.take(played, sizeof(played), 2000) == chime.size());
+    assert(speech.take(played, sizeof(played), 2010) == 0);
+}
+
 } // namespace
 
 int main()
@@ -76,5 +91,6 @@ int main()
     test_order_across_the_end();
     test_start();
     test_interruption();
+    test_push_immediate();
     std::puts("All speech buffer tests passed");
 }

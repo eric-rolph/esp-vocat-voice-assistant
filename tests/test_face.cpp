@@ -283,6 +283,59 @@ void test_listening_and_timer_rim()
     mind.rest(false, 16000);
     assert(mind.look(16200).expression == FACE_EXCITED);
     assert(mind.look(16000 + FaceMind::WAKE_GREET_MS + 100).expression != FACE_EXCITED);
+
+    // Confirmed barge-in immediately switches expression to listening and closes mouth.
+    mind.speaks(true, 20000);
+    assert(mind.look(20100).talk > 0.0F || mind.look(20200).expression == FACE_HAPPY);
+    mind.barge_in_listening(20300);
+    const auto bi_look = mind.look(20310);
+    assert(bi_look.expression == FACE_LISTENING);
+    assert(bi_look.talk == 0.0F);
+    mind.quiet();
+    assert(mind.look(20400).expression != FACE_LISTENING);
+
+    // Verify precomputed fur bounds render symmetrically across all 3 coats (allowing +-1 LSB for Bayer 4x4 dither).
+    auto near_565 = [](uint16_t a, uint16_t b) {
+        auto sw = [](uint16_t v) -> uint16_t { return static_cast<uint16_t>((v >> 8) | (v << 8)); };
+        const uint16_t x = FACE_SWAP_BYTES ? sw(a) : a;
+        const uint16_t y = FACE_SWAP_BYTES ? sw(b) : b;
+        return std::abs(int((x >> 11) & 31) - int((y >> 11) & 31)) <= 1 &&
+               std::abs(int((x >> 5) & 63) - int((y >> 5) & 63)) <= 1 &&
+               std::abs(int(x & 31) - int(y & 31)) <= 1;
+    };
+    uint16_t band[FACE_W * 20];
+    uint16_t coat_sample[FACE_COATS] = {};
+    for (int coat = 0; coat < FACE_COATS; ++coat) {
+        face_init(13 + coat);
+        face_coat(coat);
+        face_expression(FACE_NEUTRAL);
+        face_step(1 / 30.0F);
+        face_prepare();
+        face_rows(0, 20, band);
+        assert(near_565(band[10 * FACE_W + 179], band[10 * FACE_W + 180]));
+        coat_sample[coat] = band[10 * FACE_W + 180];
+        face_rows(340, 360, band);
+        assert(near_565(band[10 * FACE_W + 179], band[10 * FACE_W + 180]));
+        face_rows(170, 190, band);
+        assert(near_565(band[10 * FACE_W + 1], band[10 * FACE_W + 358]));
+    }
+    assert(coat_sample[0] != coat_sample[1] && coat_sample[1] != coat_sample[2]);
+    assert(coat_sample[2] != coat_sample[3] && coat_sample[3] != coat_sample[4]);
+    assert(coat_sample[0] != coat_sample[3] && coat_sample[0] != coat_sample[4]);
+
+    // Natural emotion synonyms resolve cleanly.
+    assert(FaceMind::find("calm") == FACE_PROUD);
+    assert(FaceMind::find("cheerful") == FACE_HAPPY);
+    assert(FaceMind::find("playful") == FACE_SILLY);
+    assert(FaceMind::find("focused") == FACE_THINKING);
+    assert(FaceMind::find("amazed") == FACE_EXCITED);
+
+    // Analytical eye ellipses keep neutral face polygon count lean.
+    face_init(7);
+    face_expression(FACE_NEUTRAL);
+    face_step(1 / 30.0F);
+    face_prepare();
+    assert(face_points() < 450);
 }
 
 } // namespace

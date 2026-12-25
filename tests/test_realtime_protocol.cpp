@@ -397,6 +397,38 @@ static void test_idle_sleep_timer() {
   assert(!timer.poll_should_sleep(1000, false));
 }
 
+void test_response_stream_tracker() {
+  esp_brookesia::agent::ResponseStreamTracker tracker;
+  assert(!tracker.is_streaming());
+  assert(!tracker.consume_cancel_on_barge_in());
+
+  // Streaming starts on first delta; barge-in cancels once and drops stale deltas from same response_id.
+  assert(tracker.on_audio_delta("resp_1"));
+  assert(tracker.is_streaming());
+  assert(tracker.consume_cancel_on_barge_in());
+  assert(!tracker.is_streaming());
+  assert(!tracker.consume_cancel_on_barge_in());
+  assert(!tracker.on_audio_delta("resp_1"));
+
+  // Next response_id is accepted cleanly.
+  assert(tracker.on_audio_delta("resp_2"));
+  assert(tracker.is_streaming());
+  tracker.on_stream_finished("resp_2");
+  assert(!tracker.is_streaming());
+  assert(!tracker.consume_cancel_on_barge_in());
+
+  // Server speech_started marks active response cancelled and blocks duplicate cancel.
+  assert(tracker.on_audio_delta("resp_3"));
+  tracker.on_speech_started();
+  assert(!tracker.is_streaming());
+  assert(!tracker.consume_cancel_on_barge_in());
+  assert(!tracker.on_audio_delta("resp_3"));
+
+  // Reset allows reuse from a clean state.
+  tracker.reset();
+  assert(tracker.on_audio_delta("resp_3"));
+}
+
 int main() {
   test_ws_single_and_chunked_frames();
   test_ws_rfc6455_fragmented_message();
@@ -411,6 +443,7 @@ int main() {
   test_aec_and_bargein_mic_gating();
   test_speech_reminder();
   test_idle_sleep_timer();
+  test_response_stream_tracker();
 
   std::cout << "C++ realtime protocol host unit tests passed!\n";
   return 0;

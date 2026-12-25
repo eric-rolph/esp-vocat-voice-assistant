@@ -190,6 +190,8 @@ inline const char *coat_name(int coat)
     case 0: return "apricot";
     case 1: return "midnight";
     case 2: return "blossom";
+    case 3: return "snow";
+    case 4: return "mint";
     default: return "unknown";
     }
 }
@@ -216,6 +218,16 @@ inline int parse_coat_name(std::string_view name)
         detail::iequals(name, "sakura") || detail::iequals(name, "rose") ||
         detail::iequals(name, "pastel")) {
         return 2;
+    }
+    if (detail::iequals(name, "snow") || detail::iequals(name, "white") ||
+        detail::iequals(name, "pearl") || detail::iequals(name, "ice") ||
+        detail::iequals(name, "winter") || detail::iequals(name, "frost")) {
+        return 3;
+    }
+    if (detail::iequals(name, "mint") || detail::iequals(name, "matcha") ||
+        detail::iequals(name, "sage") || detail::iequals(name, "green") ||
+        detail::iequals(name, "emerald") || detail::iequals(name, "jade")) {
+        return 4;
     }
     return -1;
 }
@@ -524,6 +536,90 @@ private:
     }
 
     std::vector<std::string> facts_;
+};
+
+// Simple host-tested stopwatch supporting start/resume, pause/stop, laps (up to 8), and reset.
+class Stopwatch {
+public:
+    static constexpr size_t MAX_LAPS = 8;
+
+    static std::string format_ms(uint64_t ms)
+    {
+        if (ms < 60000ULL) {
+            const uint64_t tenths = (ms + 50ULL) / 100ULL;
+            return std::to_string(tenths / 10ULL) + "." + std::to_string(tenths % 10ULL) + " seconds";
+        }
+        return format_duration_sec(static_cast<uint32_t>((ms + 500ULL) / 1000ULL));
+    }
+
+    void start(uint64_t now_ms)
+    {
+        if (!running_) {
+            start_ms_ = now_ms;
+            running_ = true;
+        }
+    }
+
+    bool lap(uint64_t now_ms, uint64_t &lap_ms_out)
+    {
+        if (!running_ || laps_.size() >= MAX_LAPS) {
+            lap_ms_out = 0ULL;
+            return false;
+        }
+        lap_ms_out = elapsed_ms(now_ms);
+        laps_.push_back(lap_ms_out);
+        return true;
+    }
+
+    bool stop(uint64_t now_ms, uint64_t &total_ms_out)
+    {
+        if (!running_) {
+            total_ms_out = accumulated_ms_;
+            return false;
+        }
+        accumulated_ms_ = elapsed_ms(now_ms);
+        running_ = false;
+        total_ms_out = accumulated_ms_;
+        return true;
+    }
+
+    void reset()
+    {
+        running_ = false;
+        start_ms_ = 0ULL;
+        accumulated_ms_ = 0ULL;
+        laps_.clear();
+    }
+
+    uint64_t elapsed_ms(uint64_t now_ms) const
+    {
+        if (!running_) {
+            return accumulated_ms_;
+        }
+        return accumulated_ms_ + (now_ms >= start_ms_ ? (now_ms - start_ms_) : 0ULL);
+    }
+
+    bool is_running() const { return running_; }
+    bool has_elapsed() const { return running_ || accumulated_ms_ > 0ULL; }
+    size_t lap_count() const { return laps_.size(); }
+
+    std::string describe(uint64_t now_ms) const
+    {
+        if (!running_ && accumulated_ms_ == 0ULL) {
+            return "reset";
+        }
+        std::string out = std::string(running_ ? "running at " : "stopped at ") + format_ms(elapsed_ms(now_ms));
+        if (!laps_.empty()) {
+            out += " (" + std::to_string(laps_.size()) + (laps_.size() == 1 ? " lap)" : " laps)");
+        }
+        return out;
+    }
+
+private:
+    bool running_ = false;
+    uint64_t start_ms_ = 0ULL;
+    uint64_t accumulated_ms_ = 0ULL;
+    std::vector<uint64_t> laps_;
 };
 
 } // namespace esp_brookesia::agent::device_tools

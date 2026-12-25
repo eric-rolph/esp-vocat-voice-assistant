@@ -16,7 +16,7 @@ The board talks straight to OpenAI's Realtime API. You don't need a server or pr
 >
 > **Your API key is stored on the board** as part of the firmware. Use a separate key that you can revoke, and don't share the board or its `build` files.
 
-**Project status:** still being worked on. On a real ESP-VoCat v1.2, this version connects to OpenAI, holds a conversation, finishes its answers and stops when you interrupt it. Its connection did not drop in our tests, which lasted a few minutes each. The face draws about 21 to 23 frames a second at rest, and 11 to 14 while it talks. Full-duplex echo cancellation, a playback soft limiter and a barge-in gate filter out speaker echo and short room noises while letting sustained speech interrupt playback.
+**Project status:** still being worked on. On a real ESP-VoCat v1.2, this version connects to OpenAI, holds a conversation, finishes its answers and stops when you interrupt it. Its connection did not drop in our tests, which lasted a few minutes each. The face draws about 25 to 27 frames a second at rest, 14 to 18 while it talks, and ~10–13 while asleep. Full-duplex echo cancellation, a playback soft limiter, `-22 dB` barge-in ducking, immediate `response.cancel`, and silent double-tap interrupt filter out speaker echo and short room noises while letting sustained speech interrupt playback immediately.
 
 ## What you need
 

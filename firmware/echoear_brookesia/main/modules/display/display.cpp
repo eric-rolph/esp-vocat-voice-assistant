@@ -311,7 +311,7 @@ bool Display::start_expression_emote(int core_id)
         .h_res = display_info.h_res,
         .v_res = display_info.v_res,
         .buf_pixels = static_cast<size_t>(display_info.h_res * (is_small ? 4 : 16)),
-        .fps = 30,
+        .fps = static_cast<uint32_t>(is_small ? 15 : 30),
         .task_priority = 5,
         .task_stack = 5 * 1024,
         .task_affinity = core_id,

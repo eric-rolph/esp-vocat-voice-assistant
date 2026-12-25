@@ -14,7 +14,7 @@ extern "C" {
 #endif
 #define FACE_W (360 * FACE_SCALE)
 #define FACE_H (360 * FACE_SCALE)
-#define FACE_COATS 3
+#define FACE_COATS 5
 #define FACE_THREADS 2  // how many threads may draw at the same time
 #ifndef FACE_SWAP_BYTES
 #define FACE_SWAP_BYTES 0  // 1 for screens that want the high byte first
