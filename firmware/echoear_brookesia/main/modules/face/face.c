@@ -14,7 +14,7 @@
 #define SUB 2  // sub-rows per row, for smooth edges (2 is visually indistinguishable on 360x360 and halves edge work)
 #define PI 3.14159265f
 #ifdef __GNUC__
-#define FACE_NOINLINE __attribute__((noinline))
+#define FACE_NOINLINE __attribute__((noinline, noclone))
 #else
 #define FACE_NOINLINE
 #endif
@@ -76,8 +76,10 @@ FACE_FAR static pt pts[MAX_PTS];
 FACE_FAR static float edge_slope[MAX_PTS];  // precomputed dx/dy per polygon edge once per frame
 static int npts;
 FACE_FAR static shape_t shapes[MAX_SHAPES];  // read once per shape per row; keep internal RAM free for AEC & TLS
+static int16_t shape_y0[MAX_SHAPES], shape_y1[MAX_SHAPES];  // SRAM bounds cache avoids PSRAM misses in gather()
+static uint8_t shape_is_mask[MAX_SHAPES];
 static int nshapes;
-static int across[W];      // how far each column is from the middle
+static uint16_t across[W];      // how far each column is from the middle (max ~55,834 <= 65,535)
 static uint32_t fur[257];  // fur colour by distance from the middle
 FACE_FAR static int16_t row_from[H], row_to[H];  // visible horizontal span inside the round screen
 static uint16_t rad_curve[257];         // (t * (512 - t)) >> 8 (0..256) for smooth radial fade
@@ -194,7 +196,7 @@ static void curve(pt a, pt b, pt c, pt d, int n)  // adds n points, without the 
 // A line with round ends, w0 wide at its start, wm in the middle and w1 at its end.
 static void stroke(const pt *p, int n, float w0, float wm, float w1)
 {
-    static pt nrm[40];
+    FACE_FAR static pt nrm[40];
     if (n > 40) n = 40;
     for (int i = 0; i < n; i++) {
         pt a = p[i ? i - 1 : 0], b = p[i < n - 1 ? i + 1 : n - 1];
@@ -328,6 +330,7 @@ static struct {
     float pet, poke, bit_in;
     float timer_prog;
     int timer_urgent;
+    int connecting;
     bit_t bits[MAX_BITS];
 } S;
 
@@ -374,6 +377,10 @@ void face_timer(float progress, int urgent)
 {
     S.timer_prog = clamp_(progress, 0.0f, 1.0f);
     S.timer_urgent = urgent ? 1 : 0;
+}
+void face_status(int connecting)
+{
+    S.connecting = connecting ? 1 : 0;
 }
 
 // Clockwise turn angle in [0, 1) starting at 12 o'clock, plain C (<0.15 deg error).
@@ -820,15 +827,15 @@ static work_t works[FACE_THREADS];
 static int most_edges;
 
 // Finds the shapes and edges that matter to the rows from y0 to y1. Returns the number of shapes.
-static int FACE_HOT gather(work_t *w, int y0, int y1)
+static int gather(work_t *w, int y0, int y1)
 {
     const int sy_min = y0 * SUB, sy_max = y1 * SUB - 1;
     const float top = y0 + 0.5f / SUB, bottom = y1 - 0.5f / SUB;
     int count = 0, m = 0;
     for (int i = 0; i < nshapes; i++) {
+        int in = shape_y1[i] > y0 && shape_y0[i] < y1;
+        if (!in && !shape_is_mask[i]) continue;  // SRAM check skips PSRAM dereference for out-of-band FILL shapes
         const shape_t *s = &shapes[i];
-        int in = s->y1 > y0 && s->y0 < y1;
-        if (!in && s->op == FILL) continue;  // masks always count, because they also end the one before
         w->near[count] = (uint8_t)i;
         w->first[count++] = (uint16_t)m;
         if (!in || s->kind != POLY || s->op == FILL_MASK) continue;
@@ -1043,7 +1050,132 @@ static void FACE_HOT FACE_NOINLINE row_to_565(const uint32_t *row, const uint32_
     if (to < W) memset(out + to, 0, (size_t)(W - to) * sizeof(uint16_t));
 }
 
-static void FACE_HOT draw_strip(int thread, int y0, int y1, uint16_t *out)
+// Out-of-line flash/I-cache helper: keeps ~4-5 KB of analytical rim code out of precious internal IRAM.
+static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int to)
+{
+    const float cx_mid = W * 0.5f, dy = y + 0.5f - H * 0.5f, dy2 = dy * dy;
+    if (S.expr == FACE_LISTENING) {
+        const float r_in = (178.0f - (3.0f + S.hear_s * 10.0f + sin_(S.t * 3.0f) * 0.8f)) * FACE_SCALE;
+        const float r_in2 = r_in * r_in;
+        const float r_lo2 = (r_in - 0.7f) * (r_in - 0.7f);
+        const float r_hi2 = (r_in + 0.7f) * (r_in + 0.7f);
+        const uint32_t c = roomy(coats[S.coat].glow);
+        const uint32_t rb = c & 0xFF00FF, cg = (c >> 8) & 255;
+        int l_end = to, r_start = to;
+        if (dy2 < r_in2) {
+            const float hx = sqrt_(r_in2 - dy2) - 1.0f;
+            l_end = min_(to, (int)(cx_mid - hx) + 2);
+            r_start = max_(from, (int)(cx_mid + hx) - 1);
+        }
+        for (int seg = 0; seg < 2; seg++) {
+            int x0 = seg == 0 ? from : r_start;
+            int x1 = seg == 0 ? l_end : to;
+            if (seg == 1 && r_start <= l_end) x0 = l_end;
+            for (int x = x0; x < x1; x++) {
+                float dx = x + 0.5f - cx_mid;
+                float r2 = dx * dx + dy2;
+                if (r2 <= r_lo2) continue;
+                int a = 230;
+                if (r2 < r_hi2) {
+                    float t = clamp_((sqrt_(r2) - (r_in - 0.7f)) * (1.0f / 1.4f), 0.0f, 1.0f);
+                    a = (int)(a * t);
+                }
+                if (a) {
+                    uint32_t o = row[x], z = (uint32_t)a, n = 256 - z;
+                    int og = (int)((o >> 8) & 255);
+                    row[x] = ((((o & 0xFF00FF) * n + rb * z) >> 8) & 0xFF00FF) |
+                             ((uint32_t)(og + (((int)cg - og) * (int)z >> 8)) << 8 & 0x00FF00);
+                }
+            }
+            if (l_end >= to) break;
+        }
+    }
+    if (S.timer_prog > 0.001f) {
+        const float k = (S.timer_urgent ? (8.5f + sin_(S.t * 9.0f) * 2.5f) : 6.5f) * FACE_SCALE;
+        const float r_in = 179.0f * FACE_SCALE - k;
+        const float r_in2 = r_in * r_in;
+        const float r_lo2 = (r_in - 0.7f) * (r_in - 0.7f);
+        const float r_hi2 = (r_in + 0.7f) * (r_in + 0.7f);
+        const uint32_t c_on = roomy(S.timer_urgent ? 0xFF6B4A : coats[S.coat].spark);
+        const uint32_t c_off = roomy(coats[S.coat].chalk);
+        const uint32_t rb_on = c_on & 0xFF00FF, cg_on = (c_on >> 8) & 255;
+        const uint32_t rb_off = c_off & 0xFF00FF, cg_off = (c_off >> 8) & 255;
+        const float prog = S.timer_prog;
+        int l_end = to, r_start = to;
+        if (dy2 < r_in2) {
+            const float hx = sqrt_(r_in2 - dy2) - 1.0f;
+            l_end = min_(to, (int)(cx_mid - hx) + 2);
+            r_start = max_(from, (int)(cx_mid + hx) - 1);
+        }
+        for (int seg = 0; seg < 2; seg++) {
+            int x0 = seg == 0 ? from : r_start;
+            int x1 = seg == 0 ? l_end : to;
+            if (seg == 1 && r_start <= l_end) x0 = l_end;
+            for (int x = x0; x < x1; x++) {
+                float dx = x + 0.5f - cx_mid;
+                float r2 = dx * dx + dy2;
+                if (r2 <= r_lo2) continue;
+                const int active = rim_turn(dx, dy) <= prog;
+                int a = active ? 245 : 55;
+                if (r2 < r_hi2) {
+                    float t = clamp_((sqrt_(r2) - (r_in - 0.7f)) * (1.0f / 1.4f), 0.0f, 1.0f);
+                    a = (int)(a * t);
+                }
+                if (a) {
+                    const uint32_t rb = active ? rb_on : rb_off;
+                    const uint32_t cg = active ? cg_on : cg_off;
+                    uint32_t o = row[x], z = (uint32_t)a, n = 256 - z;
+                    int og = (int)((o >> 8) & 255);
+                    row[x] = ((((o & 0xFF00FF) * n + rb * z) >> 8) & 0xFF00FF) |
+                             ((uint32_t)(og + (((int)cg - og) * (int)z >> 8)) << 8 & 0x00FF00);
+                }
+            }
+            if (l_end >= to) break;
+        }
+    } else if (S.connecting && S.expr != FACE_LISTENING) {
+        const float r_in = (179.0f - 5.5f) * FACE_SCALE;
+        const float r_in2 = r_in * r_in;
+        const float r_lo2 = (r_in - 0.7f) * (r_in - 0.7f);
+        const float r_hi2 = (r_in + 0.7f) * (r_in + 0.7f);
+        const uint32_t c = roomy(0x38D9FF);
+        const uint32_t rb = c & 0xFF00FF, cg = (c >> 8) & 255;
+        float head = S.t * 0.85f;
+        head -= (float)(int)head;
+        int l_end = to, r_start = to;
+        if (dy2 < r_in2) {
+            const float hx = sqrt_(r_in2 - dy2) - 1.0f;
+            l_end = min_(to, (int)(cx_mid - hx) + 2);
+            r_start = max_(from, (int)(cx_mid + hx) - 1);
+        }
+        for (int seg = 0; seg < 2; seg++) {
+            int x0 = seg == 0 ? from : r_start;
+            int x1 = seg == 0 ? l_end : to;
+            if (seg == 1 && r_start <= l_end) x0 = l_end;
+            for (int x = x0; x < x1; x++) {
+                float dx = x + 0.5f - cx_mid;
+                float r2 = dx * dx + dy2;
+                if (r2 <= r_lo2) continue;
+                float dist = head - rim_turn(dx, dy);
+                if (dist < 0.0f) dist += 1.0f;
+                if (dist > 0.22f) continue;
+                int a = (int)(235.0f * (1.0f - dist * (1.0f / 0.22f)));
+                if (r2 < r_hi2) {
+                    float t = clamp_((sqrt_(r2) - (r_in - 0.7f)) * (1.0f / 1.4f), 0.0f, 1.0f);
+                    a = (int)(a * t);
+                }
+                if (a) {
+                    uint32_t o = row[x], z = (uint32_t)a, n = 256 - z;
+                    int og = (int)((o >> 8) & 255);
+                    row[x] = ((((o & 0xFF00FF) * n + rb * z) >> 8) & 0xFF00FF) |
+                             ((uint32_t)(og + (((int)cg - og) * (int)z >> 8)) << 8 & 0x00FF00);
+                }
+            }
+            if (l_end >= to) break;
+        }
+    }
+}
+
+static void FACE_HOT FACE_NOINLINE draw_strip(int thread, int y0, int y1, uint16_t *out)
 {
     static const uint32_t dither_row[4][4] = {
         { (0 >> 1) << 16 | (0 >> 2) << 8 | (0 >> 1), (8 >> 1) << 16 | (8 >> 2) << 8 | (8 >> 1),
@@ -1067,9 +1199,19 @@ static void FACE_HOT draw_strip(int thread, int y0, int y1, uint16_t *out)
         const float cy = (y + 0.5f) / FACE_SCALE - 180;
         const int ky = (int)((cy + 25) * (cy + 25) * (65536 * 256.0f / (195 * 195.0f)) / 256);
         const uint32_t fur_edge = fur[256];
-        // Symmetric fill around W / 2: half the table lookups and half the iterations.
+        // Symmetric fill around W / 2, unrolled 2x (4 pixels per loop iteration).
         const int half_w = W / 2;
         int xl = from;
+        for (; xl + 1 < half_w; xl += 2) {
+            int q0 = (ky + across[xl]) >> 8;
+            int q1 = (ky + across[xl + 1]) >> 8;
+            uint32_t fc0 = q0 >= 256 ? fur_edge : fur[q0];
+            uint32_t fc1 = q1 >= 256 ? fur_edge : fur[q1];
+            row[xl] = fc0;
+            row[W - 1 - xl] = fc0;
+            row[xl + 1] = fc1;
+            row[W - 2 - xl] = fc1;
+        }
         while (xl < half_w) {
             int q = (ky + across[xl]) >> 8;
             uint32_t fc = q >= 256 ? fur_edge : fur[q];
@@ -1190,17 +1332,45 @@ static void FACE_HOT draw_strip(int thread, int y0, int y1, uint16_t *out)
                         }
                     }
                 } else {
+                    const uint32_t g_col = c & 0x00FF00;
                     int ms0 = w->m_in, ms1 = w->m_out;
                     if (ms0 < lo) ms0 = lo;
                     if (ms1 > hi) ms1 = hi;
                     if (ms1 < ms0) { ms0 = hi + 1; ms1 = hi; }
-                    for (int x = lo; x <= hi; x++, q += step, step += more) {
+                    int x = lo;
+                    for (; x < ms0; x++, q += step, step += more) {
                         int t = q >> 16;
                         if (t <= 0) continue;
                         if (t > 256) t = 256;
-                        int a = al * rad_curve[t] >> 8;
-                        if (x < ms0 || x > ms1) a = a * (k[x] + 1) >> 8;
+                        int a = (al * rad_curve[t] >> 8) * (k[x] + 1) >> 8;
                         if (a) BLEND(x, a);
+                    }
+                    // Fast 2-pixel unrolled interior (fully inside mask, zero k[x] lookups).
+                    int q2 = q + (step >> 1);
+                    int step2 = 2 * step + 2 * more, more4 = 4 * more;
+                    for (; x + 1 <= ms1; x += 2, q2 += step2, step2 += more4) {
+                        int t = q2 >> 16;
+                        if (t <= 0) continue;
+                        if (t > 256) t = 256;
+                        uint32_t z = (uint32_t)(al * rad_curve[t] >> 8);
+                        if (!z) continue;
+                        uint32_t n = 256 - z, rb_z = rb * z, g_z = g_col * z;
+                        uint32_t o0 = row[x], o1 = row[x + 1];
+                        row[x]     = (((o0 & 0xFF00FF) * n + rb_z) >> 8 & 0xFF00FF) | (((o0 & 0x00FF00) * n + g_z) >> 8 & 0x00FF00);
+                        row[x + 1] = (((o1 & 0xFF00FF) * n + rb_z) >> 8 & 0xFF00FF) | (((o1 & 0x00FF00) * n + g_z) >> 8 & 0x00FF00);
+                    }
+                    if (x <= hi) {
+                        float dx_r = x + 0.5f - s->gx;
+                        int qr = (int)max_(256 * 65536.0f - (dx_r * dx_r + dy * dy) * inv, -2.0e9f);
+                        int sr = (int)(-(2 * dx_r + 1) * inv);
+                        for (; x <= hi; x++, qr += sr, sr += more) {
+                            int t = qr >> 16;
+                            if (t <= 0) continue;
+                            if (t > 256) t = 256;
+                            int a = al * rad_curve[t] >> 8;
+                            if (x > ms1) a = a * (k[x] + 1) >> 8;
+                            if (a) BLEND(x, a);
+                        }
                     }
                 }
                 continue;
@@ -1273,87 +1443,16 @@ static void FACE_HOT draw_strip(int thread, int y0, int y1, uint16_t *out)
             for (int x = s1 + 1; x <= hi; x++) { int a = COVERED(x) * al >> 8; if (a) BLEND(x, a); }
         }
 
-        // Analytical rim overlays (zero polygon edges): listening ring and countdown timer arc.
-        if (S.expr == FACE_LISTENING || S.timer_prog > 0.001f) {
-            const float cx_mid = W * 0.5f, dy = y + 0.5f - H * 0.5f, dy2 = dy * dy;
-            if (S.expr == FACE_LISTENING) {
-                const float r_in = (178.0f - (3.0f + S.hear_s * 10.0f + sin_(S.t * 3.0f) * 0.8f)) * FACE_SCALE;
-                const float r_in2 = r_in * r_in;
-                const float r_lo2 = (r_in - 0.7f) * (r_in - 0.7f);
-                const float r_hi2 = (r_in + 0.7f) * (r_in + 0.7f);
-                const uint32_t c = roomy(coats[S.coat].glow);
-                const uint32_t rb = c & 0xFF00FF, cg = (c >> 8) & 255;
-                int l_end = to, r_start = to;
-                if (dy2 < r_in2) {
-                    const float hx = sqrt_(r_in2 - dy2) - 1.0f;
-                    l_end = min_(to, (int)(cx_mid - hx) + 2);
-                    r_start = max_(from, (int)(cx_mid + hx) - 1);
-                }
-                for (int seg = 0; seg < 2; seg++) {
-                    int x0 = seg == 0 ? from : r_start;
-                    int x1 = seg == 0 ? l_end : to;
-                    if (seg == 1 && r_start <= l_end) x0 = l_end;
-                    for (int x = x0; x < x1; x++) {
-                        float dx = x + 0.5f - cx_mid;
-                        float r2 = dx * dx + dy2;
-                        if (r2 <= r_lo2) continue;
-                        int a = 230;
-                        if (r2 < r_hi2) {
-                            float t = clamp_((sqrt_(r2) - (r_in - 0.7f)) * (1.0f / 1.4f), 0.0f, 1.0f);
-                            a = (int)(a * t);
-                        }
-                        if (a) BLEND(x, a);
-                    }
-                    if (l_end >= to) break;
-                }
-            }
-            if (S.timer_prog > 0.001f) {
-                const float k = (S.timer_urgent ? (8.5f + sin_(S.t * 9.0f) * 2.5f) : 6.5f) * FACE_SCALE;
-                const float r_in = 179.0f * FACE_SCALE - k;
-                const float r_in2 = r_in * r_in;
-                const float r_lo2 = (r_in - 0.7f) * (r_in - 0.7f);
-                const float r_hi2 = (r_in + 0.7f) * (r_in + 0.7f);
-                const uint32_t c_on = roomy(S.timer_urgent ? 0xFF6B4A : coats[S.coat].spark);
-                const uint32_t c_off = roomy(coats[S.coat].chalk);
-                const uint32_t rb_on = c_on & 0xFF00FF, cg_on = (c_on >> 8) & 255;
-                const uint32_t rb_off = c_off & 0xFF00FF, cg_off = (c_off >> 8) & 255;
-                const float prog = S.timer_prog;
-                int l_end = to, r_start = to;
-                if (dy2 < r_in2) {
-                    const float hx = sqrt_(r_in2 - dy2) - 1.0f;
-                    l_end = min_(to, (int)(cx_mid - hx) + 2);
-                    r_start = max_(from, (int)(cx_mid + hx) - 1);
-                }
-                for (int seg = 0; seg < 2; seg++) {
-                    int x0 = seg == 0 ? from : r_start;
-                    int x1 = seg == 0 ? l_end : to;
-                    if (seg == 1 && r_start <= l_end) x0 = l_end;
-                    for (int x = x0; x < x1; x++) {
-                        float dx = x + 0.5f - cx_mid;
-                        float r2 = dx * dx + dy2;
-                        if (r2 <= r_lo2) continue;
-                        const int active = rim_turn(dx, dy) <= prog;
-                        int a = active ? 245 : 55;
-                        if (r2 < r_hi2) {
-                            float t = clamp_((sqrt_(r2) - (r_in - 0.7f)) * (1.0f / 1.4f), 0.0f, 1.0f);
-                            a = (int)(a * t);
-                        }
-                        if (a) {
-                            const uint32_t rb = active ? rb_on : rb_off;
-                            const uint32_t cg = active ? cg_on : cg_off;
-                            BLEND(x, a);
-                        }
-                    }
-                    if (l_end >= to) break;
-                }
-            }
+        // Analytical rim overlays (zero polygon edges): out-of-line in I-cache to preserve internal IRAM.
+        if (S.expr == FACE_LISTENING || S.timer_prog > 0.001f || S.connecting) {
+            draw_rim_overlays(row, y, from, to);
         }
 
         // To the screen's 16-bit colour, dithered to hide the steps.
         row_to_565(row, dither_row[y & 3], out, from, to);
     }
 }
-void FACE_HOT face_rows_on(int thread, int y0, int y1, uint16_t *out)
+void FACE_NOINLINE face_rows_on(int thread, int y0, int y1, uint16_t *out)
 {
     for (int by = y0; by < y1; by += MAX_BAND) {
         int end_y = by + MAX_BAND < y1 ? by + MAX_BAND : y1;
@@ -1368,7 +1467,7 @@ void face_prepare(void)
     if (!ready) {
         for (int x = 0; x < W; x++) {
             float cx = (x + 0.5f) / FACE_SCALE - 180;
-            across[x] = (int)(cx * cx * (65536 / (195 * 195.0f)));
+            across[x] = (uint16_t)(cx * cx * (65536 / (195 * 195.0f)));
         }
         for (int y = 0; y < H; y++) {
             float cy = (y + 0.5f) / FACE_SCALE - 180;
@@ -1389,6 +1488,13 @@ void face_prepare(void)
         shape_t *s = &shapes[i];
         s->c0 = roomy(s->c0); s->c1 = roomy(s->c1);
         s->inv = s->paint == RADIAL ? 1 / (s->gr * s->gr) : s->paint == VERTICAL ? 1 / s->gr : 0;
+        const float cy0 = clamp_(s->y0, -1000.0f, 1000.0f);
+        const float cy1 = clamp_(s->y1, -1000.0f, 1000.0f);
+        int iy0 = (int)cy0; if (cy0 < (float)iy0) iy0--;
+        int iy1 = (int)cy1; if (cy1 > (float)iy1) iy1++;
+        shape_y0[i] = (int16_t)iy0;
+        shape_y1[i] = (int16_t)iy1;
+        shape_is_mask[i] = (uint8_t)(s->op != FILL);
         if (s->kind == POLY && s->op != FILL_MASK && s->count >= 3) {
             const int first = s->first, cnt = s->count;
             pt a = pts[first + cnt - 1];

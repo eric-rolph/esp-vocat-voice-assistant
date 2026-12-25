@@ -312,6 +312,30 @@ void test_limit_playback_for_aec()
     assert(get_s16(pcm, 4) == 0);
 }
 
+void test_duck_playback_smooth()
+{
+    assert(std::fabs(BargeInGate::duck_playback_smooth(nullptr, 10, 1.0F, 0.18F) - 0.18F) < 1e-4F);
+    std::vector<uint8_t> pcm(200 * 2, 0);
+    for (size_t i = 0; i < 200; ++i) {
+        const int16_t v = 10000;
+        pcm[2 * i] = static_cast<uint8_t>(v & 0xFF);
+        pcm[2 * i + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    }
+    const float g1 = BargeInGate::duck_playback_smooth(pcm.data(), pcm.size(), 1.0F, 0.18F);
+    assert(std::fabs(g1 - 0.18F) < 1e-4F);
+    auto read_s16 = [](const std::vector<uint8_t> &buf, size_t idx) -> int16_t {
+        return static_cast<int16_t>(
+            static_cast<uint16_t>(buf[2 * idx]) | (static_cast<uint16_t>(buf[2 * idx + 1]) << 8)
+        );
+    };
+    assert(read_s16(pcm, 0) > 9900);   // starts smoothly near full level
+    assert(read_s16(pcm, 199) < 1900 && read_s16(pcm, 199) > 1700);  // ends smoothly at 0.18x
+
+    // Ramp back up cleanly.
+    const float g2 = BargeInGate::duck_playback_smooth(pcm.data(), pcm.size(), 0.18F, 1.0F);
+    assert(std::fabs(g2 - 1.0F) < 1e-4F);
+}
+
 } // namespace
 
 int main()
@@ -323,6 +347,7 @@ int main()
     test_negative_vad_requires_stronger_sustained_speech();
     test_clipping_spike_does_not_poison_echo_floor();
     test_limit_playback_for_aec();
+    test_duck_playback_smooth();
     std::puts("All barge-in gate tests passed");
     return 0;
 }

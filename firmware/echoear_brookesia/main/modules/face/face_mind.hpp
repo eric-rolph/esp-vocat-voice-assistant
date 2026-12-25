@@ -25,6 +25,7 @@ public:
     static constexpr uint64_t ASLEEP_MS = 87600;
     static constexpr uint64_t ROCK_MS = 3200;           // rocking goes on until nothing came for this long
     static constexpr uint64_t ROCKED_ASLEEP_MS = 13000;
+    static constexpr uint64_t WAKE_GREET_MS = 1200;
 
     // The feelings that can be asked for by name, also with the names that other agents use.
     static int find(std::string_view name)
@@ -158,6 +159,9 @@ public:
 
     void rest(bool rests, uint64_t now_ms)
     {
+        if (rests_ && !rests) {
+            wake_greet_ms_ = now_ms;
+        }
         rests_ = rests;
         rest_ms_ = now_ms;
         if (!rests) {
@@ -238,6 +242,9 @@ private:
         if (gentle >= 0) {
             return gentle;
         }
+        if (wake_greet_ms_ != 0 && now_ms < wake_greet_ms_ + WAKE_GREET_MS) {
+            return FACE_EXCITED;
+        }
         if (pokes_ >= 4 && now_ms < poked_ms_ + 3000) {
             return FACE_DIZZY;
         }
@@ -292,5 +299,6 @@ private:
     uint64_t moved_ms_ = 0;
     uint64_t knocked_ms_ = 0;
     uint64_t rock_ms_ = 0;
+    uint64_t wake_greet_ms_ = 0;
     uint64_t active_ms_ = 0;
 };

@@ -264,6 +264,25 @@ void test_listening_and_timer_rim()
         face_rows(y, y + 20, urgent_top);
     }
     face_timer(0.0F, 0);
+
+    // Connecting radar arc sweeps cleanly across 360 rows under ASan/UBSan.
+    face_status(1);
+    for (int k = 0; k < 5; ++k) {
+        face_step(1 / 30.0F);
+    }
+    face_prepare();
+    for (int y = 0; y < FACE_H; y += 20) {
+        face_rows(y, y + 20, urgent_top);
+    }
+    face_status(0);
+
+    // Waking from rest triggers a brief excited joy greeting.
+    FaceMind mind;
+    mind.rest(true, 10000);
+    assert(mind.look(15000).expression == FACE_ASLEEP);
+    mind.rest(false, 16000);
+    assert(mind.look(16200).expression == FACE_EXCITED);
+    assert(mind.look(16000 + FaceMind::WAKE_GREET_MS + 100).expression != FACE_EXCITED);
 }
 
 } // namespace

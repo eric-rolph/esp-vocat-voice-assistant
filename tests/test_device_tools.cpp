@@ -230,6 +230,54 @@ static void test_sound_chimes()
         peak = std::max(peak, std::abs(static_cast<int>(read_s16(timer120, i))));
     }
     assert(peak > 3000 && peak < 15000);
+
+    const auto conf = esp_brookesia::agent::sound_chime::confirm_chime(120);
+    const auto pet = esp_brookesia::agent::sound_chime::pet_chime(120);
+    assert(!conf.empty() && conf.size() % 2 == 0);
+    assert(!pet.empty() && pet.size() > conf.size());
+    assert(std::abs(read_s16(conf, 0)) < 50 && std::abs(read_s16(conf, conf.size() / 2 - 1)) < 50);
+    assert(std::abs(read_s16(pet, 0)) < 50 && std::abs(read_s16(pet, pet.size() / 2 - 1)) < 50);
+}
+
+static void test_memory_store_and_pitch()
+{
+    assert(clamp_voice_pitch(80) == 100);
+    assert(clamp_voice_pitch(120) == 120);
+    assert(clamp_voice_pitch(180) == 140);
+
+    MemoryStore mem;
+    std::string msg;
+    assert(mem.count() == 0);
+    assert(mem.list() == "none");
+    assert(mem.format_for_prompt().empty());
+
+    assert(!mem.remember("   \n\r  ", msg));
+    assert(mem.remember("Favorite color is emerald green", msg));
+    assert(mem.remember("favorite color is emerald green", msg));  // dedup
+    assert(mem.count() == 1);
+    assert(mem.remember("Has a cat named Mochi\n", msg));
+    assert(mem.count() == 2);
+    assert(mem.format_for_prompt().find("emerald green") != std::string::npos);
+
+    // Roundtrip serialize/deserialize.
+    const std::string packed = mem.serialize();
+    MemoryStore mem2;
+    mem2.deserialize(packed);
+    assert(mem2.count() == 2);
+    assert(mem2.list().find("Mochi") != std::string::npos);
+
+    // Capacity eviction (max 8).
+    for (int i = 0; i < 8; ++i) {
+        assert(mem2.remember("Fact " + std::to_string(i), msg));
+    }
+    assert(mem2.count() == MemoryStore::MAX_MEMORIES);
+    assert(mem2.list().find("emerald") == std::string::npos);
+
+    // Forget substring and all.
+    assert(mem2.forget("Fact 7") == 1);
+    assert(mem2.count() == 7);
+    assert(mem2.forget("all") == 7);
+    assert(mem2.count() == 0);
 }
 
 int main()
@@ -242,6 +290,7 @@ int main()
     test_idle_sleep_and_timezone();
     test_timer_progress();
     test_sound_chimes();
+    test_memory_store_and_pitch();
     std::puts("All device tools tests passed");
     return 0;
 }

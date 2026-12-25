@@ -80,8 +80,8 @@ constexpr const char *FACE_INSTRUCTIONS =
     " Your name is Mango and you have a kitten's face on a small round screen. Start every answer by calling show_feeling once with the "
     "feeling that fits what you are about to say, and give your spoken answer in the same response. "
     "Never mention the function or read the feeling out. You can also control your own volume, screen brightness, "
-    "fur color (apricot, midnight, or blossom), countdown timers, sleep mode, sleep timeout, current time, timezone, "
-    "and check device status using your tools. "
+    "fur color (apricot, midnight, or blossom), voice pitch (100-140%), countdown timers, sleep mode, sleep timeout, "
+    "current time, timezone, device status, and remember/forget facts about the person using your tools. "
     "Notes in [square brackets] tell you about touches, movements, or finished timers—react playfully when it fits, "
     "without reading the brackets out.";
 
@@ -219,6 +219,50 @@ constexpr const char *ASSISTANT_TOOLS = R"([
         "seconds": { "type": "integer", "minimum": 0, "maximum": 3600 }
       },
       "required": ["seconds"]
+    }
+  },
+  {
+    "type": "function",
+    "name": "set_voice_pitch",
+    "description": "Sets voice pitch percentage (100=normal, 120=bright kitten, up to 140) and saves it.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "percent": { "type": "integer", "minimum": 100, "maximum": 140 }
+      },
+      "required": ["percent"]
+    }
+  },
+  {
+    "type": "function",
+    "name": "remember_fact",
+    "description": "Saves a short fact about the person or their preferences across reboots (max 8 facts).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "fact": { "type": "string" }
+      },
+      "required": ["fact"]
+    }
+  },
+  {
+    "type": "function",
+    "name": "forget_fact",
+    "description": "Removes saved memories matching query, or clears all memories if query is 'all' or omitted.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": { "type": "string" }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "list_memories",
+    "description": "Lists all saved facts remembered about the person.",
+    "parameters": {
+      "type": "object",
+      "properties": {}
     }
   }
 ])";
@@ -435,10 +479,7 @@ void RealTimeAgent::announce_expired_timer(const device_tools::CountdownTimerQue
 {
     const std::string dur = device_tools::format_duration_sec(expired.duration_sec);
     ESP_LOGI(TAG, "Timer finished: %s (%u s)", expired.label.c_str(), static_cast<unsigned>(expired.duration_sec));
-    const auto chime = sound_chime::timer_chime(VOICE_PITCH_PERCENT);
-    if (!chime.empty()) {
-        play_later(chime.data(), chime.size());
-    }
+    play_chime(sound_chime::timer_chime(voice_pitch_percent_.load()));
     FacePlayer::get_instance().feel("excited");
     note_activity();
     if (!session_configured_.load()) {
@@ -684,7 +725,7 @@ bool RealTimeAgent::on_activate()
     ws_cfg.headers = auth_header_.c_str();
     ws_cfg.crt_bundle_attach = esp_crt_bundle_attach;
     ws_cfg.buffer_size = 8192;          // Larger buffer for TLS + JSON payloads
-    ws_cfg.task_stack = 6144;           // Internal memory. The TLS handshake used less than 4KB of it
+    ws_cfg.task_stack = 5120;           // Internal memory; TLS handshake + WS used ~2.6 KB peak (HWM > 2.5 KB at 6 KB)
     ws_cfg.network_timeout_ms = 30000;  // 30s timeout for TLS handshake
     ws_cfg.reconnect_timeout_ms = 2000; // Retry after 2s on disconnect
     ws_cfg.enable_close_reconnect = true; // OpenAI closes every session after 60 minutes
@@ -754,6 +795,7 @@ bool RealTimeAgent::on_startup()
     }
 
     set_listening(true);
+    FacePlayer::get_instance().set_connecting(true);
     // Recover from being stuck dim if the board was power-cycled while asleep.
     using DeviceHelper = service::helper::Device;
     if (DeviceHelper::is_available()) {
@@ -814,6 +856,7 @@ void RealTimeAgent::on_shutdown()
         pending_expired_timers_.clear();
     }
     FacePlayer::get_instance().set_timer(0.0F, false);
+    FacePlayer::get_instance().set_connecting(false);
 
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
         if (playback_timer_) {
@@ -874,6 +917,9 @@ bool RealTimeAgent::on_sleep()
     }
     wake_word_.reset();
     barge_in_gate_.on_playback_stopped();
+    barge_in_duck_.store(false);
+    rock_start_ms_ = 0;
+    last_rock_ms_ = 0;
     drop_speech();
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
         if (playback_timer_) {
@@ -905,6 +951,9 @@ bool RealTimeAgent::on_wakeup()
     }
     wake_word_.reset();
     barge_in_gate_.on_playback_stopped();
+    barge_in_duck_.store(false);
+    rock_start_ms_ = 0;
+    last_rock_ms_ = 0;
     {
         const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
         idle_sleep_timer_.arm(static_cast<uint64_t>(esp_timer_get_time() / 1000));
@@ -912,10 +961,7 @@ bool RealTimeAgent::on_wakeup()
     restore_brightness_on_wake();
     set_listening(true);
     if (!is_speaking_.load()) {
-        const auto chime = sound_chime::wake_chime(VOICE_PITCH_PERCENT);
-        if (!chime.empty()) {
-            play_later(chime.data(), chime.size());
-        }
+        play_chime(sound_chime::wake_chime(voice_pitch_percent_.load()));
     }
     trigger_general_event(GeneralEvent::Awake);
 
@@ -969,6 +1015,9 @@ void RealTimeAgent::notice_touch(bool is_poke)
     }
     last_touch_notice_ms_ = now_ms;
     last_touch_was_poke_ = is_poke;
+    if (!is_poke) {
+        play_chime(sound_chime::pet_chime(voice_pitch_percent_.load()));
+    }
     const char *text = is_poke ? "[The person poked your face!]" : "[The person gently petted your head.]";
     char json[256];
     snprintf(json, sizeof(json),
@@ -1099,6 +1148,34 @@ void RealTimeAgent::load_preferences()
         }
         ESP_LOGI(TAG, "Loaded saved timezone from NVS: %s (%s)", label.c_str(), tz_buf);
     }
+    int32_t pitch = 0;
+    if (nvs_get_i32(handle, "pitch", &pitch) == ESP_OK && pitch >= 100 && pitch <= 140) {
+        const int clamped = device_tools::clamp_voice_pitch(static_cast<int>(pitch));
+        voice_pitch_percent_.store(clamped);
+        {
+            const std::lock_guard<std::mutex> lock(speech_mutex_);
+            voice_pitch_.set_percent(clamped);
+        }
+        ESP_LOGI(TAG, "Loaded saved voice pitch from NVS: %d%%", clamped);
+    }
+    size_t mem_len = 0;
+    if (nvs_get_str(handle, "mem", nullptr, &mem_len) == ESP_OK && mem_len > 1 && mem_len <= 1024) {
+        std::string mem_buf(mem_len, '\0');
+        if (nvs_get_str(handle, "mem", mem_buf.data(), &mem_len) == ESP_OK) {
+            if (!mem_buf.empty() && mem_buf.back() == '\0') {
+                mem_buf.pop_back();
+            }
+            size_t loaded_count = 0;
+            {
+                const std::lock_guard<std::mutex> lock(memories_mutex_);
+                memories_.deserialize(mem_buf);
+                loaded_count = memories_.count();
+            }
+            if (loaded_count > 0) {
+                ESP_LOGI(TAG, "Loaded saved memories (%u)", static_cast<unsigned>(loaded_count));
+            }
+        }
+    }
     nvs_close(handle);
 }
 
@@ -1131,6 +1208,40 @@ void RealTimeAgent::save_idle_sleep_nvs(uint32_t seconds)
         nvs_commit(handle);
         nvs_close(handle);
     }
+}
+
+void RealTimeAgent::save_pitch_nvs(int percent)
+{
+    nvs_handle_t handle = 0;
+    if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+        nvs_set_i32(handle, "pitch", static_cast<int32_t>(percent));
+        nvs_commit(handle);
+        nvs_close(handle);
+    }
+}
+
+void RealTimeAgent::save_memories_nvs()
+{
+    std::string serialized;
+    {
+        const std::lock_guard<std::mutex> lock(memories_mutex_);
+        serialized = memories_.serialize();
+    }
+    nvs_handle_t handle = 0;
+    if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+        nvs_set_str(handle, "mem", serialized.c_str());
+        nvs_commit(handle);
+        nvs_close(handle);
+    }
+}
+
+void RealTimeAgent::play_chime(const std::vector<uint8_t> &pcm)
+{
+    if (pcm.empty() || !is_active_.load()) {
+        return;
+    }
+    chime_bytes_remaining_.fetch_add(pcm.size());
+    play_later(pcm.data(), pcm.size());
 }
 
 void RealTimeAgent::sync_timer_face(uint64_t now_ms)
@@ -1212,6 +1323,10 @@ bool RealTimeAgent::send_session_update()
     if (FacePlayer::get_instance().is_available()) {
         instructions += FACE_INSTRUCTIONS;
     }
+    {
+        const std::lock_guard<std::mutex> lock(memories_mutex_);
+        instructions += memories_.format_for_prompt();
+    }
     cJSON_AddItemToObject(session, "tools", cJSON_Parse(ASSISTANT_TOOLS));
     cJSON_AddStringToObject(session, "instructions", instructions.c_str());
 
@@ -1237,10 +1352,11 @@ bool RealTimeAgent::send_session_update()
     cJSON_AddNumberToObject(output_format, "rate", 24000);
     cJSON_AddItemToObject(output, "format", output_format);
     cJSON_AddStringToObject(output, "voice", voice);
-    if (VOICE_PITCH_PERCENT > 100) {
+    const int pitch_pct = voice_pitch_percent_.load();
+    if (pitch_pct > 100) {
         // Raising the pitch makes the speech faster, so ask for slower speech. The result is a little lively.
         static constexpr int LIVELY_PERCENT = 106;
-        cJSON_AddNumberToObject(output, "speed", (LIVELY_PERCENT * 100 / VOICE_PITCH_PERCENT) / 100.0);
+        cJSON_AddNumberToObject(output, "speed", (LIVELY_PERCENT * 100 / pitch_pct) / 100.0);
     }
     cJSON_AddItemToObject(audio, "output", output);
 
@@ -1286,7 +1402,25 @@ bool RealTimeAgent::send_control(const char *json)
 
 void RealTimeAgent::notice(Movement movement)
 {
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
     if (is_sleeping_.load()) {
+        if (movement == Movement::PickedUp || movement == Movement::Shaken) {
+            ESP_LOGI(TAG, "Waking up on motion: %s", name_of(movement));
+            request_wakeup();
+        }
+        return;
+    }
+    if (movement == Movement::Rocked) {
+        if (last_rock_ms_ == 0 || now_ms > last_rock_ms_ + 3500ULL) {
+            rock_start_ms_ = now_ms;
+        }
+        last_rock_ms_ = now_ms;
+        if (!is_speaking_.load() && now_ms >= rock_start_ms_ + 13000ULL) {
+            ESP_LOGI(TAG, "Rocked gently to sleep");
+            rock_start_ms_ = 0;
+            last_rock_ms_ = 0;
+            request_idle_sleep();
+        }
         return;
     }
     const char *what = nullptr;
@@ -1299,8 +1433,9 @@ void RealTimeAgent::notice(Movement movement)
     case Movement::Landed: what = "let you fall"; break;
     default: return;
     }
+    rock_start_ms_ = 0;
+    last_rock_ms_ = 0;
     note_activity();
-    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
     if (!session_configured_.load() || (noticed_ms_ != 0 && now_ms < noticed_ms_ + (movement == noticed_ ? 30000 : 3000))) {
         return;
     }
@@ -1464,6 +1599,57 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
             ? "Auto-sleep disabled and saved."
             : ("Auto-sleep timeout set to " + device_tools::format_duration_sec(static_cast<uint32_t>(clamped)) + " and saved.");
         ESP_LOGI(TAG, "Tool set_sleep_timeout: %s", out.c_str());
+    } else if (strcmp(name, "set_voice_pitch") == 0) {
+        const cJSON *pct_item = cJSON_GetObjectItemCaseSensitive(args, "percent");
+        const int raw = cJSON_IsNumber(pct_item) ? pct_item->valueint : DEFAULT_VOICE_PITCH_PERCENT;
+        const int clamped = device_tools::clamp_voice_pitch(raw);
+        voice_pitch_percent_.store(clamped);
+        {
+            const std::lock_guard<std::mutex> lock(speech_mutex_);
+            voice_pitch_.set_percent(clamped);
+        }
+        save_pitch_nvs(clamped);
+        send_session_update();
+        out = "Voice pitch set to " + std::to_string(clamped) + "% and saved.";
+        ESP_LOGI(TAG, "Tool set_voice_pitch: %d%%", clamped);
+    } else if (strcmp(name, "remember_fact") == 0) {
+        const char *fact = cjson_str_or_empty(args, "fact");
+        bool ok = false;
+        {
+            const std::lock_guard<std::mutex> lock(memories_mutex_);
+            ok = memories_.remember(fact ? fact : "", out);
+        }
+        if (ok) {
+            save_memories_nvs();
+            send_session_update();
+            if (!is_speaking_.load()) {
+                play_chime(sound_chime::confirm_chime(voice_pitch_percent_.load()));
+            }
+        }
+        ESP_LOGI(TAG, "Tool remember_fact: %s", out.c_str());
+    } else if (strcmp(name, "forget_fact") == 0) {
+        const char *query = cjson_str_or_empty(args, "query");
+        int removed = 0;
+        {
+            const std::lock_guard<std::mutex> lock(memories_mutex_);
+            removed = memories_.forget(query ? query : "");
+        }
+        if (removed > 0) {
+            save_memories_nvs();
+            send_session_update();
+        }
+        out = removed > 0
+            ? ("Forgot " + std::to_string(removed) + (removed == 1 ? " memory." : " memories."))
+            : "No matching memories found.";
+        ESP_LOGI(TAG, "Tool forget_fact: %s", out.c_str());
+    } else if (strcmp(name, "list_memories") == 0) {
+        std::string listed;
+        {
+            const std::lock_guard<std::mutex> lock(memories_mutex_);
+            listed = memories_.list();
+        }
+        out = "Saved memories: " + listed + ".";
+        ESP_LOGI(TAG, "Tool list_memories: %s", out.c_str());
     } else if (strcmp(name, "get_device_status") == 0) {
         int vol = -1;
         int bri = -1;
@@ -1673,16 +1859,31 @@ void RealTimeAgent::play_task(void *arg)
     auto *self = static_cast<RealTimeAgent *>(arg);
     static constexpr size_t PIECE_BYTES = 1920;  // 40 ms
     std::vector<uint8_t> piece(PIECE_BYTES);
+    float duck_gain = 1.0F;
     while (true) {
         size_t size = 0;
         {
             const std::lock_guard<std::mutex> lock(self->speech_mutex_);
             size = self->speech_->take(piece.data(), piece.size(), static_cast<uint64_t>(esp_timer_get_time() / 1000));
             if (size > 0) {
+                const size_t raw_size = size;
+                bool is_chime = false;
+                const size_t chime_rem = self->chime_bytes_remaining_.load();
+                if (chime_rem > 0) {
+                    is_chime = true;
+                    const size_t dec = std::min(chime_rem, raw_size);
+                    self->chime_bytes_remaining_.fetch_sub(dec);
+                }
                 size = self->voice_pitch_.raise(piece.data(), size);
-                FacePlayer::get_instance().voice(piece.data(), size);
+                if (!is_chime) {
+                    FacePlayer::get_instance().voice(piece.data(), size);
+                }
                 BargeInGate::limit_playback_for_aec(piece.data(), size);
+                const float target_duck = self->barge_in_duck_.load() ? 0.18F : 1.0F;
+                duck_gain = BargeInGate::duck_playback_smooth(piece.data(), size, duck_gain, target_duck);
                 self->update_speaker_level(piece.data(), size);
+            } else if (!self->barge_in_duck_.load()) {
+                duck_gain = 1.0F;
             }
         }
         if (size > 0) {
@@ -1841,6 +2042,8 @@ void RealTimeAgent::update_speaker_level(const uint8_t *data, size_t size)
 
 void RealTimeAgent::drop_speech()
 {
+    chime_bytes_remaining_.store(0);
+    barge_in_duck_.store(false);
     const std::lock_guard<std::mutex> lock(speech_mutex_);
     if (speech_) {
         speech_->clear();
@@ -1946,11 +2149,15 @@ bool RealTimeAgent::on_encoder_data_ready(const uint8_t *data, size_t data_size)
     );
     measure_microphone(data, data_size, is_talking, gate.rms);
     if (gate.decision == BargeInGate::Decision::BargeInTriggered) {
-        ESP_LOGI(TAG, "Barge-in confirmed: rms=%d thresh=%d spk=%d zcr=%.2f subs=%d hpf=%.2f vad=%d",
+        barge_in_duck_.store(true);
+        ESP_LOGI(TAG, "Barge-in confirmed (ducking playback): rms=%d thresh=%d spk=%d zcr=%.2f subs=%d hpf=%.2f vad=%d",
                  static_cast<int>(gate.rms), static_cast<int>(gate.threshold),
                  static_cast<int>(gate.peak_speaker_rms),
                  gate.zcr, gate.active_subframes, gate.hpf_ratio, afe_vad_active_.load() ? 1 : 0);
-    } else if (gate.decision == BargeInGate::Decision::Suppressed &&
+    } else if (!barge_in_gate_.is_barge_in_open()) {
+        barge_in_duck_.store(false);
+    }
+    if (gate.decision == BargeInGate::Decision::Suppressed &&
                gate.rms >= 600.0F && now_ms >= last_suppress_log_ms_ + 1000) {
         last_suppress_log_ms_ = now_ms;
         ESP_LOGI(TAG, "Ignored playback noise: rms=%d thresh=%d spk=%d zcr=%.2f subs=%d hpf=%.2f cf=%d vad=%d",
@@ -1998,6 +2205,8 @@ bool RealTimeAgent::on_websocket_event(int32_t event_id, void *event_data)
         session_configured_.store(false);
         is_user_speaking_.store(false);
         playback_cancelled_.store(true);
+        barge_in_duck_.store(false);
+        FacePlayer::get_instance().set_connecting(true);
         speech_reminder_.person_spoke();
         pending_tool_outputs_.clear();
         ws_rx_accumulator_.reset();
@@ -2081,7 +2290,8 @@ void RealTimeAgent::handle_sound(const sound_message::Sound &sound)
 
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
         // A higher pitch makes the speech shorter.
-        const auto outcome = playback_watchdog_.on_audio_delta(*size * 100 / VOICE_PITCH_PERCENT, now_ms, sound.response_id);
+        const int pitch_pct = voice_pitch_percent_.load();
+        const auto outcome = playback_watchdog_.on_audio_delta(*size * 100 / pitch_pct, now_ms, sound.response_id);
         if (outcome.started_speaking) {
             ESP_LOGI(TAG, "First audio delta received (gen=%llu), setting speaking=true",
                      (unsigned long long)outcome.generation);
@@ -2135,6 +2345,7 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
     if (type_sv == "session.created" || type_sv == "session.updated") {
         ESP_LOGI(TAG, "Session event: %s", type->valuestring);
         if (type_sv == "session.updated") {
+            FacePlayer::get_instance().set_connecting(false);
             note_activity();
         }
     }
@@ -2178,6 +2389,7 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
         forget_unheard_speech();
         drop_speech();
         playback_cancelled_.store(true);
+        barge_in_duck_.store(false);
         FacePlayer::get_instance().quiet();
         FacePlayer::get_instance().person_talks(true);
         if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {

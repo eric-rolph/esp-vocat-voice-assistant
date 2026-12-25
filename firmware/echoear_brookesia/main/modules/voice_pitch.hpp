@@ -10,7 +10,17 @@
 
 class VoicePitch {
 public:
-    explicit VoicePitch(int percent): step_(static_cast<float>(std::clamp(percent, 100, 200)) / 100.0F) {}
+    explicit VoicePitch(int percent):
+        percent_(std::clamp(percent, 100, 200)),
+        step_(static_cast<float>(percent_) / 100.0F) {}
+
+    void set_percent(int percent)
+    {
+        percent_ = std::clamp(percent, 100, 200);
+        step_ = static_cast<float>(percent_) / 100.0F;
+    }
+
+    int percent() const { return percent_; }
 
     // Changes 16-bit little-endian sound in place and returns its new size in bytes, which is never
     // larger. Pieces of one answer join without a click.
@@ -45,6 +55,7 @@ public:
     }
 
 private:
+    int percent_ = 100;
     float step_;
     float a_ = 0;
     float b_ = 0;

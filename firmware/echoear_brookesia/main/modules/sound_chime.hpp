@@ -93,4 +93,23 @@ inline std::vector<uint8_t> timer_chime(int pitch_percent = 100)
     return render_notes_pcm24k(NOTES, 3, pitch_percent);
 }
 
+// Crisp ~70 ms warm marimba pip (E6) played when confirming a saved memory or preference.
+inline std::vector<uint8_t> confirm_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {1318.5F, 70U, 0.20F},  // E6
+    };
+    return render_notes_pcm24k(NOTES, 1, pitch_percent);
+}
+
+// Soft ~120 ms affectionate two-note chirp (G5 -> B5) played when gently petting Mango.
+inline std::vector<uint8_t> pet_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {784.0F, 55U, 0.15F},  // G5
+        {987.8F, 65U, 0.17F},  // B5
+    };
+    return render_notes_pcm24k(NOTES, 2, pitch_percent);
+}
+
 } // namespace esp_brookesia::agent::sound_chime

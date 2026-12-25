@@ -22,6 +22,8 @@ using WifiHelper = service::helper::Wifi;
 
 constexpr uint32_t WIFI_DO_SOFTAP_PROVISION_START_TIMEOUT_MS = 1000;
 constexpr uint32_t WIFI_DO_SOFTAP_PROVISION_STOP_TIMEOUT_MS = 1000;
+constexpr int WIFI_STA_MAX_RETRIES = 3;
+constexpr uint32_t WIFI_STA_RETRY_DELAY_MS = 2000;
 
 static bool get_wifi_softap_params(WifiHelper::SoftApParams &softap_params);
 
@@ -86,14 +88,35 @@ void WifiProvisioning::start_sta_connect_flow()
         start_softap_provision_flow();
     };
 
-    auto on_sta_general_event = [this, post_reset_active_conn, post_reset_and_softap](
+    auto retries = std::make_shared<int>(0);
+    auto on_sta_general_event = [this, post_reset_active_conn, post_reset_and_softap, retries](
     const std::string &, const std::string & event, bool) {
         if (event == BROOKESIA_DESCRIBE_TO_STR(WifiHelper::GeneralEvent::Connected)) {
             BROOKESIA_LOGI("WiFi connected");
+            *retries = 0;
             config_.task_scheduler->post(post_reset_active_conn);
         } else if (event == BROOKESIA_DESCRIBE_TO_STR(WifiHelper::GeneralEvent::Disconnected)) {
-            BROOKESIA_LOGW("WiFi disconnected, switching to SoftAP provisioning");
-            config_.task_scheduler->post(post_reset_and_softap);
+            if (*retries < WIFI_STA_MAX_RETRIES) {
+                (*retries)++;
+                BROOKESIA_LOGW("WiFi disconnected, retrying STA connect (%1%/%2%) in %3% ms",
+                               *retries, WIFI_STA_MAX_RETRIES, WIFI_STA_RETRY_DELAY_MS);
+                config_.task_scheduler->post_delayed([retries]() {
+                    if (*retries == 0) {
+                        return;
+                    }
+                    auto ret = WifiHelper::call_function_sync(
+                                   WifiHelper::FunctionId::TriggerGeneralAction,
+                                   BROOKESIA_DESCRIBE_TO_STR(WifiHelper::GeneralAction::Connect)
+                               );
+                    if (!ret) {
+                        BROOKESIA_LOGW("WiFi retry connect failed: %1%", ret.error());
+                    }
+                }, WIFI_STA_RETRY_DELAY_MS);
+            } else {
+                BROOKESIA_LOGW("WiFi disconnected after %1% retries, switching to SoftAP provisioning",
+                               WIFI_STA_MAX_RETRIES);
+                config_.task_scheduler->post(post_reset_and_softap);
+            }
         }
     };
 

@@ -74,6 +74,11 @@ inline int clamp_idle_sleep_seconds(int seconds)
     return std::clamp(seconds, 15, 3600);
 }
 
+inline int clamp_voice_pitch(int percent)
+{
+    return std::clamp(percent, 100, 140);
+}
+
 inline bool parse_timezone(std::string_view input, std::string &posix_tz, std::string &label)
 {
     while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) {
@@ -377,6 +382,148 @@ private:
     };
 
     std::array<Slot, MAX_TIMERS> slots_{};
+};
+
+// Bounded persistent memory of short user facts (saved in NVS as newline-separated text).
+class MemoryStore {
+public:
+    static constexpr size_t MAX_MEMORIES = 8;
+    static constexpr size_t MAX_FACT_LEN = 96;
+
+    bool remember(std::string_view fact, std::string &out_msg)
+    {
+        std::string clean = sanitize(fact);
+        if (clean.empty()) {
+            out_msg = "Nothing to remember.";
+            return false;
+        }
+        // Update matching entry in place (case-insensitive exact match).
+        for (auto &entry : facts_) {
+            if (detail::iequals(entry, clean)) {
+                entry = clean;
+                out_msg = "I already remembered: \"" + clean + "\".";
+                return true;
+            }
+        }
+        if (facts_.size() >= MAX_MEMORIES) {
+            facts_.erase(facts_.begin());
+        }
+        facts_.push_back(clean);
+        out_msg = "Remembered: \"" + clean + "\".";
+        return true;
+    }
+
+    int forget(std::string_view query)
+    {
+        std::string clean = sanitize(query);
+        if (clean.empty() || detail::iequals(clean, "all")) {
+            const int n = static_cast<int>(facts_.size());
+            facts_.clear();
+            return n;
+        }
+        int removed = 0;
+        for (auto it = facts_.begin(); it != facts_.end();) {
+            if (detail::icontains(*it, clean)) {
+                it = facts_.erase(it);
+                removed++;
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    }
+
+    std::string list() const
+    {
+        if (facts_.empty()) {
+            return "none";
+        }
+        std::string out;
+        for (size_t i = 0; i < facts_.size(); ++i) {
+            if (i > 0) {
+                out += "; ";
+            }
+            out += facts_[i];
+        }
+        return out;
+    }
+
+    std::string format_for_prompt() const
+    {
+        if (facts_.empty()) {
+            return {};
+        }
+        std::string out = " Things you remember about the person:";
+        for (size_t i = 0; i < facts_.size(); ++i) {
+            out += (i == 0) ? " - " : "; - ";
+            out += facts_[i];
+        }
+        out += '.';
+        return out;
+    }
+
+    std::string serialize() const
+    {
+        std::string out;
+        for (size_t i = 0; i < facts_.size(); ++i) {
+            if (i > 0) {
+                out += '\n';
+            }
+            out += facts_[i];
+        }
+        return out;
+    }
+
+    void deserialize(std::string_view data)
+    {
+        facts_.clear();
+        size_t pos = 0;
+        while (pos < data.size() && facts_.size() < MAX_MEMORIES) {
+            const size_t nl = data.find('\n', pos);
+            const std::string_view line = (nl == std::string_view::npos)
+                ? data.substr(pos)
+                : data.substr(pos, nl - pos);
+            const std::string clean = sanitize(line);
+            if (!clean.empty()) {
+                facts_.push_back(clean);
+            }
+            if (nl == std::string_view::npos) {
+                break;
+            }
+            pos = nl + 1;
+        }
+    }
+
+    size_t count() const { return facts_.size(); }
+
+private:
+    static std::string sanitize(std::string_view raw)
+    {
+        std::string out;
+        out.reserve(std::min(raw.size(), MAX_FACT_LEN));
+        for (char ch : raw) {
+            if (ch == '\r' || ch == '\n') {
+                out += ' ';
+                continue;
+            }
+            if (static_cast<unsigned char>(ch) < 0x20) {
+                continue;
+            }
+            out += ch;
+            if (out.size() >= MAX_FACT_LEN) {
+                break;
+            }
+        }
+        while (!out.empty() && std::isspace(static_cast<unsigned char>(out.front()))) {
+            out.erase(out.begin());
+        }
+        while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back()))) {
+            out.pop_back();
+        }
+        return out;
+    }
+
+    std::vector<std::string> facts_;
 };
 
 } // namespace esp_brookesia::agent::device_tools

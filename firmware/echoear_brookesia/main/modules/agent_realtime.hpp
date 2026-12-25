@@ -87,6 +87,9 @@ private:
     void save_coat_nvs(int coat);
     void save_timezone_nvs(const std::string &posix_tz, const std::string &label);
     void save_idle_sleep_nvs(uint32_t seconds);
+    void save_pitch_nvs(int percent);
+    void save_memories_nvs();
+    void play_chime(const std::vector<uint8_t> &pcm);
     void sync_timer_face(uint64_t now_ms);
     std::string format_current_time() const;
     void free_psram_buffers();
@@ -129,6 +132,8 @@ private:
     std::atomic<bool> afe_vad_seen_{false};
     std::atomic<bool> afe_vad_active_{false};
     std::atomic<bool> playback_cancelled_{false};
+    std::atomic<bool> barge_in_duck_{false};
+    std::atomic<size_t> chime_bytes_remaining_{0};
     std::atomic<float> speaker_rms_{0.0F};
     std::atomic<uint64_t> last_speaker_ms_{0};
     service::EventRegistry::SignalConnection afe_vad_connection_;
@@ -153,6 +158,8 @@ private:
 
     uint64_t noticed_ms_ = 0;
     Movement noticed_ = Movement::None;
+    uint64_t rock_start_ms_ = 0;
+    uint64_t last_rock_ms_ = 0;
     uint64_t last_touch_notice_ms_ = 0;
     bool last_touch_was_poke_ = false;
     SpeechReminder speech_reminder_;
@@ -165,16 +172,19 @@ private:
     device_tools::CountdownTimerQueue timers_;
     std::mutex timers_mutex_;
     std::vector<device_tools::CountdownTimerQueue::ExpiredTimer> pending_expired_timers_;
+    device_tools::MemoryStore memories_;
+    std::mutex memories_mutex_;
 
     SemaphoreHandle_t ws_send_mutex_ = nullptr;
     SemaphoreHandle_t playback_mutex_ = nullptr;
     PlaybackWatchdog playback_watchdog_;
 #if CONFIG_EXAMPLE_KITTEN_VOICE
-    static constexpr int VOICE_PITCH_PERCENT = CONFIG_EXAMPLE_KITTEN_VOICE_PITCH;
+    static constexpr int DEFAULT_VOICE_PITCH_PERCENT = CONFIG_EXAMPLE_KITTEN_VOICE_PITCH;
 #else
-    static constexpr int VOICE_PITCH_PERCENT = 100;
+    static constexpr int DEFAULT_VOICE_PITCH_PERCENT = 100;
 #endif
-    VoicePitch voice_pitch_{VOICE_PITCH_PERCENT};
+    std::atomic<int> voice_pitch_percent_{DEFAULT_VOICE_PITCH_PERCENT};
+    VoicePitch voice_pitch_{DEFAULT_VOICE_PITCH_PERCENT};
 
     // Reusable buffers allocated in PSRAM to avoid fragmentation
     uint8_t *decode_buf_ = nullptr;    // For Base64 decoding incoming audio
