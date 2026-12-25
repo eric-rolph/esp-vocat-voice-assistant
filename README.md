@@ -121,7 +121,8 @@ The board draws the face live from shapes, so there are no video clips to store.
 - **It talks.** Loud sounds open the mouth wide, "oo" makes it round and "ee" makes it wide. It closes between words.
 - **It has feelings.** The assistant picks one of 21 for each answer, by calling a function named `show_feeling`.
 - **It listens.** A ring around the screen moves with your voice. Then it looks up and thinks until the answer starts.
-- **It feels touch.** Stroke it, poke it, or let its eyes follow your finger. If you leave it alone, it falls asleep.
+- **It feels touch.** Stroke it, poke it, or let its eyes follow your finger. Tap the screen to wake it from sleep, and it can react to pets and pokes in conversation. If you leave it alone, it dims down like a nightlight and falls asleep.
+- **It controls itself by voice.** Ask it to change volume, screen brightness or fur colour (`apricot`, `midnight`, `blossom`), set or cancel countdown timers (up to 4, which wake it up when they finish), check device status (and battery when present), or go to sleep after saying goodnight.
 - **It feels movement.** The board's motion sensor tells it what you do, and it reacts to each movement in its own way:
 
 | What you do | What the kitten does |
@@ -163,7 +164,7 @@ By default the microphone stays on while it talks, so you can interrupt it. With
 | [`firmware/echoear_proxy/`](firmware/echoear_proxy/) | Legacy ESP-IDF client. It also needs a relay server |
 | `firmware/src/` | Early push-to-talk code for the M5Stack Atom Echo |
 | [`server-micropython/`](server-micropython/) | Placeholder for the relay server. Its `app.py` is empty |
-| `tests/` | C++ tests for audio Base64, the Realtime message handling, the voice pitch, the barge-in gate, the movements and the face |
+| `tests/` | C++ tests for audio Base64, the Realtime message handling, device tools and timers, the voice pitch, the barge-in gate, the movements and the face |
 | `tools/pdm_diagnostics/` | PDM microphone test scripts |
 
 ## License

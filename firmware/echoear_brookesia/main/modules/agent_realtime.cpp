@@ -3,6 +3,7 @@
 #include "face/face_player.hpp"
 #include "brookesia/agent_helper/manager.hpp"
 #include "brookesia/hal_interface.hpp"
+#include "brookesia/service_helper.hpp"
 #include "esp_log.h"
 #include "brookesia/lib_utils/task_scheduler.hpp"
 #include "cJSON.h"
@@ -76,9 +77,10 @@ constexpr bool is_hardware_aec_active() {
 constexpr const char *FACE_INSTRUCTIONS =
     " You have a kitten's face on a small round screen. Start every answer by calling show_feeling once with the "
     "feeling that fits what you are about to say, and give your spoken answer in the same response. "
-    "Never mention the function or read the feeling out."
-    " Notes in [square brackets] tell you how somebody moves you. Mention one playfully when it fits, "
-    "but never read it out.";
+    "Never mention the function or read the feeling out. You can also control your own volume, screen brightness, "
+    "fur color (apricot, midnight, or blossom), countdown timers, sleep mode, and check device status using your tools. "
+    "Notes in [square brackets] tell you about touches, movements, or finished timers—react playfully when it fits, "
+    "without reading the brackets out.";
 
 #if CONFIG_EXAMPLE_KITTEN_VOICE
 constexpr const char *KITTEN_INSTRUCTIONS =
@@ -87,23 +89,103 @@ constexpr const char *KITTEN_INSTRUCTIONS =
     "helpful answer before the play.";
 #endif
 
-constexpr const char *FACE_TOOLS = R"([{
+constexpr const char *ASSISTANT_TOOLS = R"([
+  {
     "type": "function",
     "name": "show_feeling",
     "description": "Shows a feeling on your face while you speak.",
     "parameters": {
-        "type": "object",
-        "properties": {
-            "feeling": {
-                "type": "string",
-                "enum": ["neutral", "happy", "giggling", "loving", "shy", "excited", "proud", "smug", "winking", "silly",
-                         "yummy", "surprised", "curious", "thinking", "confused", "dizzy", "sleepy", "sad", "crying",
-                         "worried", "grumpy"]
-            }
-        },
-        "required": ["feeling"]
+      "type": "object",
+      "properties": {
+        "feeling": {
+          "type": "string",
+          "enum": ["neutral", "happy", "giggling", "loving", "shy", "excited", "proud", "smug", "winking", "silly",
+                   "yummy", "surprised", "curious", "thinking", "confused", "dizzy", "sleepy", "sad", "crying",
+                   "worried", "grumpy"]
+        }
+      },
+      "required": ["feeling"]
     }
-}])";
+  },
+  {
+    "type": "function",
+    "name": "set_volume",
+    "description": "Sets speaker volume (0-100) or adjusts it by delta.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "level": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "delta": { "type": "integer", "minimum": -100, "maximum": 100 }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "set_brightness",
+    "description": "Sets screen brightness (0-100) or adjusts it by delta.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "level": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "delta": { "type": "integer", "minimum": -100, "maximum": 100 }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "set_coat",
+    "description": "Changes the kitten's fur color on the screen.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "coat": { "type": "string", "enum": ["apricot", "midnight", "blossom"] }
+      },
+      "required": ["coat"]
+    }
+  },
+  {
+    "type": "function",
+    "name": "set_timer",
+    "description": "Starts a countdown timer (1-86400 seconds) that wakes you and announces when done.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+        "label": { "type": "string" }
+      },
+      "required": ["seconds"]
+    }
+  },
+  {
+    "type": "function",
+    "name": "cancel_timer",
+    "description": "Cancels a running timer by label, or cancels all timers if label is omitted.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "label": { "type": "string" }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "go_to_sleep",
+    "description": "Goes to sleep right after saying a brief goodnight. Say 'Hi, ESP' or tap the screen to wake up.",
+    "parameters": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "type": "function",
+    "name": "get_device_status",
+    "description": "Reports current volume, screen brightness, fur color, active timers, uptime, and battery if available.",
+    "parameters": {
+      "type": "object",
+      "properties": {}
+    }
+  }
+])";
 
 const char *cjson_str_or_empty(const cJSON *obj, const char *key) {
     if (!obj || !key) {
@@ -182,6 +264,11 @@ RealTimeAgent::~RealTimeAgent()
         esp_timer_delete(playback_timer_);
         playback_timer_ = nullptr;
     }
+    if (countdown_timer_) {
+        esp_timer_stop(countdown_timer_);
+        esp_timer_delete(countdown_timer_);
+        countdown_timer_ = nullptr;
+    }
     if (ws_client_) {
         esp_websocket_client_stop(ws_client_);
         esp_websocket_client_destroy(ws_client_);
@@ -220,6 +307,14 @@ void RealTimeAgent::playback_timer_callback(void *arg)
     }
 }
 
+void RealTimeAgent::countdown_timer_callback(void *arg)
+{
+    RealTimeAgent *agent = static_cast<RealTimeAgent *>(arg);
+    if (agent) {
+        agent->on_countdown_timer();
+    }
+}
+
 void RealTimeAgent::on_playback_timer()
 {
     if (!is_active_.load()) {
@@ -244,7 +339,11 @@ void RealTimeAgent::on_playback_timer()
             ESP_LOGI(TAG, "Playback timeout, resetting speaking state");
         }
         reset_speaking_state();
-        note_activity();
+        if (sleep_after_reply_.exchange(false)) {
+            request_idle_sleep();
+        } else {
+            note_activity();
+        }
     } else if (outcome.action == PlaybackWatchdog::TimerOutcome::Action::Rearm && playback_timer_) {
         esp_timer_stop(playback_timer_);
         esp_timer_start_once(playback_timer_, ms_to_us_saturating(outcome.delay_ms));
@@ -252,6 +351,81 @@ void RealTimeAgent::on_playback_timer()
 
     if (playback_mutex_) {
         xSemaphoreGive(playback_mutex_);
+    }
+}
+
+void RealTimeAgent::on_countdown_timer()
+{
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    std::vector<device_tools::CountdownTimerQueue::ExpiredTimer> expired;
+    bool still_active = false;
+    {
+        const std::lock_guard<std::mutex> lock(timers_mutex_);
+        expired = timers_.poll_expired(now_ms);
+        still_active = timers_.has_active();
+    }
+    if (!still_active && countdown_timer_) {
+        esp_timer_stop(countdown_timer_);
+    }
+    if (expired.empty()) {
+        return;
+    }
+    auto scheduler = get_task_scheduler();
+    if (!scheduler) {
+        return;
+    }
+    scheduler->post([this, expired = std::move(expired)]() mutable {
+        if (!is_active_.load() || fatal_error_.load()) {
+            return;
+        }
+        if (is_sleeping_.load()) {
+            {
+                const std::lock_guard<std::mutex> lock(timers_mutex_);
+                for (auto &t : expired) {
+                    pending_expired_timers_.push_back(std::move(t));
+                }
+            }
+            request_wakeup();
+            return;
+        }
+        for (const auto &t : expired) {
+            announce_expired_timer(t);
+        }
+    });
+}
+
+void RealTimeAgent::announce_expired_timer(const device_tools::CountdownTimerQueue::ExpiredTimer &expired)
+{
+    const std::string dur = device_tools::format_duration_sec(expired.duration_sec);
+    ESP_LOGI(TAG, "Timer finished: %s (%u s)", expired.label.c_str(), static_cast<unsigned>(expired.duration_sec));
+    FacePlayer::get_instance().feel("excited");
+    note_activity();
+    if (!session_configured_.load()) {
+        return;
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON *item = cJSON_AddObjectToObject(root, "item");
+    cJSON *content = cJSON_AddArrayToObject(item, "content");
+    cJSON *text_obj = cJSON_CreateObject();
+    if (root && item && content && text_obj) {
+        const std::string note = "[Timer finished: \"" + expired.label + "\" (" + dur +
+                                 "). Enthusiastically tell the person their timer is done!]";
+        cJSON_AddStringToObject(root, "type", "conversation.item.create");
+        cJSON_AddStringToObject(item, "type", "message");
+        cJSON_AddStringToObject(item, "role", "system");
+        cJSON_AddStringToObject(text_obj, "type", "input_text");
+        cJSON_AddStringToObject(text_obj, "text", note.c_str());
+        cJSON_AddItemToArray(content, text_obj);
+        char *json = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (json) {
+            send_control(json);
+            cJSON_free(json);
+        }
+        send_control("{\"type\":\"response.create\"}");
+    } else {
+        cJSON_Delete(text_obj);
+        cJSON_Delete(root);
     }
 }
 
@@ -473,6 +647,23 @@ bool RealTimeAgent::on_activate()
             playback_timer_ = nullptr;
         }
     }
+    if (!countdown_timer_) {
+        esp_timer_create_args_t ct_args = {
+            .callback = &RealTimeAgent::countdown_timer_callback,
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "countdown_timer",
+            .skip_unhandled_events = true
+        };
+        if (esp_timer_create(&ct_args, &countdown_timer_) != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to create countdown timer");
+            countdown_timer_ = nullptr;
+        }
+    }
+    sleep_after_reply_.store(false);
+    did_dim_for_sleep_.store(false);
+    saved_brightness_.store(-1);
+    pending_tool_outputs_.clear();
 
     is_active_.store(true);
     trigger_general_event(GeneralEvent::Activated);
@@ -515,9 +706,20 @@ void RealTimeAgent::on_shutdown()
     is_active_.store(false);
     is_speaking_.store(false);
     is_user_speaking_.store(false);
+    sleep_after_reply_.store(false);
+    pending_tool_outputs_.clear();
+    restore_brightness_on_wake();
     {
         const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
         idle_sleep_timer_.disarm();
+    }
+    if (countdown_timer_) {
+        esp_timer_stop(countdown_timer_);
+    }
+    {
+        const std::lock_guard<std::mutex> lock(timers_mutex_);
+        timers_.cancel("");
+        pending_expired_timers_.clear();
     }
 
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
@@ -564,6 +766,7 @@ bool RealTimeAgent::on_sleep()
     ESP_LOGI(TAG, "Sleeping RealTimeAgent...");
     is_sleeping_.store(true);
     is_user_speaking_.store(false);
+    sleep_after_reply_.store(false);
     {
         const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
         idle_sleep_timer_.disarm();
@@ -587,6 +790,7 @@ bool RealTimeAgent::on_sleep()
         }
         is_speaking_.store(false);
     }
+    dim_for_sleep();
     trigger_general_event(GeneralEvent::Slept);
     return true;
 }
@@ -596,13 +800,31 @@ bool RealTimeAgent::on_wakeup()
     ESP_LOGI(TAG, "Waking up RealTimeAgent...");
     is_sleeping_.store(false);
     is_user_speaking_.store(false);
+    sleep_after_reply_.store(false);
     barge_in_gate_.on_playback_stopped();
     {
         const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
         idle_sleep_timer_.arm(static_cast<uint64_t>(esp_timer_get_time() / 1000));
     }
+    restore_brightness_on_wake();
     set_listening(true);
     trigger_general_event(GeneralEvent::Awake);
+
+    std::vector<device_tools::CountdownTimerQueue::ExpiredTimer> due;
+    {
+        const std::lock_guard<std::mutex> lock(timers_mutex_);
+        due.swap(pending_expired_timers_);
+    }
+    if (!due.empty()) {
+        auto scheduler = get_task_scheduler();
+        if (scheduler) {
+            scheduler->post([this, due = std::move(due)]() {
+                for (const auto &t : due) {
+                    announce_expired_timer(t);
+                }
+            });
+        }
+    }
     return true;
 }
 
@@ -610,6 +832,36 @@ void RealTimeAgent::note_activity()
 {
     const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
     idle_sleep_timer_.note_activity(static_cast<uint64_t>(esp_timer_get_time() / 1000));
+}
+
+void RealTimeAgent::on_screen_touch()
+{
+    if (is_sleeping_.load()) {
+        ESP_LOGI(TAG, "Screen tapped while asleep; waking up");
+        request_wakeup();
+    } else {
+        note_activity();
+    }
+}
+
+void RealTimeAgent::notice_touch(bool is_poke)
+{
+    if (is_sleeping_.load() || is_speaking_.load() || !session_configured_.load()) {
+        return;
+    }
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    const uint64_t min_gap = (last_touch_was_poke_ == is_poke) ? 20000ULL : 8000ULL;
+    if (last_touch_notice_ms_ != 0 && now_ms < last_touch_notice_ms_ + min_gap) {
+        return;
+    }
+    last_touch_notice_ms_ = now_ms;
+    last_touch_was_poke_ = is_poke;
+    const char *text = is_poke ? "[The person poked your face!]" : "[The person gently petted your head.]";
+    char json[256];
+    snprintf(json, sizeof(json),
+             "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"message\",\"role\":\"system\","
+             "\"content\":[{\"type\":\"input_text\",\"text\":\"%s\"}]}}", text);
+    send_control(json);
 }
 
 void RealTimeAgent::request_idle_sleep()
@@ -630,6 +882,65 @@ void RealTimeAgent::request_idle_sleep()
             }
         });
     }
+}
+
+void RealTimeAgent::request_wakeup()
+{
+    auto scheduler = get_task_scheduler();
+    if (scheduler) {
+        scheduler->post([this]() {
+            if (!is_active_.load() || fatal_error_.load() || !is_sleeping_.load()) {
+                return;
+            }
+            if (helper::Manager::is_running()) {
+                helper::Manager::call_function_async(
+                    helper::Manager::FunctionId::TriggerGeneralAction,
+                    BROOKESIA_DESCRIBE_TO_STR(GeneralAction::WakeUp)
+                );
+            }
+        });
+    }
+}
+
+void RealTimeAgent::dim_for_sleep()
+{
+    using DeviceHelper = service::helper::Device;
+    if (!DeviceHelper::is_available()) {
+        return;
+    }
+    DeviceHelper::call_function_async(
+        DeviceHelper::FunctionId::GetDisplayBacklightBrightness,
+        [this](service::FunctionResult &&result) {
+            if (!result.success || !is_sleeping_.load()) {
+                return;
+            }
+            const int cur = static_cast<int>(result.get_data<double>());
+            saved_brightness_.store(cur);
+            if (cur > 15) {
+                did_dim_for_sleep_.store(true);
+                DeviceHelper::call_function_async(
+                    DeviceHelper::FunctionId::SetDisplayBacklightBrightness, 15
+                );
+                ESP_LOGI(TAG, "Dimmed screen for sleep: %d -> 15", cur);
+            }
+        }
+    );
+}
+
+void RealTimeAgent::restore_brightness_on_wake()
+{
+    using DeviceHelper = service::helper::Device;
+    if (!did_dim_for_sleep_.exchange(false)) {
+        return;
+    }
+    const int saved = saved_brightness_.load();
+    if (saved <= 0 || !DeviceHelper::is_available()) {
+        return;
+    }
+    DeviceHelper::call_function_async(
+        DeviceHelper::FunctionId::SetDisplayBacklightBrightness, saved
+    );
+    ESP_LOGI(TAG, "Restored screen brightness on wake: %d", saved);
 }
 
 bool RealTimeAgent::send_session_update()
@@ -676,8 +987,8 @@ bool RealTimeAgent::send_session_update()
 #endif
     if (FacePlayer::get_instance().is_available()) {
         instructions += FACE_INSTRUCTIONS;
-        cJSON_AddItemToObject(session, "tools", cJSON_Parse(FACE_TOOLS));
     }
+    cJSON_AddItemToObject(session, "tools", cJSON_Parse(ASSISTANT_TOOLS));
     cJSON_AddStringToObject(session, "instructions", instructions.c_str());
 
     // audio.input
@@ -693,7 +1004,7 @@ bool RealTimeAgent::send_session_update()
     cJSON_AddStringToObject(turn_detection, "type", "server_vad");
     cJSON_AddNumberToObject(turn_detection, "threshold", 0.65);
     cJSON_AddNumberToObject(turn_detection, "prefix_padding_ms", 300);
-    cJSON_AddNumberToObject(turn_detection, "silence_duration_ms", 700);
+    cJSON_AddNumberToObject(turn_detection, "silence_duration_ms", 500);
     cJSON_AddItemToObject(input, "turn_detection", turn_detection);
     cJSON_AddItemToObject(audio, "input", input);
 
@@ -778,22 +1089,168 @@ void RealTimeAgent::notice(Movement movement)
     send_control(json);
 }
 
-// The assistant chose a feeling for its face.
-void RealTimeAgent::show_feeling(const cJSON *item)
+// Runs a function call requested by the model and returns a concise result string for the tool output.
+std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_json)
 {
-    if (strcmp(cjson_str_or_empty(item, "type"), "function_call") != 0 ||
-            strcmp(cjson_str_or_empty(item, "name"), "show_feeling") != 0) {
-        return;
+    using DeviceHelper = service::helper::Device;
+    if (!name || !name[0]) {
+        return "Unknown tool call.";
     }
-    cJSON *arguments = cJSON_Parse(cjson_str_or_empty(item, "arguments"));
-    const char *feeling = cjson_str_or_empty(arguments, "feeling");
-    const bool known = FacePlayer::get_instance().feel(feeling);
-    ESP_LOGI(TAG, "Feeling: %s%s", feeling, known ? "" : " (unknown)");
-    cJSON_Delete(arguments);
+    cJSON *args = (args_json && args_json[0]) ? cJSON_Parse(args_json) : nullptr;
+    std::string out;
+
+    if (strcmp(name, "show_feeling") == 0) {
+        const char *feeling = cjson_str_or_empty(args, "feeling");
+        const bool known = FacePlayer::get_instance().feel(feeling);
+        ESP_LOGI(TAG, "Feeling: %s%s", feeling, known ? "" : " (unknown)");
+        out = "Shown. Go on with your spoken answer if you have not given it yet.";
+    } else if (strcmp(name, "set_volume") == 0) {
+        if (!DeviceHelper::is_available()) {
+            out = "Volume control is not available.";
+        } else {
+            int cur = 50;
+            auto got = DeviceHelper::call_function_sync<double>(DeviceHelper::FunctionId::GetAudioPlayerVolume);
+            if (got) {
+                cur = static_cast<int>(got.value());
+            }
+            const cJSON *lvl_item = cJSON_GetObjectItemCaseSensitive(args, "level");
+            const cJSON *dlt_item = cJSON_GetObjectItemCaseSensitive(args, "delta");
+            const bool has_lvl = cJSON_IsNumber(lvl_item);
+            const bool has_dlt = cJSON_IsNumber(dlt_item);
+            const int target = device_tools::compute_percent(
+                cur, has_lvl, has_lvl ? lvl_item->valueint : 0,
+                has_dlt, has_dlt ? dlt_item->valueint : 0, 0, 100
+            );
+            DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetAudioPlayerVolume, target);
+            ESP_LOGI(TAG, "Tool set_volume: %d -> %d", cur, target);
+            out = "Volume set to " + std::to_string(target) + "%.";
+        }
+    } else if (strcmp(name, "set_brightness") == 0) {
+        if (!DeviceHelper::is_available()) {
+            out = "Brightness control is not available.";
+        } else {
+            int cur = 80;
+            auto got = DeviceHelper::call_function_sync<double>(DeviceHelper::FunctionId::GetDisplayBacklightBrightness);
+            if (got) {
+                cur = static_cast<int>(got.value());
+            }
+            const cJSON *lvl_item = cJSON_GetObjectItemCaseSensitive(args, "level");
+            const cJSON *dlt_item = cJSON_GetObjectItemCaseSensitive(args, "delta");
+            const bool has_lvl = cJSON_IsNumber(lvl_item);
+            const bool has_dlt = cJSON_IsNumber(dlt_item);
+            const int target = device_tools::compute_percent(
+                cur, has_lvl, has_lvl ? lvl_item->valueint : 0,
+                has_dlt, has_dlt ? dlt_item->valueint : 0, has_lvl ? 0 : 10, 100
+            );
+            DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetDisplayBacklightBrightness, target);
+            if (!is_sleeping_.load()) {
+                saved_brightness_.store(target);
+            }
+            ESP_LOGI(TAG, "Tool set_brightness: %d -> %d", cur, target);
+            out = "Screen brightness set to " + std::to_string(target) + "%.";
+        }
+    } else if (strcmp(name, "set_coat") == 0) {
+        const char *coat_str = cjson_str_or_empty(args, "coat");
+        const int coat = device_tools::parse_coat_name(coat_str);
+        if (coat < 0) {
+            out = "Unknown fur color. Valid options are apricot, midnight, or blossom.";
+        } else if (!FacePlayer::get_instance().set_coat(coat)) {
+            out = "Live face is not available on this screen.";
+        } else {
+            ESP_LOGI(TAG, "Tool set_coat: %s (%d)", device_tools::coat_name(coat), coat);
+            out = std::string("Fur color changed to ") + device_tools::coat_name(coat) + ".";
+        }
+    } else if (strcmp(name, "set_timer") == 0) {
+        const cJSON *sec_item = cJSON_GetObjectItemCaseSensitive(args, "seconds");
+        const int sec_i = cJSON_IsNumber(sec_item) ? sec_item->valueint : 0;
+        const uint32_t sec = sec_i > 0 ? static_cast<uint32_t>(sec_i) : 0U;
+        const char *label = cjson_str_or_empty(args, "label");
+        const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+        bool ok = false;
+        {
+            const std::lock_guard<std::mutex> lock(timers_mutex_);
+            ok = timers_.add(now_ms, sec, label ? label : "", out);
+        }
+        if (ok && countdown_timer_ && !esp_timer_is_active(countdown_timer_)) {
+            esp_timer_start_periodic(countdown_timer_, 500000ULL);
+        }
+        ESP_LOGI(TAG, "Tool set_timer: %s", out.c_str());
+    } else if (strcmp(name, "cancel_timer") == 0) {
+        const char *label = cjson_str_or_empty(args, "label");
+        int cancelled = 0;
+        bool still_active = false;
+        {
+            const std::lock_guard<std::mutex> lock(timers_mutex_);
+            cancelled = timers_.cancel(label ? label : "");
+            still_active = timers_.has_active();
+        }
+        if (!still_active && countdown_timer_) {
+            esp_timer_stop(countdown_timer_);
+        }
+        out = cancelled > 0
+            ? ("Cancelled " + std::to_string(cancelled) + (cancelled == 1 ? " timer." : " timers."))
+            : "No matching active timers found.";
+        ESP_LOGI(TAG, "Tool cancel_timer: %s", out.c_str());
+    } else if (strcmp(name, "go_to_sleep") == 0) {
+        sleep_after_reply_.store(true);
+        ESP_LOGI(TAG, "Tool go_to_sleep: will sleep after reply finishes");
+        out = "Going to sleep right after you say a brief goodnight.";
+    } else if (strcmp(name, "get_device_status") == 0) {
+        int vol = -1;
+        int bri = -1;
+        std::string batt_str;
+        if (DeviceHelper::is_available()) {
+            if (auto v = DeviceHelper::call_function_sync<double>(DeviceHelper::FunctionId::GetAudioPlayerVolume)) {
+                vol = static_cast<int>(v.value());
+            }
+            if (auto b = DeviceHelper::call_function_sync<double>(DeviceHelper::FunctionId::GetDisplayBacklightBrightness)) {
+                bri = static_cast<int>(b.value());
+            }
+            if (auto bs = DeviceHelper::call_function_sync<boost::json::object>(DeviceHelper::FunctionId::GetPowerBatteryState)) {
+                DeviceHelper::PowerBatteryState state;
+                if (BROOKESIA_DESCRIBE_FROM_JSON(bs.value(), state) && state.is_present && state.percentage.has_value()) {
+                    batt_str = ", battery=" + std::to_string(*state.percentage) + "%";
+                }
+            }
+        }
+        const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+        std::string timers_desc;
+        {
+            const std::lock_guard<std::mutex> lock(timers_mutex_);
+            timers_desc = timers_.describe_active(now_ms);
+        }
+        out = "volume=" + (vol >= 0 ? std::to_string(vol) + "%" : "unknown") +
+              ", brightness=" + (bri >= 0 ? std::to_string(bri) + "%" : "unknown") +
+              ", coat=" + device_tools::coat_name(FacePlayer::get_instance().coat()) +
+              ", timers=" + timers_desc +
+              ", uptime=" + device_tools::format_duration_sec(static_cast<uint32_t>(now_ms / 1000ULL)) +
+              batt_str;
+        ESP_LOGI(TAG, "Tool get_device_status: %s", out.c_str());
+    } else {
+        out = std::string("Unknown tool: ") + name;
+        ESP_LOGW(TAG, "%s", out.c_str());
+    }
+
+    cJSON_Delete(args);
+    return out;
 }
 
-// Every call needs a result. If the assistant only chose a feeling and said nothing, it is asked to go on.
-void RealTimeAgent::finish_feeling_calls(const cJSON *response)
+void RealTimeAgent::handle_tool_item(const cJSON *item)
+{
+    if (strcmp(cjson_str_or_empty(item, "type"), "function_call") != 0) {
+        return;
+    }
+    const char *name = cjson_str_or_empty(item, "name");
+    const char *call_id = cjson_str_or_empty(item, "call_id");
+    const char *args_json = cjson_str_or_empty(item, "arguments");
+    if (!call_id[0]) {
+        return;
+    }
+    pending_tool_outputs_[call_id] = execute_tool_call(name, args_json);
+}
+
+// Every call needs a result. If the assistant only called tools and said nothing, it is asked to go on.
+void RealTimeAgent::finish_tool_calls(const cJSON *response)
 {
     const char *status = cjson_str_or_empty(response, "status");
     if (strcmp(status, "completed") != 0) {
@@ -803,6 +1260,7 @@ void RealTimeAgent::finish_feeling_calls(const cJSON *response)
         return;
     }
     bool has_call = false;
+    bool has_action_call = false;
     bool has_message = false;
     const cJSON *item = nullptr;
     cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(response, "output")) {
@@ -812,12 +1270,25 @@ void RealTimeAgent::finish_feeling_calls(const cJSON *response)
             continue;
         }
         has_call = true;
+        const char *tool_name = cjson_str_or_empty(item, "name");
+        if (strcmp(tool_name, "show_feeling") != 0 && strcmp(tool_name, "go_to_sleep") != 0) {
+            has_action_call = true;
+        }
+        const char *call_id = cjson_str_or_empty(item, "call_id");
+        std::string output;
+        auto it = pending_tool_outputs_.find(call_id);
+        if (it != pending_tool_outputs_.end()) {
+            output = std::move(it->second);
+            pending_tool_outputs_.erase(it);
+        } else {
+            output = execute_tool_call(tool_name, cjson_str_or_empty(item, "arguments"));
+        }
         cJSON *root = cJSON_CreateObject();
         cJSON *result = cJSON_AddObjectToObject(root, "item");
         cJSON_AddStringToObject(root, "type", "conversation.item.create");
         cJSON_AddStringToObject(result, "type", "function_call_output");
-        cJSON_AddStringToObject(result, "call_id", cjson_str_or_empty(item, "call_id"));
-        cJSON_AddStringToObject(result, "output", "Shown. Go on with your spoken answer if you have not given it yet.");
+        cJSON_AddStringToObject(result, "call_id", call_id);
+        cJSON_AddStringToObject(result, "output", output.c_str());
         char *json = cJSON_PrintUnformatted(root);
         cJSON_Delete(root);
         if (json) {
@@ -825,7 +1296,7 @@ void RealTimeAgent::finish_feeling_calls(const cJSON *response)
             cJSON_free(json);
         }
     }
-    if (speech_reminder_.should_ask(has_call, has_message)) {
+    if (speech_reminder_.should_ask(has_call, has_message && !has_action_call)) {
         send_control("{\"type\":\"response.create\"}");
     }
 }
@@ -1199,6 +1670,7 @@ bool RealTimeAgent::on_websocket_event(int32_t event_id, void *event_data)
             break;
         }
         ESP_LOGI(TAG, "WEBSOCKET_EVENT_CONNECTED to OpenAI Realtime API");
+        pending_tool_outputs_.clear();
         ws_rx_accumulator_.reset();
         is_ws_connected_.store(true);
         // Send session configuration immediately after connection
@@ -1214,6 +1686,7 @@ bool RealTimeAgent::on_websocket_event(int32_t event_id, void *event_data)
         is_user_speaking_.store(false);
         playback_cancelled_.store(true);
         speech_reminder_.person_spoke();
+        pending_tool_outputs_.clear();
         ws_rx_accumulator_.reset();
         if (heard_) {
             const std::lock_guard<std::mutex> lock(heard_mutex_);
@@ -1361,11 +1834,11 @@ bool RealTimeAgent::parse_server_message(const char *data, size_t len)
         // Don't immediately stop speaking — let the last audio chunk play out
     }
     else if (type_sv == "response.output_item.done") {
-        show_feeling(cJSON_GetObjectItemCaseSensitive(root, "item"));
+        handle_tool_item(cJSON_GetObjectItemCaseSensitive(root, "item"));
     }
     else if (type_sv == "response.done") {
         note_activity();
-        finish_feeling_calls(cJSON_GetObjectItemCaseSensitive(root, "response"));
+        finish_tool_calls(cJSON_GetObjectItemCaseSensitive(root, "response"));
         const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
         cJSON *resp = cJSON_GetObjectItemCaseSensitive(root, "response");
         const char *response_id = cjson_str_or_empty(resp, "id");

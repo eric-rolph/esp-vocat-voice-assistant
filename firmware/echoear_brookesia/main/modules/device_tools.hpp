@@ -1,0 +1,241 @@
+// Pure C++ helpers for EchoEar voice-controlled device tools (volume, brightness, fur coat,
+// countdown timers). Header-only without hardware dependencies so it is unit-tested under ASan/UBSan.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace esp_brookesia::agent::device_tools {
+
+namespace detail {
+
+inline bool iequals(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool icontains(std::string_view haystack, std::string_view needle)
+{
+    if (needle.empty()) {
+        return true;
+    }
+    if (haystack.size() < needle.size()) {
+        return false;
+    }
+    for (size_t i = 0; i <= haystack.size() - needle.size(); ++i) {
+        if (iequals(haystack.substr(i, needle.size()), needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace detail
+
+inline int compute_percent(
+    int current,
+    bool has_level,
+    int level,
+    bool has_delta,
+    int delta,
+    int min_val = 0,
+    int max_val = 100
+)
+{
+    if (has_level) {
+        return std::clamp(level, min_val, max_val);
+    }
+    if (has_delta) {
+        return std::clamp(current + delta, min_val, max_val);
+    }
+    return std::clamp(current, min_val, max_val);
+}
+
+inline const char *coat_name(int coat)
+{
+    switch (coat) {
+    case 0: return "apricot";
+    case 1: return "midnight";
+    case 2: return "blossom";
+    default: return "unknown";
+    }
+}
+
+inline int parse_coat_name(std::string_view name)
+{
+    while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front()))) {
+        name.remove_prefix(1);
+    }
+    while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) {
+        name.remove_suffix(1);
+    }
+    if (detail::iequals(name, "apricot") || detail::iequals(name, "orange") ||
+        detail::iequals(name, "ginger") || detail::iequals(name, "peach") ||
+        detail::iequals(name, "default")) {
+        return 0;
+    }
+    if (detail::iequals(name, "midnight") || detail::iequals(name, "black") ||
+        detail::iequals(name, "dark") || detail::iequals(name, "night") ||
+        detail::iequals(name, "blue")) {
+        return 1;
+    }
+    if (detail::iequals(name, "blossom") || detail::iequals(name, "pink") ||
+        detail::iequals(name, "sakura") || detail::iequals(name, "rose") ||
+        detail::iequals(name, "pastel")) {
+        return 2;
+    }
+    return -1;
+}
+
+inline std::string format_duration_sec(uint32_t seconds)
+{
+    const uint32_t h = seconds / 3600U;
+    const uint32_t m = (seconds % 3600U) / 60U;
+    const uint32_t s = seconds % 60U;
+
+    std::string out;
+    auto append_unit = [&out](uint32_t v, const char *singular, const char *plural) {
+        if (v == 0) {
+            return;
+        }
+        if (!out.empty()) {
+            out += ' ';
+        }
+        out += std::to_string(v);
+        out += ' ';
+        out += (v == 1) ? singular : plural;
+    };
+
+    append_unit(h, "hour", "hours");
+    append_unit(m, "minute", "minutes");
+    append_unit(s, "second", "seconds");
+    if (out.empty()) {
+        out = "0 seconds";
+    }
+    return out;
+}
+
+class CountdownTimerQueue {
+public:
+    static constexpr size_t MAX_TIMERS = 4;
+    static constexpr uint32_t MAX_DURATION_SEC = 86400U;
+
+    struct ExpiredTimer {
+        std::string label;
+        uint32_t duration_sec = 0;
+    };
+
+    bool add(uint64_t now_ms, uint32_t duration_sec, std::string_view label, std::string &out_msg)
+    {
+        if (duration_sec == 0 || duration_sec > MAX_DURATION_SEC) {
+            out_msg = "Timer duration must be between 1 second and 24 hours.";
+            return false;
+        }
+        for (auto &slot : slots_) {
+            if (!slot.active) {
+                slot.active = true;
+                slot.deadline_ms = now_ms + static_cast<uint64_t>(duration_sec) * 1000ULL;
+                slot.duration_sec = duration_sec;
+                slot.label = label.empty() ? std::string("timer") : std::string(label);
+                out_msg = "Started \"" + slot.label + "\" timer for " + format_duration_sec(duration_sec) + ".";
+                return true;
+            }
+        }
+        out_msg = "Already running 4 timers. Cancel one before adding another.";
+        return false;
+    }
+
+    int cancel(std::string_view label)
+    {
+        int cancelled = 0;
+        for (auto &slot : slots_) {
+            if (!slot.active) {
+                continue;
+            }
+            if (label.empty() || detail::icontains(slot.label, label)) {
+                slot.active = false;
+                slot.label.clear();
+                cancelled++;
+            }
+        }
+        return cancelled;
+    }
+
+    std::vector<ExpiredTimer> poll_expired(uint64_t now_ms)
+    {
+        std::vector<ExpiredTimer> expired;
+        for (auto &slot : slots_) {
+            if (slot.active && now_ms >= slot.deadline_ms) {
+                expired.push_back(ExpiredTimer{slot.label, slot.duration_sec});
+                slot.active = false;
+                slot.label.clear();
+            }
+        }
+        return expired;
+    }
+
+    bool has_active() const
+    {
+        for (const auto &slot : slots_) {
+            if (slot.active) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    size_t active_count() const
+    {
+        size_t count = 0;
+        for (const auto &slot : slots_) {
+            if (slot.active) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    std::string describe_active(uint64_t now_ms) const
+    {
+        std::string out;
+        for (const auto &slot : slots_) {
+            if (!slot.active) {
+                continue;
+            }
+            if (!out.empty()) {
+                out += ", ";
+            }
+            const uint64_t rem_ms = slot.deadline_ms > now_ms ? (slot.deadline_ms - now_ms) : 0ULL;
+            const uint32_t rem_s = static_cast<uint32_t>((rem_ms + 999ULL) / 1000ULL);
+            out += slot.label + " (" + format_duration_sec(rem_s) + " left)";
+        }
+        return out.empty() ? std::string("none") : out;
+    }
+
+private:
+    struct Slot {
+        bool active = false;
+        uint64_t deadline_ms = 0;
+        uint32_t duration_sec = 0;
+        std::string label;
+    };
+
+    std::array<Slot, MAX_TIMERS> slots_{};
+};
+
+} // namespace esp_brookesia::agent::device_tools

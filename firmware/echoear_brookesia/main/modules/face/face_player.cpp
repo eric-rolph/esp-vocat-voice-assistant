@@ -73,6 +73,12 @@ bool FacePlayer::start(const Config &config)
     }
 
     face_init(esp_random());
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        coat_ = CONFIG_EXAMPLE_LIVE_FACE_COAT;
+        coat_dirty_ = false;
+    }
+    coat_value_.store(CONFIG_EXAMPLE_LIVE_FACE_COAT);
     face_coat(CONFIG_EXAMPLE_LIVE_FACE_COAT);
     TaskHandle_t helper = nullptr;
     // Pin FaceDraw to Core 0 and FaceHelp to Core 1 (both prio 3, below all audio/network/display tasks at 5..23)
@@ -125,6 +131,21 @@ bool FacePlayer::feel(std::string_view name)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
     return mind_.feel(name, now_ms());
+}
+
+bool FacePlayer::set_coat(int coat)
+{
+    if (coat < 0 || coat >= FACE_COATS) {
+        return false;
+    }
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        coat_ = coat;
+        coat_dirty_ = true;
+        mind_.touch(now_ms());
+    }
+    coat_value_.store(coat);
+    return true;
 }
 
 void FacePlayer::person_talks(bool talks)
@@ -289,17 +310,25 @@ void FacePlayer::draw_task(void *arg)
         float pet = 0;
         bool poked = false;
         bool is_talking = false;
+        int coat_to_apply = -1;
         {
             const std::lock_guard<std::mutex> lock(self->mutex_);
             look = self->mind_.look(now);
             is_talking = self->mind_.is_talking(now);
             std::swap(pet, self->pet_);
             std::swap(poked, self->poked_);
+            if (self->coat_dirty_) {
+                coat_to_apply = self->coat_;
+                self->coat_dirty_ = false;
+            }
             if (self->is_touched_ || std::fabs(self->lean_) < 0.15F) {
                 face_look(self->touch_x_ / 180.0F - 1.0F, self->touch_y_ / 180.0F - 1.0F, self->is_touched_);
             } else {
                 face_look(self->lean_ * 1.4F, std::fabs(self->lean_) * 0.4F, true);
             }
+        }
+        if (coat_to_apply >= 0) {
+            face_coat(coat_to_apply);
         }
         face_expression(look.expression);
         face_talk(look.talk, look.shape);

@@ -12,6 +12,7 @@
 #include "speech_buffer.hpp"
 #include "voice_input.hpp"
 #include "barge_in_gate.hpp"
+#include "device_tools.hpp"
 #include "sound_message.hpp"
 #include "motion/motion_sense.hpp"
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace esp_brookesia::agent {
@@ -43,6 +45,10 @@ public:
     void notice(Movement movement);
     // Resets the idle auto-sleep timer when the user touches the screen or speaks.
     void note_activity();
+    // Wakes the assistant if asleep, otherwise resets the idle auto-sleep timer.
+    void on_screen_touch();
+    // Rate-limited conversation awareness when somebody pets or pokes the face while awake.
+    void notice_touch(bool is_poke);
 
     RealTimeAgent();
     ~RealTimeAgent();
@@ -58,16 +64,23 @@ protected:
 private:
     static void websocket_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data);
     static void playback_timer_callback(void *arg);
+    static void countdown_timer_callback(void *arg);
     bool on_websocket_event(int32_t event_id, void *event_data);
     void on_playback_timer();
+    void on_countdown_timer();
+    void announce_expired_timer(const device_tools::CountdownTimerQueue::ExpiredTimer &expired);
     bool parse_server_message(const char *data, size_t len);
     bool send_session_update();
     bool send_control(const char *json);
-    void show_feeling(const cJSON *item);
-    void finish_feeling_calls(const cJSON *response);
+    std::string execute_tool_call(const char *name, const char *args_json);
+    void handle_tool_item(const cJSON *item);
+    void finish_tool_calls(const cJSON *response);
     bool encode_and_send_audio(const uint8_t *data, size_t len);
     void handle_fatal_error(const char *reason);
     void request_idle_sleep();
+    void request_wakeup();
+    void dim_for_sleep();
+    void restore_brightness_on_wake();
     void free_psram_buffers();
 
     esp_websocket_client_handle_t ws_client_ = nullptr;
@@ -77,6 +90,9 @@ private:
     std::atomic<bool> is_active_{false};
     std::atomic<bool> is_sleeping_{false};
     std::atomic<bool> is_user_speaking_{false};
+    std::atomic<bool> sleep_after_reply_{false};
+    std::atomic<bool> did_dim_for_sleep_{false};
+    std::atomic<int> saved_brightness_{-1};
     std::atomic<bool> fatal_error_{false};
     std::atomic<uint64_t> last_audio_recv_time_{0};
     // Speech on its way to the loudspeaker
@@ -123,9 +139,15 @@ private:
 
     uint64_t noticed_ms_ = 0;
     Movement noticed_ = Movement::None;
+    uint64_t last_touch_notice_ms_ = 0;
+    bool last_touch_was_poke_ = false;
     SpeechReminder speech_reminder_;
     IdleSleepTimer idle_sleep_timer_;
     std::mutex idle_sleep_mutex_;
+    std::unordered_map<std::string, std::string> pending_tool_outputs_;
+    device_tools::CountdownTimerQueue timers_;
+    std::mutex timers_mutex_;
+    std::vector<device_tools::CountdownTimerQueue::ExpiredTimer> pending_expired_timers_;
 
     SemaphoreHandle_t ws_send_mutex_ = nullptr;
     SemaphoreHandle_t playback_mutex_ = nullptr;
@@ -151,6 +173,7 @@ private:
     std::string auth_header_;
 
     esp_timer_handle_t playback_timer_ = nullptr;
+    esp_timer_handle_t countdown_timer_ = nullptr;
 };
 
 } // namespace esp_brookesia::agent

@@ -41,6 +41,8 @@ public:
     bool is_visible() const;  // shown, and no other screen such as the settings is open
 
     bool feel(std::string_view name);
+    bool set_coat(int coat);
+    int coat() const { return coat_value_.load(); }
     void person_talks(bool talks);
     void hear(const uint8_t *pcm, size_t size);   // microphone, 16 bit
     void voice(const uint8_t *pcm, size_t size);  // its own voice, 24 kHz and 16 bit, as it is handed over for playing
@@ -68,9 +70,12 @@ private:
     Config config_;
     std::atomic<bool> is_available_{false};
     std::atomic<bool> is_shown_{false};
+    std::atomic<int> coat_value_{0};
 
     std::mutex mutex_;  // for everything below up to the blank line
     FaceMind mind_;
+    int coat_ = 0;
+    bool coat_dirty_ = false;
     float pet_ = 0;
     bool poked_ = false;
     bool is_touched_ = false;
