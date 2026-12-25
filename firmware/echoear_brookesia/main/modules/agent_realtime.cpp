@@ -1211,7 +1211,14 @@ bool RealTimeAgent::on_websocket_event(int32_t event_id, void *event_data)
                                                     : "WEBSOCKET_EVENT_DISCONNECTED");
         is_ws_connected_.store(false);
         session_configured_.store(false);
+        is_user_speaking_.store(false);
+        playback_cancelled_.store(true);
+        speech_reminder_.person_spoke();
         ws_rx_accumulator_.reset();
+        if (heard_) {
+            const std::lock_guard<std::mutex> lock(heard_mutex_);
+            heard_->clear();
+        }
         drop_speech();
         FacePlayer::get_instance().reset();
         if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
