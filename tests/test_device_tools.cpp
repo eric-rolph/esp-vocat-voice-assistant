@@ -47,12 +47,22 @@ static void test_coat_names()
     assert(parse_coat_name("rose") == 2);
     assert(parse_coat_name("pastel") == 2);
 
+    assert(parse_coat_name("snow") == 3);
+    assert(parse_coat_name("white") == 3);
+    assert(parse_coat_name("frost") == 3);
+
+    assert(parse_coat_name("mint") == 4);
+    assert(parse_coat_name("Matcha") == 4);
+    assert(parse_coat_name("emerald") == 4);
+
     assert(parse_coat_name("rainbow") == -1);
     assert(parse_coat_name("") == -1);
 
     assert(std::string(coat_name(0)) == "apricot");
     assert(std::string(coat_name(1)) == "midnight");
     assert(std::string(coat_name(2)) == "blossom");
+    assert(std::string(coat_name(3)) == "snow");
+    assert(std::string(coat_name(4)) == "mint");
     assert(std::string(coat_name(9)) == "unknown");
 }
 
@@ -288,6 +298,40 @@ static void test_memory_store_and_pitch()
     assert(mem2.count() == 0);
 }
 
+static void test_stopwatch()
+{
+    Stopwatch sw;
+    uint64_t t = 0;
+    assert(!sw.is_running() && !sw.has_elapsed());
+    assert(sw.describe(1000) == "reset");
+    assert(!sw.lap(1000, t));
+    assert(!sw.stop(1000, t));
+
+    sw.start(1000);
+    assert(sw.is_running() && sw.has_elapsed());
+    assert(sw.elapsed_ms(3400) == 2400);
+    assert(sw.lap(3400, t) && t == 2400 && sw.lap_count() == 1);
+    assert(sw.describe(3400).find("2.4 seconds") != std::string::npos);
+    assert(sw.describe(3400).find("1 lap") != std::string::npos);
+
+    // Pause and resume preserves accumulated ms.
+    assert(sw.stop(5000, t) && t == 4000);
+    assert(!sw.is_running() && sw.has_elapsed());
+    assert(sw.elapsed_ms(9000) == 4000);
+    sw.start(10000);
+    assert(sw.elapsed_ms(12500) == 6500);
+
+    // Max laps cap (8).
+    for (int i = 0; i < 8; ++i) {
+        sw.lap(13000 + i * 100, t);
+    }
+    assert(sw.lap_count() == Stopwatch::MAX_LAPS);
+    assert(!sw.lap(20000, t));
+
+    sw.reset();
+    assert(!sw.is_running() && !sw.has_elapsed() && sw.lap_count() == 0);
+}
+
 int main()
 {
     test_compute_percent();
@@ -299,6 +343,7 @@ int main()
     test_timer_progress();
     test_sound_chimes();
     test_memory_store_and_pitch();
+    test_stopwatch();
     std::puts("All device tools tests passed");
     return 0;
 }

@@ -258,6 +258,12 @@ static const coat_t coats[FACE_COATS] = {
     // Blossom
     { 0xFFF3F4, 0xF6B9CB, 0xFFFFFF, 0xEE9DB8, 0x4A2140, 0xFFFFFF, 0xE2DDF3, 0x35247C, 0x8C8BFF, 0xDCD6FF, 0x1B1033,
       0xFF8AA5, 0xE85F86, 0xFF6F9C, 0x6A2C4D, 0xE7A3BB, 0xD0487F, 0xFFB52E, 0.90f, 0.70f },
+    // Snow
+    { 0xFFFFFF, 0xDDE9F7, 0xFFFFFF, 0xB8CFE8, 0x1E2A42, 0xFFFFFF, 0xE0EAF6, 0x0C4A7A, 0x4DD2FF, 0xD6F6FF, 0x0B1F33,
+      0xFF8FA8, 0xE06080, 0xFF7B9C, 0x2A3A54, 0xB8CFE8, 0xFFFFFF, 0xFFE680, 0.85f, 0.65f },
+    // Mint
+    { 0xD4F8E8, 0x7EDAB8, 0xF3FFF9, 0x4FB894, 0x16332B, 0xFFFFFF, 0xD8F2E8, 0x8A3B00, 0xFFC13B, 0xFFF2B2, 0x1F180D,
+      0xFF8878, 0xDF5C52, 0xFF7C70, 0x1E4237, 0xE9FFF6, 0xFFFFFF, 0xFFF2A0, 0.88f, 0.68f },
 };
 
 // ---------------------------------------------------------------- poses
@@ -565,10 +571,10 @@ static void eye(int side, const coat_t *c)
     const int wide_open = lid < 0.005f && low < 0.005f && fabs_(p->slant) < 0.005f;
     shape_t *s;
     if (wide_open) {
-        begin(); oval(0, -1.8f, a + 4.6f, h + 5.4f, 0.05f, 20); end(c->liner, 1, 0);
+        begin(); oval(0, -1.8f, a + 4.6f, h + 5.4f, 0, 20); end(c->liner, 1, 0);
     } else {
-        begin(); oval(0, 0, a + 3, h + 3, 0.05f, 20); end(c->edge, 0.13f * smooth_(max_(lid, low * 0.6f) * 2), 0);
-        begin(); oval(0, -1.8f, a + 4.6f, h + 5.4f, 0.05f, 20); s = end(0, 1, 1); s->op = MASK_SET;
+        begin(); oval(0, 0, a + 3, h + 3, 0, 20); end(c->edge, 0.13f * smooth_(max_(lid, low * 0.6f) * 2), 0);
+        begin(); oval(0, -1.8f, a + 4.6f, h + 5.4f, 0, 20); s = end(0, 1, 1); s->op = MASK_SET;
         float ly0 = s->y0, ly1 = s->y1;
         begin(); lids(a, h, side, lid, low, 5.4f); s = end(0, 1, 1); s->op = MASK_MUL;
         fill_mask(c->liner, 1, 1, ly0, ly1);
@@ -580,7 +586,7 @@ static void eye(int side, const coat_t *c)
         begin(); stroke(l, 3, 6, 4.4f, 1.6f); end(c->liner, 1, 0);
     }
 
-    begin(); oval(0, 0, a, h, 0.05f, 20); s = end(0, 1, 2); s->op = MASK_SET;
+    begin(); oval(0, 0, a, h, 0, 20); s = end(0, 1, 2); s->op = MASK_SET;
     float ey0 = s->y0, ey1 = s->y1;
     if (!wide_open) {
         begin(); lids(a, h, side, lid, low, 0); s = end(0, 1, 2); s->op = MASK_MUL;
@@ -1447,20 +1453,6 @@ static void FACE_HOT FACE_NOINLINE draw_strip(int thread, int y0, int y1, uint16
             if (s1 < s0) { s0 = hi + 1; s1 = hi; }
 
 #define COVERED(x) ((k ? cov[x] * k[x] * 257 >> 16 : cov[x]) + 1)
-            if (s->paint == RADIAL) {  // fades out towards its rim
-                float dy = (y + 0.5f - s->gy) * s->gq, dx = lo + 0.5f - s->gx, inv = s->inv * 65536 * 256;
-                int q = (int)max_(256 * 65536.0f - (dx * dx + dy * dy) * inv, -2.0e9f);
-                int step = (int)(-(2 * dx + 1) * inv), more = (int)(-2 * inv);
-                for (int x = lo; x <= hi; x++, q += step, step += more) {
-                    int t = q >> 16;
-                    if (t <= 0) continue;
-                    if (t > 256) t = 256;
-                    int a = al * rad_curve[t] >> 8;
-                    if (x < s0 || x > s1) a = a * COVERED(x) >> 8;
-                    BLEND(x, a);
-                }
-                continue;
-            }
             for (int x = lo; x < s0; x++) { int a = COVERED(x) * al >> 8; if (a) BLEND(x, a); }
             if (al >= 256) {
                 int x = s0;

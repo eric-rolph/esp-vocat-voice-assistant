@@ -320,6 +320,22 @@ void test_listening_and_timer_rim()
         assert(near_565(band[10 * FACE_W + 1], band[10 * FACE_W + 358]));
     }
     assert(coat_sample[0] != coat_sample[1] && coat_sample[1] != coat_sample[2]);
+    assert(coat_sample[2] != coat_sample[3] && coat_sample[3] != coat_sample[4]);
+    assert(coat_sample[0] != coat_sample[3] && coat_sample[0] != coat_sample[4]);
+
+    // Natural emotion synonyms resolve cleanly.
+    assert(FaceMind::find("calm") == FACE_PROUD);
+    assert(FaceMind::find("cheerful") == FACE_HAPPY);
+    assert(FaceMind::find("playful") == FACE_SILLY);
+    assert(FaceMind::find("focused") == FACE_THINKING);
+    assert(FaceMind::find("amazed") == FACE_EXCITED);
+
+    // Analytical eye ellipses keep neutral face polygon count lean.
+    face_init(7);
+    face_expression(FACE_NEUTRAL);
+    face_step(1 / 30.0F);
+    face_prepare();
+    assert(face_points() < 450);
 }
 
 } // namespace

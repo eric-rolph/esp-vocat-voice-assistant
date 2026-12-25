@@ -81,7 +81,7 @@ constexpr const char *FACE_INSTRUCTIONS =
     " Your name is Mango and you have a kitten's face on a small round screen. Start every answer by calling show_feeling once with the "
     "feeling that fits what you are about to say, and give your spoken answer in the same response. "
     "Never mention the function or read the feeling out. You can also control your own volume, screen brightness, "
-    "fur color (apricot, midnight, or blossom), voice pitch (100-140%), countdown timers, sleep mode, sleep timeout, "
+    "fur color (apricot, midnight, blossom, snow, or mint), voice pitch (100-140%), countdown timers, stopwatch, sleep mode, sleep timeout, "
     "current time, timezone, device status, and remember/forget facts about the person using your tools. "
     "Notes in [square brackets] tell you about touches, movements, or finished timers—react playfully when it fits, "
     "without reading the brackets out.";
@@ -142,7 +142,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
     "parameters": {
       "type": "object",
       "properties": {
-        "coat": { "type": "string", "enum": ["apricot", "midnight", "blossom"] }
+        "coat": { "type": "string", "enum": ["apricot", "midnight", "blossom", "snow", "mint"] }
       },
       "required": ["coat"]
     }
@@ -264,6 +264,18 @@ constexpr const char *ASSISTANT_TOOLS = R"([
     "parameters": {
       "type": "object",
       "properties": {}
+    }
+  },
+  {
+    "type": "function",
+    "name": "stopwatch",
+    "description": "Controls a stopwatch for elapsed time measurement.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["start", "lap", "stop", "status", "reset"] }
+      },
+      "required": ["action"]
     }
   }
 ])";
@@ -595,6 +607,7 @@ bool RealTimeAgent::on_activate()
     is_sleeping_.store(false);
     is_user_speaking_.store(false);
     fatal_error_.store(false);
+    mic_gain_retries_ = 0;
     idle_sleep_seconds_ = static_cast<uint32_t>(idle_sleep_timeout_ms() / 1000ULL);
     load_preferences();
     {
@@ -1417,7 +1430,7 @@ bool RealTimeAgent::send_session_update()
     }
 
     cJSON_AddStringToObject(turn_detection, "type", "server_vad");
-    cJSON_AddNumberToObject(turn_detection, "threshold", 0.65);
+    cJSON_AddNumberToObject(turn_detection, "threshold", 0.58);
     cJSON_AddNumberToObject(turn_detection, "prefix_padding_ms", 300);
     cJSON_AddNumberToObject(turn_detection, "silence_duration_ms", 750);
     cJSON_AddItemToObject(input, "turn_detection", turn_detection);
@@ -1730,6 +1743,68 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
         }
         out = "Saved memories: " + listed + ".";
         ESP_LOGI(TAG, "Tool list_memories: %s", out.c_str());
+    } else if (strcmp(name, "stopwatch") == 0) {
+        const char *act = cjson_str_or_empty(args, "action");
+        const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+        if (strcmp(act, "start") == 0) {
+            bool resumed = false;
+            std::string desc;
+            {
+                const std::lock_guard<std::mutex> lock(stopwatch_mutex_);
+                resumed = stopwatch_.has_elapsed() && !stopwatch_.is_running();
+                stopwatch_.start(now_ms);
+                desc = stopwatch_.describe(now_ms);
+            }
+            if (!is_speaking_.load()) {
+                play_chime(sound_chime::confirm_chime(voice_pitch_percent_.load()));
+            }
+            out = resumed ? ("Stopwatch resumed at " + desc + ".") : "Stopwatch started.";
+        } else if (strcmp(act, "lap") == 0) {
+            uint64_t lap_ms = 0;
+            size_t lap_num = 0;
+            bool ok = false;
+            bool running = false;
+            {
+                const std::lock_guard<std::mutex> lock(stopwatch_mutex_);
+                running = stopwatch_.is_running();
+                ok = stopwatch_.lap(now_ms, lap_ms);
+                lap_num = stopwatch_.lap_count();
+            }
+            if (ok) {
+                if (!is_speaking_.load()) {
+                    play_chime(sound_chime::confirm_chime(voice_pitch_percent_.load()));
+                }
+                out = "Lap " + std::to_string(lap_num) + " recorded at " + device_tools::Stopwatch::format_ms(lap_ms) + ".";
+            } else {
+                out = running ? "Maximum of 8 laps reached." : "Stopwatch is not running.";
+            }
+        } else if (strcmp(act, "stop") == 0) {
+            uint64_t total_ms = 0;
+            bool stopped = false;
+            {
+                const std::lock_guard<std::mutex> lock(stopwatch_mutex_);
+                stopped = stopwatch_.stop(now_ms, total_ms);
+            }
+            if (stopped && !is_speaking_.load()) {
+                play_chime(sound_chime::cancel_chime(voice_pitch_percent_.load()));
+            }
+            out = stopped
+                ? ("Stopwatch stopped at " + device_tools::Stopwatch::format_ms(total_ms) + ".")
+                : ("Stopwatch is already stopped at " + device_tools::Stopwatch::format_ms(total_ms) + ".");
+        } else if (strcmp(act, "reset") == 0) {
+            {
+                const std::lock_guard<std::mutex> lock(stopwatch_mutex_);
+                stopwatch_.reset();
+            }
+            if (!is_speaking_.load()) {
+                play_chime(sound_chime::cancel_chime(voice_pitch_percent_.load()));
+            }
+            out = "Stopwatch reset.";
+        } else {
+            const std::lock_guard<std::mutex> lock(stopwatch_mutex_);
+            out = "Stopwatch: " + stopwatch_.describe(now_ms) + ".";
+        }
+        ESP_LOGI(TAG, "Tool stopwatch (%s): %s", act && act[0] ? act : "status", out.c_str());
     } else if (strcmp(name, "get_device_status") == 0) {
         int vol = -1;
         int bri = -1;
@@ -1769,6 +1844,13 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             rssi_str = ", wifi_rssi=" + std::to_string(ap.rssi) + "dBm";
         }
+        std::string sw_str;
+        {
+            const std::lock_guard<std::mutex> lock(stopwatch_mutex_);
+            if (stopwatch_.has_elapsed()) {
+                sw_str = ", stopwatch=" + stopwatch_.describe(now_ms);
+            }
+        }
         const unsigned sram_kb = static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024U);
         out = "volume=" + (vol >= 0 ? std::to_string(vol) + "%" : "unknown") +
               ", brightness=" + (bri >= 0 ? std::to_string(bri) + "%" : "unknown") +
@@ -1776,6 +1858,7 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
               ", pitch=" + std::to_string(voice_pitch_percent_.load()) + "%" +
               ", memories=" + std::to_string(mem_count) + "/8" +
               ", timers=" + timers_desc +
+              sw_str +
               ", time=" + format_current_time() +
               ", idle_sleep=" + (sleep_s == 0 ? std::string("off") : (std::to_string(sleep_s) + "s")) +
               ", uptime=" + device_tools::format_duration_sec(static_cast<uint32_t>(now_ms / 1000ULL)) +
@@ -2013,14 +2096,23 @@ void RealTimeAgent::quiet_microphone()
 {
     static constexpr float GAIN_DB = 12.0F;
     static constexpr float LOUDER = 8.0F;
+    if (mic_boosted_.load()) {
+        return;
+    }
     auto [name, recorder] = esp_brookesia::hal::get_first_interface<esp_brookesia::hal::AudioCodecRecorderIface>();
     if (!recorder || recorder->get_info().mic_layout != "RMNN") {
         return;
     }
-    if (recorder->set_channel_gains({{0, GAIN_DB}, {1, GAIN_DB}})) {
-        voice_input_.make_louder(LOUDER);
-        mic_boosted_.store(true);
-        ESP_LOGI(TAG, "Microphone gain: %.0f dB, and %.0f times louder after the echo canceller", GAIN_DB, LOUDER);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (recorder->set_channel_gains({{0, GAIN_DB}, {1, GAIN_DB}})) {
+            voice_input_.make_louder(LOUDER);
+            mic_boosted_.store(true);
+            ESP_LOGI(TAG, "Microphone gain: %.0f dB, and %.0f times louder after the echo canceller (attempt %d)",
+                     GAIN_DB, LOUDER, attempt + 1);
+            return;
+        }
+        ESP_LOGW(TAG, "ES7210 set_channel_gains failed (attempt %d/3), retrying", attempt + 1);
+        vTaskDelay(pdMS_TO_TICKS(15));
     }
 }
 
@@ -2204,6 +2296,9 @@ void RealTimeAgent::measure_microphone(const uint8_t *data, size_t size, bool is
 bool RealTimeAgent::on_encoder_data_ready(const uint8_t *data, size_t data_size)
 {
     if (!is_microphone_on_.exchange(true)) {
+        quiet_microphone();
+    } else if (!mic_boosted_.load() && mic_gain_retries_ < 3) {
+        mic_gain_retries_++;
         quiet_microphone();
     }
     if (is_sleeping_.load()) {

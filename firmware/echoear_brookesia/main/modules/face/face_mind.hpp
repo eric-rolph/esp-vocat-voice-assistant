@@ -44,6 +44,11 @@ public:
             {"laughing", FACE_GIGGLING}, {"funny", FACE_SILLY}, {"angry", FACE_GRUMPY}, {"embarrassed", FACE_SHY},
             {"shocked", FACE_SURPRISED}, {"cool", FACE_SMUG}, {"relaxed", FACE_PROUD}, {"delicious", FACE_YUMMY},
             {"kissy", FACE_LOVING}, {"confident", FACE_PROUD}, {"idle", FACE_NEUTRAL},
+            {"calm", FACE_PROUD}, {"cheerful", FACE_HAPPY}, {"joyful", FACE_HAPPY}, {"warm", FACE_HAPPY},
+            {"playful", FACE_SILLY}, {"gentle", FACE_LOVING}, {"affectionate", FACE_LOVING},
+            {"tired", FACE_SLEEPY}, {"sleep", FACE_ASLEEP}, {"scared", FACE_WORRIED}, {"nervous", FACE_WORRIED},
+            {"annoyed", FACE_GRUMPY}, {"focused", FACE_THINKING}, {"attentive", FACE_LISTENING},
+            {"amazed", FACE_EXCITED}, {"bored", FACE_SLEEPY},
         };
         for (const auto &item : NAMES) {
             if (item.name == name) {

@@ -179,6 +179,9 @@ private:
     std::vector<device_tools::CountdownTimerQueue::ExpiredTimer> pending_expired_timers_;
     device_tools::MemoryStore memories_;
     std::mutex memories_mutex_;
+    device_tools::Stopwatch stopwatch_;
+    std::mutex stopwatch_mutex_;
+    int mic_gain_retries_ = 0;
 
     SemaphoreHandle_t ws_send_mutex_ = nullptr;
     SemaphoreHandle_t playback_mutex_ = nullptr;
