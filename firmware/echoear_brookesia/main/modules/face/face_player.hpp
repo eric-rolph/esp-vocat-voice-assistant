@@ -47,6 +47,8 @@ public:
     void hear(const uint8_t *pcm, size_t size);   // microphone, 16 bit
     void voice(const uint8_t *pcm, size_t size);  // its own voice, 24 kHz and 16 bit, as it is handed over for playing
     void quiet();                                 // the voice was cut off
+    void barge_in_listening();                    // immediately switch face to listening ring on confirmed barge-in
+    void clear_barge_in_listening();              // seamlessly resume talking if Stage-1 ducking un-ducks without cancel
     void reset();                                 // the connection is gone
     void speaks(bool speaks);
     void rest(bool rests);

@@ -133,6 +133,7 @@ private:
     std::atomic<bool> afe_vad_active_{false};
     std::atomic<bool> playback_cancelled_{false};
     std::atomic<bool> barge_in_duck_{false};
+    std::atomic<bool> pending_barge_in_cancel_{false};
     std::atomic<size_t> chime_bytes_remaining_{0};
     std::atomic<float> speaker_rms_{0.0F};
     std::atomic<uint64_t> last_speaker_ms_{0};
@@ -161,11 +162,15 @@ private:
     uint64_t rock_start_ms_ = 0;
     uint64_t last_rock_ms_ = 0;
     uint64_t last_touch_notice_ms_ = 0;
+    uint64_t last_talk_tap_ms_ = 0;
     bool last_touch_was_poke_ = false;
     SpeechReminder speech_reminder_;
+    ResponseStreamTracker response_tracker_;
+    std::mutex response_tracker_mutex_;
     IdleSleepTimer idle_sleep_timer_;
     std::mutex idle_sleep_mutex_;
     uint32_t idle_sleep_seconds_ = 90;
+    std::string tz_posix_;
     std::string tz_label_;
     mutable std::mutex tz_mutex_;
     std::unordered_map<std::string, std::string> pending_tool_outputs_;

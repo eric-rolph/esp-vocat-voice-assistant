@@ -50,10 +50,10 @@ Key modules under `firmware/echoear_brookesia/main/modules/`:
 | File | Responsibility |
 | --- | --- |
 | `agent_realtime.cpp` / `.hpp` | Direct OpenAI Realtime WebSocket, audio tasks (`PlaySpeech`, `SendVoice`), `IdleSleepTimer` wiring, fatal error shutdown, `conversation.item.truncate`, `show_feeling` tool handling |
-| `realtime_protocol_utils.hpp` | Pure C++ helpers (host-tested): `WsTextFrameAccumulator`, `PlaybackWatchdog`, `SpeechReminder`, `IdleSleepTimer`, error classification, AEC/barge-in gating |
+| `realtime_protocol_utils.hpp` | Pure C++ helpers (host-tested): `WsTextFrameAccumulator`, `PlaybackWatchdog`, `ResponseStreamTracker`, `SpeechReminder`, `IdleSleepTimer`, error classification, AEC/barge-in gating |
 | `wake_word.hpp` / `.cpp` | Offline `"Hey Mango"` / `"Hi Mango"` / `"Okay Mango"` / `"Wake up Mango"` wake-word engine on ESP-SR MultiNet7 English (`mn7_en`), with host-tested `WakeChunkBuffer` |
 | `device_tools.hpp` | Pure C++ helpers (host-tested): percentage clamping, idle sleep & voice pitch clamping, timezone parsing, fur coat parsing (`apricot`/`midnight`/`blossom`), duration formatting, `CountdownTimerQueue` (up to 4 timers, with visual progress), and persistent `MemoryStore` (up to 8 facts) |
-| `sound_chime.hpp` | Pure C++ procedural 24 kHz chimes (`wake_chime`, `timer_chime`, `confirm_chime`, `pet_chime`) pitch- and tempo-compensated for `VoicePitch` |
+| `sound_chime.hpp` | Pure C++ procedural 24 kHz chimes (`wake_chime`, `timer_chime`, `confirm_chime`, `pet_chime`, `cancel_chime`) pitch- and tempo-compensated for `VoicePitch`, played with zero buffering delay via `SpeechBuffer::push_immediate()` |
 | `echo_canceller.cpp` | Full-duplex AFE setup (`AFE_TYPE_FD`, `AEC_MODE_FD_HIGH_PERF`, `AEC_NLP_LEVEL_AGGR`, `VAD_MODE_2`, `vad_min_speech_ms = 128`, `se/ns/agc = false`) |
 | `barge_in_gate.hpp` | Pure C++ playback barge-in gate (120 Hz HPF, 360 ms tail, 600 ms peak speaker hold, spike-safe echo floor, ZCR/subframe/HPF checks, pre-roll flush) + `limit_playback_for_aec()` soft limiter (`scale = 0.55`, `knee = 12000`, `ceiling = 16000`) |
 | `voice_input.hpp` / `voice_pitch.hpp` | Post-AEC gain boost (`8×`) and pitch shifter (default `120%` with speech-rate compensation) |
@@ -72,7 +72,8 @@ Key modules under `firmware/echoear_brookesia/main/modules/`:
 
 ### Voice Device Tools, Chimes, Persistence & Tactile UX
 - `ASSISTANT_TOOLS` registers 15 tools in `session.update` (`silence_duration_ms = 750`): `show_feeling`, `set_volume`, `set_brightness`, `set_coat`, `set_timer`, `cancel_timer`, `go_to_sleep`, `get_device_status`, `get_current_time`, `set_timezone`, `set_sleep_timeout`, `set_voice_pitch`, `remember_fact`, `forget_fact`, and `list_memories`.
-- Fur coat, timezone (`setenv("TZ")` + `tzset()`), idle sleep timeout, voice pitch (`100–140%`), and up to 8 short facts (`MemoryStore`, injected into system prompt) persist in NVS namespace `"mango"`.
+- Fur coat, timezone (re-applied lazily in `format_current_time()` if `SvcSNTP` resets `TZ` back to `CST-8`), idle sleep timeout, voice pitch (`100–140%`), and up to 8 short facts (`MemoryStore`, injected into system prompt) persist in NVS namespace `"mango"`.
+- Confirmed barge-in immediately ducks playback to `-22 dB`, switches the face to `FACE_LISTENING`, sends `response.cancel` from `SendVoice`, and drops stale cancelled deltas before Base64 decode. Double-tapping the face while talking silently interrupts playback with `cancel_chime()`.
 - Countdown timers run via `esp_timer`, draw an analytical glowing rim arc via `face_timer()` (pulsing coral in the last 10 s), play `sound_chime::timer_chime()` on expiry, and post expiry announcements to `get_task_scheduler()`, waking the assistant from sleep if needed.
 - Chimes skip `FacePlayer::voice()` via `chime_bytes_remaining_` so they never flap the mouth. A rotating cyan rim arc (`face_status(1)`) shows while connecting.
 - Waking plays `sound_chime::wake_chime()` and shows an excited greeting (`WAKE_GREET_MS = 1200`). Pick-up/shake wakes from sleep; gentle rocking for 13 s puts it to sleep. While asleep, `FacePlayer` paces rendering at ~10–13 fps so Core 1 stays open for `mn7_en`.

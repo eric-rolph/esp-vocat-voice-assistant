@@ -23,6 +23,16 @@ public:
         return ring_.push(data, size);
     }
 
+    // Pushes local zero-jitter audio (e.g. chimes) so playback starts immediately without waiting for START_BYTES.
+    size_t push_immediate(const uint8_t *data, size_t size, uint64_t now_ms)
+    {
+        const size_t pushed = push(data, size, now_ms);
+        if (ring_.size() > 0) {
+            is_playing_ = true;
+        }
+        return pushed;
+    }
+
     // The next piece to play. 0: nothing to play yet
     size_t take(uint8_t *out, size_t max, uint64_t now_ms)
     {

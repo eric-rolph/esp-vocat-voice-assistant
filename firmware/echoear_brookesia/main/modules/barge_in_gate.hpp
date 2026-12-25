@@ -21,10 +21,10 @@ public:
         float hpf_alpha = 0.97F;
         // How long after the last speaker audio we still treat residual echo as possible (DMA + room tail).
         uint64_t playback_tail_ms = 360;
-        // Initial AEC convergence window when playback starts from silence.
-        uint64_t playback_start_hold_ms = 240;
+        // Initial AEC convergence window when playback starts from silence (150 ms buffer + ~120 ms DMA + AEC).
+        uint64_t playback_start_hold_ms = 700;
         // Extra threshold multiplier during playback_start_hold_ms.
-        float start_hold_mult = 1.35F;
+        float start_hold_mult = 1.65F;
         // Minimum HPF RMS (on 16-bit 24 kHz post-VoiceInput audio) to consider barge-in during playback.
         float min_barge_in_rms = 650.0F;
         // Adaptive residual-echo floor bounds and multiplier.
@@ -37,6 +37,9 @@ public:
         // Consecutive speech frames (60 ms each) required to confirm barge-in during playback.
         int confirm_frames_vad = 2;     // 120 ms after AFE VAD already requires 128 ms (~250 ms total)
         int confirm_frames_no_vad = 4;  // 240 ms when local AFE VAD explicitly reports silence
+        // Stage 2: sustained post-duck frames (60 ms each) required before firing response.cancel.
+        int cancel_confirm_frames = 3;  // 180 ms after speaker is ducked -22 dB (echo vanishes, human speech persists)
+        float cancel_min_zcr = 0.030F;  // excludes low-frequency residual speaker thumps (~0.02)
         // Extra RMS multiplier required to override a negative local AFE VAD.
         float no_vad_rms_mult = 1.25F;
         // Hangover to keep streaming after barge-in opens so speech pauses don't clip the user's turn.
@@ -67,6 +70,7 @@ public:
         int active_subframes = 0;
         int confirm_frames = 0;
         bool in_playback = false;
+        bool should_cancel_response = false;
         Decision decision = Decision::PassThrough;
     };
 
@@ -83,6 +87,8 @@ public:
         barge_in_open_ = false;
         last_barge_in_ms_ = 0;
         confirm_frames_ = 0;
+        post_duck_frames_ = 0;
+        cancel_fired_ = false;
         echo_floor_ = config_.initial_echo_floor;
         speaker_hist_.fill(0.0F);
         speaker_hist_pos_ = 0;
@@ -95,6 +101,8 @@ public:
         last_speaking_ms_ = 0;
         barge_in_open_ = false;
         confirm_frames_ = 0;
+        post_duck_frames_ = 0;
+        cancel_fired_ = false;
         speaker_hist_.fill(0.0F);
         speaker_hist_pos_ = 0;
         clear_pre_roll();
@@ -176,6 +184,8 @@ public:
                 playback_start_ms_ = now_ms;
                 barge_in_open_ = false;
                 confirm_frames_ = 0;
+                post_duck_frames_ = 0;
+                cancel_fired_ = false;
                 clear_pre_roll();
             }
             last_speaking_ms_ = now_ms;
@@ -219,15 +229,30 @@ public:
         }
         stats.active_subframes = active_subs;
 
-        // If barge-in already opened, stream continuously with hangover.
+        // If barge-in already opened, stream continuously with hangover and run Stage-2 cancel verification.
         if (barge_in_open_) {
             if (rms >= thresh * 0.5F || (afe_vad_known && afe_vad_speech)) {
                 last_barge_in_ms_ = now_ms;
+            }
+            if (!cancel_fired_) {
+                const bool vad_ok = !afe_vad_known || afe_vad_speech;
+                if (rms >= thresh * 0.70F && vad_ok && zcr >= config_.cancel_min_zcr &&
+                    active_subs >= config_.min_active_subframes && hpf_ratio >= config_.min_hpf_energy_ratio) {
+                    post_duck_frames_++;
+                    if (post_duck_frames_ >= config_.cancel_confirm_frames) {
+                        cancel_fired_ = true;
+                        stats.should_cancel_response = true;
+                    }
+                } else {
+                    post_duck_frames_ = 0;
+                }
             }
             out.assign(cleaned_.begin(), cleaned_.end());
             if (now_ms >= last_barge_in_ms_ + config_.hangover_ms) {
                 barge_in_open_ = false;
                 confirm_frames_ = 0;
+                post_duck_frames_ = 0;
+                cancel_fired_ = false;
             }
             stats.decision = Decision::PassThrough;
             return stats;
@@ -250,6 +275,8 @@ public:
             if (confirm_frames_ >= need_frames) {
                 barge_in_open_ = true;
                 last_barge_in_ms_ = now_ms;
+                post_duck_frames_ = 0;
+                cancel_fired_ = false;
                 flush_pre_roll(out);
                 stats.decision = Decision::BargeInTriggered;
                 return stats;
@@ -390,6 +417,8 @@ private:
     bool barge_in_open_ = false;
     uint64_t last_barge_in_ms_ = 0;
     int confirm_frames_ = 0;
+    int post_duck_frames_ = 0;
+    bool cancel_fired_ = false;
     float echo_floor_ = 180.0F;
     std::array<float, SPEAKER_HIST_FRAMES> speaker_hist_{};
     size_t speaker_hist_pos_ = 0;

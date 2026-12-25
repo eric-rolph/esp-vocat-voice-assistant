@@ -60,6 +60,7 @@ public:
             return false;
         }
         feeling_ = expression;
+        barge_in_ = false;
         felt_ms_ = now_ms;
         active_ms_ = now_ms;
         return true;
@@ -71,6 +72,8 @@ public:
             was_asleep_ = state_expression(now_ms) == FACE_ASLEEP;
             heard_ms_ = now_ms;
             feeling_ = -1;
+        } else {
+            barge_in_ = false;
         }
         person_talks_ = talks;
         thinks_ = !talks;
@@ -92,6 +95,16 @@ public:
     {
         mouth_.stop();
         speaks_ = false;
+        barge_in_ = false;
+    }
+    void barge_in_listening(uint64_t now_ms)
+    {
+        barge_in_ = true;
+        active_ms_ = now_ms;
+    }
+    void clear_barge_in_listening()
+    {
+        barge_in_ = false;
     }
     void reset()  // the connection is gone
     {
@@ -162,6 +175,9 @@ public:
         if (rests_ && !rests) {
             wake_greet_ms_ = now_ms;
         }
+        if (rests) {
+            barge_in_ = false;
+        }
         rests_ = rests;
         rest_ms_ = now_ms;
         if (!rests) {
@@ -172,6 +188,12 @@ public:
     Look look(uint64_t now_ms)
     {
         Look look;
+        if (barge_in_) {
+            look.expression = state_expression(now_ms);
+            look.talk = 0;
+            look.hear = hear_;
+            return look;
+        }
         if (is_talking(now_ms)) {
             active_ms_ = now_ms;
             const auto pose = knows_sound_ ? mouth_.at(now_ms) : babble(now_ms);
@@ -231,6 +253,9 @@ private:
         }
         if (rests_) {
             return now_ms < rest_ms_ + 2600 ? FACE_YAWNING : FACE_ASLEEP;
+        }
+        if (barge_in_) {
+            return FACE_LISTENING;
         }
         if (is_talking(now_ms)) {
             return feeling_ >= 0 ? feeling_ : FACE_HAPPY;
@@ -292,6 +317,7 @@ private:
     bool knows_sound_ = false;
     bool rests_ = false;
     bool was_asleep_ = false;
+    bool barge_in_ = false;
     uint64_t felt_ms_ = 0;
     uint64_t heard_ms_ = 0;
     uint64_t poked_ms_ = 0;

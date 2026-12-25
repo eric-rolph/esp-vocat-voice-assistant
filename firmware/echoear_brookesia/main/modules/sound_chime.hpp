@@ -112,4 +112,14 @@ inline std::vector<uint8_t> pet_chime(int pitch_percent = 100)
     return render_notes_pcm24k(NOTES, 2, pitch_percent);
 }
 
+// Crisp ~90 ms gentle descending tone (B5 -> G5) played when cancelling a timer or double-tapping to interrupt.
+inline std::vector<uint8_t> cancel_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {987.8F, 40U, 0.16F},  // B5
+        {784.0F, 50U, 0.14F},  // G5
+    };
+    return render_notes_pcm24k(NOTES, 2, pitch_percent);
+}
+
 } // namespace esp_brookesia::agent::sound_chime

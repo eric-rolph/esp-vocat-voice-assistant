@@ -233,10 +233,18 @@ static void test_sound_chimes()
 
     const auto conf = esp_brookesia::agent::sound_chime::confirm_chime(120);
     const auto pet = esp_brookesia::agent::sound_chime::pet_chime(120);
+    const auto cancel = esp_brookesia::agent::sound_chime::cancel_chime(120);
     assert(!conf.empty() && conf.size() % 2 == 0);
     assert(!pet.empty() && pet.size() > conf.size());
+    assert(!cancel.empty() && cancel.size() % 2 == 0);
     assert(std::abs(read_s16(conf, 0)) < 50 && std::abs(read_s16(conf, conf.size() / 2 - 1)) < 50);
     assert(std::abs(read_s16(pet, 0)) < 50 && std::abs(read_s16(pet, pet.size() / 2 - 1)) < 50);
+    assert(std::abs(read_s16(cancel, 0)) < 50 && std::abs(read_s16(cancel, cancel.size() / 2 - 1)) < 50);
+    int cancel_peak = 0;
+    for (size_t i = 0; i < cancel.size() / 2; ++i) {
+        cancel_peak = std::max(cancel_peak, std::abs(static_cast<int>(read_s16(cancel, i))));
+    }
+    assert(cancel_peak > 2000 && cancel_peak < 10000);
 }
 
 static void test_memory_store_and_pitch()

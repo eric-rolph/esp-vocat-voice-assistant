@@ -626,4 +626,65 @@ private:
     std::string active_response_id_;
 };
 
+/**
+ * Tracks the currently streaming response audio so barge-in can send response.cancel at most once
+ * and immediately discard any stale in-flight deltas belonging to a cancelled response before decode.
+ */
+class ResponseStreamTracker {
+public:
+    // Returns false when `response_id` matches an already-cancelled response (stale delta).
+    bool on_audio_delta(std::string_view response_id) {
+        if (!cancelled_response_id_.empty() && !response_id.empty() && response_id == cancelled_response_id_) {
+            return false;
+        }
+        if (response_id != active_response_id_) {
+            active_response_id_.assign(response_id);
+            cancelled_response_id_.clear();
+            cancel_sent_ = false;
+        }
+        streaming_ = true;
+        return true;
+    }
+
+    void on_stream_finished(std::string_view response_id = "") {
+        if (response_id.empty() || response_id == active_response_id_) {
+            streaming_ = false;
+        }
+    }
+
+    // Returns true once when a streaming response should be cancelled due to user barge-in or double-tap.
+    bool consume_cancel_on_barge_in() {
+        if (!streaming_ || cancel_sent_) {
+            return false;
+        }
+        cancel_sent_ = true;
+        streaming_ = false;
+        cancelled_response_id_ = active_response_id_;
+        return true;
+    }
+
+    void on_speech_started() {
+        if (streaming_ && !active_response_id_.empty()) {
+            cancelled_response_id_ = active_response_id_;
+        }
+        streaming_ = false;
+        cancel_sent_ = true;
+    }
+
+    void reset() {
+        streaming_ = false;
+        cancel_sent_ = false;
+        active_response_id_.clear();
+        cancelled_response_id_.clear();
+    }
+
+    bool is_streaming() const { return streaming_; }
+
+private:
+    bool streaming_ = false;
+    bool cancel_sent_ = false;
+    std::string active_response_id_;
+    std::string cancelled_response_id_;
+};
+
 } // namespace esp_brookesia::agent

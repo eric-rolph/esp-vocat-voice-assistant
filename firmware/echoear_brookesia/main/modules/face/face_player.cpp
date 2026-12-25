@@ -84,7 +84,7 @@ bool FacePlayer::start(const Config &config)
     // Pin FaceDraw to Core 0 and FaceHelp to Core 1 (both prio 3, below all audio/network/display tasks at 5..23)
     // so both cores cooperate on every frame without stalling AEC, Wi-Fi, or SPI DMA.
     if (xTaskCreatePinnedToCoreWithCaps(
-                send_task, "FaceSend", 2048, this, 7, nullptr, portNUM_PROCESSORS - 1, STACK_CAPS
+                send_task, "FaceSend", 3072, this, 7, nullptr, portNUM_PROCESSORS - 1, STACK_CAPS
             ) != pdPASS ||
             xTaskCreatePinnedToCoreWithCaps(
                 help_task, "FaceHelp", HELP_STACK_BYTES, this, 3, &helper, portNUM_PROCESSORS - 1, STACK_CAPS
@@ -185,6 +185,18 @@ void FacePlayer::quiet()
 {
     const std::lock_guard<std::mutex> lock(mutex_);
     mind_.quiet();
+}
+
+void FacePlayer::barge_in_listening()
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    mind_.barge_in_listening(now_ms());
+}
+
+void FacePlayer::clear_barge_in_listening()
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    mind_.clear_barge_in_listening();
 }
 
 void FacePlayer::reset()
