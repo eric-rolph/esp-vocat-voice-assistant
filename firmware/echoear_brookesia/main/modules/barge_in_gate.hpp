@@ -135,33 +135,45 @@ public:
         float sub_energy[4] = {0.0F, 0.0F, 0.0F, 0.0F};
         size_t sub_count[4] = {0, 0, 0, 0};
         uint32_t crossings = 0;
-        float prev_y = hpf_prev_out_;
+        const float alpha = config_.hpf_alpha;
+        float prev_in = hpf_prev_in_;
+        float prev_out = hpf_prev_out_;
+        float prev_y = prev_out;
+        uint8_t *dst = cleaned_.data();
 
-        for (size_t i = 0; i < samples; ++i) {
-            const float x = static_cast<float>(static_cast<int16_t>(
-                static_cast<uint16_t>(pcm[2 * i]) | (static_cast<uint16_t>(pcm[2 * i + 1]) << 8)
-            ));
-            const float y = config_.hpf_alpha * (hpf_prev_out_ + x - hpf_prev_in_);
-            hpf_prev_in_ = x;
-            hpf_prev_out_ = y;
+        // Split into 4 exact contiguous sub-frames to eliminate (i * 4) / samples division per sample.
+        for (size_t sub = 0; sub < 4; ++sub) {
+            const size_t s_begin = (sub * samples + 3) / 4;
+            const size_t s_end = ((sub + 1) * samples + 3) / 4;
+            float se = 0.0F;
+            for (size_t i = s_begin; i < s_end; ++i) {
+                const float x = static_cast<float>(static_cast<int16_t>(
+                    static_cast<uint16_t>(pcm[2 * i]) | (static_cast<uint16_t>(pcm[2 * i + 1]) << 8)
+                ));
+                const float y = alpha * (prev_out + x - prev_in);
+                prev_in = x;
+                prev_out = y;
 
-            const float clamped = std::clamp(y, -32768.0F, 32767.0F);
-            const auto s16 = static_cast<int16_t>(clamped);
-            cleaned_[2 * i] = static_cast<uint8_t>(s16 & 0xFF);
-            cleaned_[2 * i + 1] = static_cast<uint8_t>((s16 >> 8) & 0xFF);
+                const float clamped = y < -32768.0F ? -32768.0F : (y > 32767.0F ? 32767.0F : y);
+                const auto s16 = static_cast<int16_t>(clamped);
+                dst[2 * i] = static_cast<uint8_t>(s16 & 0xFF);
+                dst[2 * i + 1] = static_cast<uint8_t>((s16 >> 8) & 0xFF);
 
-            raw_energy += x * x;
-            const float y2 = clamped * clamped;
-            hpf_energy += y2;
-            const size_t sub = (i * 4) / samples;
-            sub_energy[sub] += y2;
-            sub_count[sub]++;
+                raw_energy += x * x;
+                const float y2 = clamped * clamped;
+                se += y2;
 
-            if (i > 0 && ((prev_y >= 0.0F && clamped < 0.0F) || (prev_y < 0.0F && clamped >= 0.0F))) {
-                crossings++;
+                if (i > 0 && ((prev_y >= 0.0F) != (clamped >= 0.0F))) {
+                    crossings++;
+                }
+                prev_y = clamped;
             }
-            prev_y = clamped;
+            sub_energy[sub] = se;
+            sub_count[sub] = s_end - s_begin;
+            hpf_energy += se;
         }
+        hpf_prev_in_ = prev_in;
+        hpf_prev_out_ = prev_out;
 
         const float rms = std::sqrt(hpf_energy / static_cast<float>(samples));
         const float zcr = samples > 1 ? static_cast<float>(crossings) / static_cast<float>(samples - 1) : 0.0F;
@@ -324,15 +336,71 @@ public:
                 static_cast<uint16_t>(pcm[2 * i]) | (static_cast<uint16_t>(pcm[2 * i + 1]) << 8)
             ));
             float v = x * scale;
-            const float mag = std::fabs(v);
-            if (mag > knee) {
-                const float over = mag - knee;
-                v = std::copysign(knee + room * over / (room + over), v);
+            if (v > knee) {
+                const float over = v - knee;
+                v = knee + room * over / (room + over);
+            } else if (v < -knee) {
+                const float over = -v - knee;
+                v = -(knee + room * over / (room + over));
             }
-            const auto s16 = static_cast<int16_t>(std::clamp(v, -32768.0F, 32767.0F));
+            const auto s16 = static_cast<int16_t>(v < -32768.0F ? -32768.0F : (v > 32767.0F ? 32767.0F : v));
             pcm[2 * i] = static_cast<uint8_t>(s16 & 0xFF);
             pcm[2 * i + 1] = static_cast<uint8_t>((s16 >> 8) & 0xFF);
         }
+    }
+
+    // Fused single-pass playback stage: AEC soft limiter + smooth barge-in ducking + subsampled speaker RMS.
+    // Replaces 3 separate passes over PSRAM PCM buffers in PlaySpeech.
+    static float limit_duck_and_rms(
+        uint8_t *pcm,
+        size_t size,
+        float current_gain,
+        float target_gain,
+        float &rms_out,
+        float scale = 0.55F,
+        float knee = 12000.0F,
+        float ceiling = 16000.0F
+    ) {
+        if (!pcm || size < 2) {
+            rms_out = 0.0F;
+            return target_gain;
+        }
+        const float room = std::max(1.0F, ceiling - knee);
+        const size_t samples = size / 2;
+        const bool flat_unity = std::fabs(target_gain - current_gain) < 1e-4F && std::fabs(target_gain - 1.0F) < 1e-4F;
+        const float step_g = flat_unity ? 0.0F : (target_gain - current_gain) / static_cast<float>(samples);
+        float g = flat_unity ? 1.0F : current_gain;
+        float energy = 0.0F;
+        size_t energy_count = 0;
+
+        for (size_t i = 0; i < samples; ++i) {
+            const float x = static_cast<float>(static_cast<int16_t>(
+                static_cast<uint16_t>(pcm[2 * i]) | (static_cast<uint16_t>(pcm[2 * i + 1]) << 8)
+            ));
+            float v = x * scale;
+            if (v > knee) {
+                const float over = v - knee;
+                v = knee + room * over / (room + over);
+            } else if (v < -knee) {
+                const float over = -v - knee;
+                v = -(knee + room * over / (room + over));
+            }
+            if (!flat_unity) {
+                g += step_g;
+                v *= g;
+            }
+            const float clamped = v < -32768.0F ? -32768.0F : (v > 32767.0F ? 32767.0F : v);
+            const auto s16 = static_cast<int16_t>(clamped);
+            pcm[2 * i] = static_cast<uint8_t>(s16 & 0xFF);
+            pcm[2 * i + 1] = static_cast<uint8_t>((s16 >> 8) & 0xFF);
+            if ((i & 3U) == 0U) {
+                const float fs = static_cast<float>(s16);
+                energy += fs * fs;
+                energy_count++;
+            }
+        }
+        rms_out = energy_count > 0 ? std::sqrt(energy / static_cast<float>(energy_count)) : 0.0F;
+        return target_gain;
     }
 
     // Smoothly ramps playback gain sample-by-sample from current_gain to target_gain across one PCM chunk

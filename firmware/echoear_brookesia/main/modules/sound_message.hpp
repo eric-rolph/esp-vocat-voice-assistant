@@ -49,9 +49,11 @@ inline std::optional<size_t> decode(std::string_view text, uint8_t *out, size_t 
         const uint8_t c = VALUES[in[2]];
         const uint8_t d = VALUES[in[3]];
         bad |= a | b | c | d;
-        out[0] = static_cast<uint8_t>((a << 2) | (b >> 4));
-        out[1] = static_cast<uint8_t>((b << 4) | (c >> 2));
-        out[2] = static_cast<uint8_t>((c << 6) | d);
+        const uint32_t bits = (static_cast<uint32_t>(a) << 18) | (static_cast<uint32_t>(b) << 12) |
+                              (static_cast<uint32_t>(c) << 6) | static_cast<uint32_t>(d);
+        out[0] = static_cast<uint8_t>(bits >> 16);
+        out[1] = static_cast<uint8_t>(bits >> 8);
+        out[2] = static_cast<uint8_t>(bits);
     }
     if (padding > 0) {
         const uint8_t a = VALUES[in[0]];

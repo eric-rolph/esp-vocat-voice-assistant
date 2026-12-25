@@ -2057,10 +2057,11 @@ void RealTimeAgent::play_task(void *arg)
                 if (!is_chime && !ducking) {
                     FacePlayer::get_instance().voice(piece.data(), size);
                 }
-                BargeInGate::limit_playback_for_aec(piece.data(), size);
                 const float target_duck = ducking ? 0.08F : 1.0F;
-                duck_gain = BargeInGate::duck_playback_smooth(piece.data(), size, duck_gain, target_duck);
-                self->update_speaker_level(piece.data(), size);
+                float spk_rms = 0.0F;
+                duck_gain = BargeInGate::limit_duck_and_rms(piece.data(), size, duck_gain, target_duck, spk_rms);
+                self->speaker_rms_.store(spk_rms);
+                self->last_speaker_ms_.store(static_cast<uint64_t>(esp_timer_get_time() / 1000));
             } else if (!self->barge_in_duck_.load()) {
                 duck_gain = 1.0F;
             }
