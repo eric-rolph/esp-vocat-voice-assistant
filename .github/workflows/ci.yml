@@ -38,6 +38,12 @@ jobs:
             -I firmware/echoear_brookesia/main/modules \
             tests/test_realtime_protocol.cpp -o /tmp/test_realtime_protocol
           /tmp/test_realtime_protocol
+      - name: Compile & run device tools unit tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I firmware/echoear_brookesia/main/modules \
+            tests/test_device_tools.cpp -o /tmp/test_device_tools
+          /tmp/test_device_tools
       - name: Compile & run voice pitch tests
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \

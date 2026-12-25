@@ -100,7 +100,7 @@ bool Display::start(const Config &config)
         connect_gesture_press_signal([is_face_touched](const GestureInfo & info) {
             if (is_face_touched(info)) {
                 FacePlayer::get_instance().touch_down(info.start_x, info.start_y);
-                esp_brookesia::agent::RealTimeAgent::get_instance().note_activity();
+                esp_brookesia::agent::RealTimeAgent::get_instance().on_screen_touch();
             }
         });
         // Monitor pressing event
@@ -140,9 +140,12 @@ bool Display::start(const Config &config)
             // BROOKESIA_LOGI("Gesture release: %1%", info);
 
             is_ui_state_action_triggered_ = false;
-            FacePlayer::get_instance().touch_up(
-                is_face_touched(info) && info.flags_short_duration && (info.distance_px < 14.0F)
-            );
+            const bool touched_face = is_face_touched(info);
+            const bool is_tap = touched_face && info.flags_short_duration && (info.distance_px < 14.0F);
+            FacePlayer::get_instance().touch_up(is_tap);
+            if (touched_face) {
+                esp_brookesia::agent::RealTimeAgent::get_instance().notice_touch(is_tap);
+            }
         };
         ui_state_gesture_release_connection_ = connect_gesture_release_signal(release_slot);
         BROOKESIA_CHECK_FALSE_RETURN(

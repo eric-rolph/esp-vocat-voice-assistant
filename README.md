@@ -12,7 +12,7 @@ Firmware that turns Espressif's ESP-VoCat v1.2 board (also called Echo Ear) into
 The board talks straight to OpenAI's Realtime API. You don't need a server or proxy, but you do need Wi-Fi and an OpenAI API key.
 
 > [!IMPORTANT]
-> **This is not an offline assistant.** It starts sending microphone audio to OpenAI as soon as it connects, without waiting for a wake word. After 90 seconds of silence it goes to sleep and stops sending until "Hi, ESP" wakes it.
+> **This is not an offline assistant.** It starts sending microphone audio to OpenAI as soon as it connects, without waiting for a wake word. After 90 seconds of silence it goes to sleep and stops sending until "Hey Mango" wakes it (or you tap the screen).
 >
 > **Your API key is stored on the board** as part of the firmware. Use a separate key that you can revoke, and don't share the board or its `build` files.
 
@@ -77,7 +77,7 @@ Open **Example Configuration**. Under **Enable OpenAI Realtime agent**, set:
 | **Kitten voice** | On by default. See [The face and voice](#the-face-and-voice) | `EXAMPLE_KITTEN_VOICE` |
 | **System prompt** | Default is a short prompt for a helpful, concise assistant | `EXAMPLE_AGENTS_REALTIME_SYSTEM_PROMPT` |
 | **Allow mic streaming during playback** | On by default, so you can interrupt it. Turn it off if it interrupts itself | `EXAMPLE_AGENTS_REALTIME_ENABLE_BARGE_IN` |
-| **Idle sleep timeout** | Default `90` seconds (`0` stays awake). Stops sending audio until "Hi, ESP" wakes it | `EXAMPLE_AGENTS_REALTIME_IDLE_SLEEP_SECONDS` |
+| **Idle sleep timeout** | Default `90` seconds (`0` stays awake). Stops sending audio until "Hey Mango" wakes it | `EXAMPLE_AGENTS_REALTIME_IDLE_SLEEP_SECONDS` |
 
 **If you already have an `sdkconfig` from an earlier build, change the model yourself.** That file keeps the old default, `gpt-4o-realtime-preview`, which OpenAI [shut down on 7 May 2026](https://developers.openai.com/api/docs/deprecations).
 
@@ -121,7 +121,8 @@ The board draws the face live from shapes, so there are no video clips to store.
 - **It talks.** Loud sounds open the mouth wide, "oo" makes it round and "ee" makes it wide. It closes between words.
 - **It has feelings.** The assistant picks one of 21 for each answer, by calling a function named `show_feeling`.
 - **It listens.** A ring around the screen moves with your voice. Then it looks up and thinks until the answer starts.
-- **It feels touch.** Stroke it, poke it, or let its eyes follow your finger. If you leave it alone, it falls asleep.
+- **It feels touch.** Stroke it, poke it, or let its eyes follow your finger. Tap the screen to wake it from sleep, and it can react to pets and pokes in conversation. If you leave it alone, it dims down like a nightlight and falls asleep.
+- **It controls itself by voice.** Ask it to change volume, screen brightness or fur colour (`apricot`, `midnight`, `blossom`), set or cancel countdown timers (up to 4, which wake it up when they finish), check device status (and battery when present), or go to sleep after saying goodnight.
 - **It feels movement.** The board's motion sensor tells it what you do, and it reacts to each movement in its own way:
 
 | What you do | What the kitten does |
@@ -137,7 +138,7 @@ The board draws the face live from shapes, so there are no video clips to store.
 
 Its eyes slide to the side you tilt it to. The assistant also gets a short note about the bigger movements, so it can mention them in its next answer.
 
-To open the settings, swipe in from the edge of the screen. Swipes that start in the middle stroke the face.
+To open the settings, swipe in from the edge of the screen. Swipes that start in the middle stroke the face. The factory reset button is hidden from Settings so Wi-Fi credentials and settings cannot be wiped by accident.
 
 Choose the fur colour in `idf.py menuconfig` under **Example Configuration**: Apricot, Midnight or Blossom. You can also switch off **React to movement** there, or the whole live face, which brings back Espressif's animated expressions. Those also stay in use on boards without a 360×360 SPI screen, and for messages about Wi-Fi and errors.
 
@@ -163,7 +164,7 @@ By default the microphone stays on while it talks, so you can interrupt it. With
 | [`firmware/echoear_proxy/`](firmware/echoear_proxy/) | Legacy ESP-IDF client. It also needs a relay server |
 | `firmware/src/` | Early push-to-talk code for the M5Stack Atom Echo |
 | [`server-micropython/`](server-micropython/) | Placeholder for the relay server. Its `app.py` is empty |
-| `tests/` | C++ tests for audio Base64, the Realtime message handling, the voice pitch, the barge-in gate, the movements and the face |
+| `tests/` | C++ tests for audio Base64, the Realtime message handling, device tools and timers, the voice pitch, the barge-in gate, the movements and the face |
 | `tools/pdm_diagnostics/` | PDM microphone test scripts |
 
 ## License

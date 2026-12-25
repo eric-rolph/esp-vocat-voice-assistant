@@ -48,7 +48,7 @@ extern "C" void __wrap_afe_config_print(const afe_config_t *afe_config)
         cfg->ns_init = false;      // avoid Core 1 starvation; server-side far_field NR handles background noise
         // Disable AFE AGC so quiet pauses and residual echo are not amplified before VoiceInput's fixed gain.
         cfg->agc_init = false;
-        cfg->vad_mode = VAD_MODE_4;
+        cfg->vad_mode = VAD_MODE_2;  // responsive on real speech over playback while BargeInGate rejects echo
         if (cfg->vad_min_speech_ms < 128) {
             cfg->vad_min_speech_ms = 128;  // filter out brief single-frame clicks/knocks
         }
