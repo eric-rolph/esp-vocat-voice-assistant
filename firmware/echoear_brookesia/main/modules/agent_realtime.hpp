@@ -13,6 +13,7 @@
 #include "voice_input.hpp"
 #include "barge_in_gate.hpp"
 #include "device_tools.hpp"
+#include "sound_chime.hpp"
 #include "wake_word.hpp"
 #include "sound_message.hpp"
 #include "motion/motion_sense.hpp"
@@ -82,6 +83,12 @@ private:
     void request_wakeup();
     void dim_for_sleep();
     void restore_brightness_on_wake();
+    void load_preferences();
+    void save_coat_nvs(int coat);
+    void save_timezone_nvs(const std::string &posix_tz, const std::string &label);
+    void save_idle_sleep_nvs(uint32_t seconds);
+    void sync_timer_face(uint64_t now_ms);
+    std::string format_current_time() const;
     void free_psram_buffers();
 
     esp_websocket_client_handle_t ws_client_ = nullptr;
@@ -138,7 +145,7 @@ private:
     std::mutex heard_mutex_;
     void *send_task_ = nullptr;
 
-    void measure_microphone(const uint8_t *data, size_t size, bool is_talking);
+    void measure_microphone(const uint8_t *data, size_t size, bool is_talking, float known_rms = -1.0F);
     float loudest_ = 0;
     float loudness_sum_ = 0;
     int loudness_count_ = 0;
@@ -151,6 +158,9 @@ private:
     SpeechReminder speech_reminder_;
     IdleSleepTimer idle_sleep_timer_;
     std::mutex idle_sleep_mutex_;
+    uint32_t idle_sleep_seconds_ = 90;
+    std::string tz_label_;
+    mutable std::mutex tz_mutex_;
     std::unordered_map<std::string, std::string> pending_tool_outputs_;
     device_tools::CountdownTimerQueue timers_;
     std::mutex timers_mutex_;

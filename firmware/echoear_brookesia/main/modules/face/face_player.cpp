@@ -243,6 +243,12 @@ void FacePlayer::touch_up(bool is_tap)
     }
 }
 
+void FacePlayer::set_timer(float progress, bool urgent)
+{
+    timer_progress_.store(std::clamp(progress, 0.0F, 1.0F));
+    timer_urgent_.store(urgent);
+}
+
 void FacePlayer::draw_bands(int thread, int stop_band)
 {
     while (true) {
@@ -339,6 +345,7 @@ void FacePlayer::draw_task(void *arg)
         if (poked) {
             face_poke();
         }
+        face_timer(self->timer_progress_.load(), self->timer_urgent_.load() ? 1 : 0);
         face_step(static_cast<float>(start_us - last_us) / 1.0e6F);
         last_us = start_us;
         face_prepare();
@@ -367,8 +374,9 @@ void FacePlayer::draw_task(void *arg)
                      static_cast<int>(drawing_ms / frames));
             frames = 0;
         }
-        // Always leave headroom for Core 0 idle/background tasks so the thread profiler never stalls UART.
-        vTaskDelay(pdMS_TO_TICKS(spent_ms + 3 < FRAME_MS ? FRAME_MS - spent_ms : 3));
+        // Pace asleep rendering at ~12 fps so Core 1 stays wide open for wake word; awake targets 30 fps.
+        const uint32_t target_frame_ms = (look.expression == FACE_ASLEEP) ? 83U : FRAME_MS;
+        vTaskDelay(pdMS_TO_TICKS(spent_ms + 1 < target_frame_ms ? target_frame_ms - spent_ms : 1));
     }
 }
 

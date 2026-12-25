@@ -326,6 +326,8 @@ static struct {
     float hear, hear_s;                   // loudness of the person talking
     float fx, fy; int follow;             // finger or face to follow
     float pet, poke, bit_in;
+    float timer_prog;
+    int timer_urgent;
     bit_t bits[MAX_BITS];
 } S;
 
@@ -368,6 +370,25 @@ void face_hear(float level) { S.hear = clamp_(level, 0, 1); }
 void face_look(float x, float y, int on) { S.fx = clamp_(x, -1, 1); S.fy = clamp_(y, -1, 1); S.follow = on; }
 void face_pet(float amount) { S.pet = min_(S.pet + amount, 1.6f); }
 void face_poke(void) { S.poke = 1; S.vel.squash = 1.9f; S.vel.y = 40; }
+void face_timer(float progress, int urgent)
+{
+    S.timer_prog = clamp_(progress, 0.0f, 1.0f);
+    S.timer_urgent = urgent ? 1 : 0;
+}
+
+// Clockwise turn angle in [0, 1) starting at 12 o'clock, plain C (<0.15 deg error).
+static inline float rim_oct(float z) { return 0.125f * z + 0.0435f * z * (1.0f - z); }
+static inline float rim_turn(float dx, float dy)
+{
+    float ax = fabs_(dx), ay = fabs_(dy);
+    if (ax == 0.0f && ay == 0.0f) return 0.0f;
+    if (dx >= 0.0f) {
+        if (dy < 0.0f) return ax <= ay ? rim_oct(ax / ay) : 0.25f - rim_oct(ay / ax);
+        return ay <= ax ? 0.25f + rim_oct(ay / ax) : 0.50f - rim_oct(ax / ay);
+    }
+    if (dy >= 0.0f) return ax <= ay ? 0.50f + rim_oct(ax / ay) : 0.75f - rim_oct(ay / ax);
+    return ay <= ax ? 0.75f + rim_oct(ay / ax) : 1.00f - rim_oct(ax / ay);
+}
 
 // ---------------------------------------------------------------- movement
 
@@ -772,15 +793,6 @@ static void build(void)
         }
     }
     small_things(c);
-
-    // A ring at the rim shows that it is listening.
-    if (S.expr == FACE_LISTENING) {
-        m_reset();
-        float k = 3 + S.hear_s * 10 + sin_(S.t * 3) * 0.8f;
-        begin(); oval_poly(180, 180, 181, 181, 0, 72); v(361, 180);
-        for (int i = 72; i >= 0; i--) { float g = 2 * PI * i / 72; v(180 + cos_(g) * (178 - k), 180 + sin_(g) * (178 - k)); }
-        end(c->glow, 0.9f, 0);
-    }
 }
 
 // ---------------------------------------------------------------- turning shapes into pixels
@@ -1259,6 +1271,82 @@ static void FACE_HOT draw_strip(int thread, int y0, int y1, uint16_t *out)
                 }
             }
             for (int x = s1 + 1; x <= hi; x++) { int a = COVERED(x) * al >> 8; if (a) BLEND(x, a); }
+        }
+
+        // Analytical rim overlays (zero polygon edges): listening ring and countdown timer arc.
+        if (S.expr == FACE_LISTENING || S.timer_prog > 0.001f) {
+            const float cx_mid = W * 0.5f, dy = y + 0.5f - H * 0.5f, dy2 = dy * dy;
+            if (S.expr == FACE_LISTENING) {
+                const float r_in = (178.0f - (3.0f + S.hear_s * 10.0f + sin_(S.t * 3.0f) * 0.8f)) * FACE_SCALE;
+                const float r_in2 = r_in * r_in;
+                const float r_lo2 = (r_in - 0.7f) * (r_in - 0.7f);
+                const float r_hi2 = (r_in + 0.7f) * (r_in + 0.7f);
+                const uint32_t c = roomy(coats[S.coat].glow);
+                const uint32_t rb = c & 0xFF00FF, cg = (c >> 8) & 255;
+                int l_end = to, r_start = to;
+                if (dy2 < r_in2) {
+                    const float hx = sqrt_(r_in2 - dy2) - 1.0f;
+                    l_end = min_(to, (int)(cx_mid - hx) + 2);
+                    r_start = max_(from, (int)(cx_mid + hx) - 1);
+                }
+                for (int seg = 0; seg < 2; seg++) {
+                    int x0 = seg == 0 ? from : r_start;
+                    int x1 = seg == 0 ? l_end : to;
+                    if (seg == 1 && r_start <= l_end) x0 = l_end;
+                    for (int x = x0; x < x1; x++) {
+                        float dx = x + 0.5f - cx_mid;
+                        float r2 = dx * dx + dy2;
+                        if (r2 <= r_lo2) continue;
+                        int a = 230;
+                        if (r2 < r_hi2) {
+                            float t = clamp_((sqrt_(r2) - (r_in - 0.7f)) * (1.0f / 1.4f), 0.0f, 1.0f);
+                            a = (int)(a * t);
+                        }
+                        if (a) BLEND(x, a);
+                    }
+                    if (l_end >= to) break;
+                }
+            }
+            if (S.timer_prog > 0.001f) {
+                const float k = (S.timer_urgent ? (8.5f + sin_(S.t * 9.0f) * 2.5f) : 6.5f) * FACE_SCALE;
+                const float r_in = 179.0f * FACE_SCALE - k;
+                const float r_in2 = r_in * r_in;
+                const float r_lo2 = (r_in - 0.7f) * (r_in - 0.7f);
+                const float r_hi2 = (r_in + 0.7f) * (r_in + 0.7f);
+                const uint32_t c_on = roomy(S.timer_urgent ? 0xFF6B4A : coats[S.coat].spark);
+                const uint32_t c_off = roomy(coats[S.coat].chalk);
+                const uint32_t rb_on = c_on & 0xFF00FF, cg_on = (c_on >> 8) & 255;
+                const uint32_t rb_off = c_off & 0xFF00FF, cg_off = (c_off >> 8) & 255;
+                const float prog = S.timer_prog;
+                int l_end = to, r_start = to;
+                if (dy2 < r_in2) {
+                    const float hx = sqrt_(r_in2 - dy2) - 1.0f;
+                    l_end = min_(to, (int)(cx_mid - hx) + 2);
+                    r_start = max_(from, (int)(cx_mid + hx) - 1);
+                }
+                for (int seg = 0; seg < 2; seg++) {
+                    int x0 = seg == 0 ? from : r_start;
+                    int x1 = seg == 0 ? l_end : to;
+                    if (seg == 1 && r_start <= l_end) x0 = l_end;
+                    for (int x = x0; x < x1; x++) {
+                        float dx = x + 0.5f - cx_mid;
+                        float r2 = dx * dx + dy2;
+                        if (r2 <= r_lo2) continue;
+                        const int active = rim_turn(dx, dy) <= prog;
+                        int a = active ? 245 : 55;
+                        if (r2 < r_hi2) {
+                            float t = clamp_((sqrt_(r2) - (r_in - 0.7f)) * (1.0f / 1.4f), 0.0f, 1.0f);
+                            a = (int)(a * t);
+                        }
+                        if (a) {
+                            const uint32_t rb = active ? rb_on : rb_off;
+                            const uint32_t cg = active ? cg_on : cg_off;
+                            BLEND(x, a);
+                        }
+                    }
+                    if (l_end >= to) break;
+                }
+            }
         }
 
         // To the screen's 16-bit colour, dithered to hide the steps.

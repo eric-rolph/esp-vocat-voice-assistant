@@ -51,8 +51,9 @@ Key modules under `firmware/echoear_brookesia/main/modules/`:
 | --- | --- |
 | `agent_realtime.cpp` / `.hpp` | Direct OpenAI Realtime WebSocket, audio tasks (`PlaySpeech`, `SendVoice`), `IdleSleepTimer` wiring, fatal error shutdown, `conversation.item.truncate`, `show_feeling` tool handling |
 | `realtime_protocol_utils.hpp` | Pure C++ helpers (host-tested): `WsTextFrameAccumulator`, `PlaybackWatchdog`, `SpeechReminder`, `IdleSleepTimer`, error classification, AEC/barge-in gating |
-| `wake_word.hpp` / `.cpp` | Offline `"Hey Mango"` / `"Hi Mango"` wake-word engine on ESP-SR MultiNet7 English (`mn7_en`), with host-tested `WakeChunkBuffer` |
-| `device_tools.hpp` | Pure C++ helpers (host-tested): percentage clamping, fur coat parsing (`apricot`/`midnight`/`blossom`), duration formatting, and fixed-capacity `CountdownTimerQueue` (up to 4 timers) |
+| `wake_word.hpp` / `.cpp` | Offline `"Hey Mango"` / `"Hi Mango"` / `"Okay Mango"` / `"Wake up Mango"` wake-word engine on ESP-SR MultiNet7 English (`mn7_en`), with host-tested `WakeChunkBuffer` |
+| `device_tools.hpp` | Pure C++ helpers (host-tested): percentage clamping, idle sleep clamping, timezone parsing, fur coat parsing (`apricot`/`midnight`/`blossom`), duration formatting, and fixed-capacity `CountdownTimerQueue` (up to 4 timers, with visual progress lookup) |
+| `sound_chime.hpp` | Pure C++ procedural 24 kHz chimes (`wake_chime`, `timer_chime`) pitch- and tempo-compensated for `VoicePitch` |
 | `echo_canceller.cpp` | Full-duplex AFE setup (`AFE_TYPE_FD`, `AEC_MODE_FD_HIGH_PERF`, `AEC_NLP_LEVEL_AGGR`, `VAD_MODE_2`, `vad_min_speech_ms = 128`, `se/ns/agc = false`) |
 | `barge_in_gate.hpp` | Pure C++ playback barge-in gate (120 Hz HPF, 360 ms tail, 600 ms peak speaker hold, spike-safe echo floor, ZCR/subframe/HPF checks, pre-roll flush) + `limit_playback_for_aec()` soft limiter (`scale = 0.55`, `knee = 12000`, `ceiling = 16000`) |
 | `voice_input.hpp` / `voice_pitch.hpp` | Post-AEC gain boost (`8×`) and pitch shifter (default `120%` with speech-rate compensation) |
@@ -69,9 +70,12 @@ Key modules under `firmware/echoear_brookesia/main/modules/`:
 - Say `"Hey Mango"`, tap the screen (suppressed from emitting a stray poke note), or let a countdown timer expire to wake it back up.
 - The Settings screen hides the Factory Reset button (`ScreenSettings::init_reset()`) so Wi-Fi credentials cannot be wiped accidentally.
 
-### Voice Device Tools & Tactile UX
-- `ASSISTANT_TOOLS` registers `show_feeling`, `set_volume`, `set_brightness`, `set_coat`, `set_timer`, `cancel_timer`, `go_to_sleep`, and `get_device_status` in `session.update` (`silence_duration_ms = 500`).
-- Countdown timers run via `esp_timer` and post expiry announcements to `get_task_scheduler()`, waking the assistant from sleep if needed.
+### Voice Device Tools, Chimes, Persistence & Tactile UX
+- `ASSISTANT_TOOLS` registers 11 tools in `session.update` (`silence_duration_ms = 750`): `show_feeling`, `set_volume`, `set_brightness`, `set_coat`, `set_timer`, `cancel_timer`, `go_to_sleep`, `get_device_status`, `get_current_time`, `set_timezone`, and `set_sleep_timeout`.
+- Fur coat, timezone (`setenv("TZ")` + `tzset()`), and idle sleep timeout persist in NVS namespace `"mango"`.
+- Countdown timers run via `esp_timer`, draw an analytical glowing rim arc via `face_timer()` (pulsing coral in the last 10 s), play `sound_chime::timer_chime()` on expiry, and post expiry announcements to `get_task_scheduler()`, waking the assistant from sleep if needed.
+- Waking plays a soft rising fifth (`sound_chime::wake_chime()`). While asleep, `FacePlayer` paces rendering at ~12 fps so Core 1 stays open for `mn7_en`.
+- Settings brightness/volume `+`/`-` buttons step by `5%` per tap.
 - Screen petting and poking send rate-limited `[square bracket]` context notes while awake (never while sleeping or speaking).
 
 ### Audio Format & OpenAI Realtime Protocol

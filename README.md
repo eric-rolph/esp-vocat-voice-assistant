@@ -120,9 +120,10 @@ The board draws the face live from shapes, so there are no video clips to store.
 
 - **It talks.** Loud sounds open the mouth wide, "oo" makes it round and "ee" makes it wide. It closes between words.
 - **It has feelings.** The assistant picks one of 21 for each answer, by calling a function named `show_feeling`.
-- **It listens.** A ring around the screen moves with your voice. Then it looks up and thinks until the answer starts.
-- **It feels touch.** Stroke it, poke it, or let its eyes follow your finger. Tap the screen to wake it from sleep, and it can react to pets and pokes in conversation. If you leave it alone, it dims down like a nightlight and falls asleep.
-- **It controls itself by voice.** Ask it to change volume, screen brightness or fur colour (`apricot`, `midnight`, `blossom`), set or cancel countdown timers (up to 4, which wake it up when they finish), check device status (and battery when present), or go to sleep after saying goodnight.
+- **It listens.** A smooth glowing ring around the rim moves with your voice. Then it looks up and thinks until the answer starts.
+- **It feels touch.** Stroke it, poke it, or let its eyes follow your finger. Tap the screen to wake it from sleep (with a soft rising chime), and it can react to pets and pokes in conversation. If you leave it alone, it dims down like a nightlight and falls asleep (rendering slows to ~12 fps while asleep to leave CPU open for wake-word detection).
+- **It controls itself by voice.** Ask it to change volume, screen brightness or fur colour (`apricot`, `midnight`, `blossom`), set or cancel countdown timers (up to 4, shown as a glowing arc around the rim that pulses coral in the last 10 s and rings with a chime when done), check the time, set your timezone, tune the auto-sleep timeout, check device status (and battery when present), or go to sleep after saying goodnight. Fur colour, timezone, and sleep timeout persist across reboots in NVS.
+- **Multiple wake phrases.** Say `"Hey Mango"`, `"Hi Mango"`, `"Okay Mango"`, or `"Wake up Mango"` while it sleeps.
 - **It feels movement.** The board's motion sensor tells it what you do, and it reacts to each movement in its own way:
 
 | What you do | What the kitten does |
@@ -138,7 +139,7 @@ The board draws the face live from shapes, so there are no video clips to store.
 
 Its eyes slide to the side you tilt it to. The assistant also gets a short note about the bigger movements, so it can mention them in its next answer.
 
-To open the settings, swipe in from the edge of the screen. Swipes that start in the middle stroke the face. The factory reset button is hidden from Settings so Wi-Fi credentials and settings cannot be wiped by accident.
+To open the settings, swipe in from the edge of the screen. Swipes that start in the middle stroke the face. Volume and brightness buttons step by 5% per tap, and the factory reset button is hidden from Settings so Wi-Fi credentials and settings cannot be wiped by accident.
 
 Choose the fur colour in `idf.py menuconfig` under **Example Configuration**: Apricot, Midnight or Blossom. You can also switch off **React to movement** there, or the whole live face, which brings back Espressif's animated expressions. Those also stay in use on boards without a 360×360 SPI screen, and for messages about Wi-Fi and errors.
 

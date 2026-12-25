@@ -107,9 +107,11 @@ bool WakeWord::init()
     esp_mn_commands_clear();
     const esp_err_t e1 = esp_mn_commands_add(1, "HEY MANGO");
     const esp_err_t e2 = esp_mn_commands_add(2, "HI MANGO");
-    if (e1 != ESP_OK || e2 != ESP_OK) {
-        ESP_LOGW(TAG, "esp_mn_commands_add returned e1=%s e2=%s",
-                 esp_err_to_name(e1), esp_err_to_name(e2));
+    const esp_err_t e3 = esp_mn_commands_add(3, "OKAY MANGO");
+    const esp_err_t e4 = esp_mn_commands_add(4, "WAKE UP MANGO");
+    if (e1 != ESP_OK || e2 != ESP_OK || e3 != ESP_OK || e4 != ESP_OK) {
+        ESP_LOGW(TAG, "esp_mn_commands_add returned e1=%s e2=%s e3=%s e4=%s",
+                 esp_err_to_name(e1), esp_err_to_name(e2), esp_err_to_name(e3), esp_err_to_name(e4));
     }
     esp_mn_error_t *err = esp_mn_commands_update();
     if (err && err->num > 0) {
@@ -139,7 +141,8 @@ bool WakeWord::init()
     mn_data_ = model_data;
     ready_ = true;
 
-    ESP_LOGI(TAG, "Ready: model=%s chunk=%u thresh=%.2f phrases=['HEY MANGO','HI MANGO'] "
+    ESP_LOGI(TAG, "Ready: model=%s chunk=%u thresh=%.2f "
+                  "phrases=['HEY MANGO','HI MANGO','OKAY MANGO','WAKE UP MANGO'] "
                   "internal=%u->%u PSRAM=%u->%u",
              mn_name,
              static_cast<unsigned>(chunk_buf_.chunk_samples()),

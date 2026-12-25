@@ -57,6 +57,7 @@ public:
     void touch_down(int x, int y);
     void touch_move(int x, int y);
     void touch_up(bool is_tap);
+    void set_timer(float progress, bool urgent);
 
 private:
     FacePlayer() = default;
@@ -71,6 +72,8 @@ private:
     std::atomic<bool> is_available_{false};
     std::atomic<bool> is_shown_{false};
     std::atomic<int> coat_value_{0};
+    std::atomic<float> timer_progress_{0.0F};
+    std::atomic<bool> timer_urgent_{false};
 
     std::mutex mutex_;  // for everything below up to the blank line
     FaceMind mind_;

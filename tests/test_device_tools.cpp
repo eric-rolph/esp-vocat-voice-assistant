@@ -5,9 +5,11 @@
 #include <cstdio>
 #include <string>
 
+#include <cmath>
 #include <vector>
 
 #include "device_tools.hpp"
+#include "sound_chime.hpp"
 #include "wake_word.hpp"
 
 using namespace esp_brookesia::agent::device_tools;
@@ -147,6 +149,89 @@ static void test_wake_chunk_buffer()
     assert(buf.available_samples() == 0);
 }
 
+static void test_idle_sleep_and_timezone()
+{
+    assert(clamp_idle_sleep_seconds(0) == 0);
+    assert(clamp_idle_sleep_seconds(-30) == 0);
+    assert(clamp_idle_sleep_seconds(5) == 15);
+    assert(clamp_idle_sleep_seconds(90) == 90);
+    assert(clamp_idle_sleep_seconds(9999) == 3600);
+
+    std::string posix, label;
+    assert(parse_timezone("Mountain", posix, label));
+    assert(posix == "MST7MDT,M3.2.0,M11.1.0");
+    assert(label.find("Denver") != std::string::npos);
+
+    assert(parse_timezone("  tokyo  ", posix, label));
+    assert(posix == "JST-9");
+
+    assert(parse_timezone("America/New York", posix, label));
+    assert(posix == "EST5EDT,M3.2.0,M11.1.0");
+
+    assert(parse_timezone("UTC0", posix, label));
+    assert(posix == "UTC0");
+
+    assert(parse_timezone("CST-8", posix, label));
+    assert(posix == "CST-8");
+
+    assert(!parse_timezone("", posix, label));
+    assert(!parse_timezone("   ", posix, label));
+    assert(!parse_timezone("not a real place", posix, label));
+    assert(!parse_timezone("ABC1\";rm -rf", posix, label));
+}
+
+static void test_timer_progress()
+{
+    CountdownTimerQueue q;
+    std::string msg;
+    float prog = -1.0F;
+    uint32_t rem = 99;
+    assert(!q.nearest_active_progress(0, prog, rem));
+    assert(prog == 0.0F && rem == 0U);
+
+    assert(q.add(1000, 20, "tea", msg));
+    assert(q.add(1000, 60, "soup", msg));
+
+    // At t=6000, tea has 15s left out of 20s -> 0.75.
+    assert(q.nearest_active_progress(6000, prog, rem));
+    assert(std::fabs(prog - 0.75F) < 0.01F);
+    assert(rem == 15U);
+
+    // At t=16000, tea has 5s left out of 20s -> 0.25.
+    assert(q.nearest_active_progress(16000, prog, rem));
+    assert(std::fabs(prog - 0.25F) < 0.01F);
+    assert(rem == 5U);
+}
+
+static void test_sound_chimes()
+{
+    auto read_s16 = [](const std::vector<uint8_t> &buf, size_t idx) -> int16_t {
+        return static_cast<int16_t>(
+            static_cast<uint16_t>(buf[2 * idx]) | (static_cast<uint16_t>(buf[2 * idx + 1]) << 8)
+        );
+    };
+
+    const auto wake100 = esp_brookesia::agent::sound_chime::wake_chime(100);
+    const auto wake120 = esp_brookesia::agent::sound_chime::wake_chime(120);
+    const auto timer120 = esp_brookesia::agent::sound_chime::timer_chime(120);
+
+    assert(!wake100.empty() && wake100.size() % 2 == 0);
+    assert(wake120.size() > wake100.size());  // pitch-compensated duration for VoicePitch(120%)
+    assert(timer120.size() > wake120.size());
+
+    // First and last samples fade cleanly near zero (no pop/click).
+    assert(std::abs(read_s16(wake120, 0)) < 50);
+    assert(std::abs(read_s16(wake120, wake120.size() / 2 - 1)) < 50);
+    assert(std::abs(read_s16(timer120, 0)) < 50);
+    assert(std::abs(read_s16(timer120, timer120.size() / 2 - 1)) < 50);
+
+    int peak = 0;
+    for (size_t i = 0; i < timer120.size() / 2; ++i) {
+        peak = std::max(peak, std::abs(static_cast<int>(read_s16(timer120, i))));
+    }
+    assert(peak > 3000 && peak < 15000);
+}
+
 int main()
 {
     test_compute_percent();
@@ -154,6 +239,9 @@ int main()
     test_format_duration_sec();
     test_countdown_timer_queue();
     test_wake_chunk_buffer();
+    test_idle_sleep_and_timezone();
+    test_timer_progress();
+    test_sound_chimes();
     std::puts("All device tools tests passed");
     return 0;
 }
