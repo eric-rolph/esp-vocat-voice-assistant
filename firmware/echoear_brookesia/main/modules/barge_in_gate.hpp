@@ -33,12 +33,12 @@ public:
         float echo_floor_max = 450.0F;
         float echo_floor_mult = 2.4F;
         // Floor proportional to 600 ms peak-held speaker RMS (covers decoder + I2S DMA + room reverb delay).
-        float speaker_echo_ratio = 0.22F;
+        float speaker_echo_ratio = 0.24F;
         // Consecutive speech frames (60 ms each) required to confirm barge-in during playback.
-        int confirm_frames_vad = 4;     // 240 ms sustained speech (rejects short echo syllables & knocks)
-        int confirm_frames_no_vad = 5;  // 300 ms when local AFE VAD explicitly reports silence
+        int confirm_frames_vad = 2;     // 120 ms after AFE VAD already requires 128 ms (~250 ms total)
+        int confirm_frames_no_vad = 4;  // 240 ms when local AFE VAD explicitly reports silence
         // Extra RMS multiplier required to override a negative local AFE VAD.
-        float no_vad_rms_mult = 1.45F;
+        float no_vad_rms_mult = 1.25F;
         // Hangover to keep streaming after barge-in opens so speech pauses don't clip the user's turn.
         uint64_t hangover_ms = 600;
         // Max pre-roll frames kept so the start of an interrupting word is not clipped when confirmed.

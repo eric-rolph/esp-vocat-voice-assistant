@@ -5,7 +5,10 @@
 #include <cstdio>
 #include <string>
 
+#include <vector>
+
 #include "device_tools.hpp"
+#include "wake_word.hpp"
 
 using namespace esp_brookesia::agent::device_tools;
 
@@ -108,12 +111,49 @@ static void test_countdown_timer_queue()
     assert(q.describe_active(7000) == "none");
 }
 
+static void test_wake_chunk_buffer()
+{
+    esp_brookesia::agent::WakeChunkBuffer buf(512);
+    assert(buf.chunk_samples() == 512);
+    assert(buf.available_samples() == 0);
+
+    // Feed 960 samples (60 ms at 16 kHz) with 8x gain and saturation check.
+    std::vector<uint8_t> pcm(960 * 2);
+    for (size_t i = 0; i < 960; ++i) {
+        const int16_t v = (i == 0) ? 1000 : (i == 1 ? 10000 : (i == 2 ? -10000 : 200));
+        pcm[2 * i] = static_cast<uint8_t>(v & 0xFF);
+        pcm[2 * i + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    }
+    buf.push_pcm16_le(pcm.data(), pcm.size(), 8.0F);
+    assert(buf.available_samples() == 960);
+
+    std::vector<int16_t> chunk(512);
+    assert(buf.pop_chunk(chunk.data()));
+    assert(chunk[0] == 8000);
+    assert(chunk[1] == 32767);
+    assert(chunk[2] == -32768);
+    assert(chunk[3] == 1600);
+    assert(buf.available_samples() == 448);
+    assert(!buf.pop_chunk(chunk.data()));
+
+    // Second push completes next chunk cleanly.
+    std::vector<uint8_t> pcm2(100 * 2, 0);
+    buf.push_pcm16_le(pcm2.data(), pcm2.size(), 1.0F);
+    assert(buf.available_samples() == 548);
+    assert(buf.pop_chunk(chunk.data()));
+    assert(buf.available_samples() == 36);
+
+    buf.reset();
+    assert(buf.available_samples() == 0);
+}
+
 int main()
 {
     test_compute_percent();
     test_coat_names();
     test_format_duration_sec();
     test_countdown_timer_queue();
+    test_wake_chunk_buffer();
     std::puts("All device tools tests passed");
     return 0;
 }

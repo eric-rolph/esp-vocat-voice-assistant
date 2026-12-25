@@ -13,6 +13,7 @@
 #include "voice_input.hpp"
 #include "barge_in_gate.hpp"
 #include "device_tools.hpp"
+#include "wake_word.hpp"
 #include "sound_message.hpp"
 #include "motion/motion_sense.hpp"
 #include <atomic>
@@ -92,6 +93,8 @@ private:
     std::atomic<bool> is_user_speaking_{false};
     std::atomic<bool> sleep_after_reply_{false};
     std::atomic<bool> did_dim_for_sleep_{false};
+    std::atomic<bool> mic_boosted_{false};
+    std::atomic<bool> woke_by_touch_{false};
     std::atomic<int> saved_brightness_{-1};
     std::atomic<bool> fatal_error_{false};
     std::atomic<uint64_t> last_audio_recv_time_{0};
@@ -122,6 +125,10 @@ private:
     std::atomic<float> speaker_rms_{0.0F};
     std::atomic<uint64_t> last_speaker_ms_{0};
     service::EventRegistry::SignalConnection afe_vad_connection_;
+    service::EventRegistry::SignalConnection wake_audio_connection_;
+    WakeWord wake_word_;
+    std::unique_ptr<ByteRing> wake_ring_;
+    std::mutex wake_ring_mutex_;
     VoiceInput voice_input_;
     BargeInGate barge_in_gate_;
     std::vector<uint8_t> voice_piece_;

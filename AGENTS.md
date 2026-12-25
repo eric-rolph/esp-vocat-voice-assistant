@@ -24,7 +24,7 @@ Direct ESP32-S3 voice assistant for Espressif's **ESP-VoCat v1.2** (EchoEar) tha
   - `ES8311` DAC + 3 W speaker (`PA` GPIO 15, `6.0 dB` amp gain)
   - `ES7210` ADC with two microphones + speaker loopback reference (`RMNN` layout)
 - **IMU:** `BMI270` motion sensor (`motion/bmi270_setup.h`)
-- **Wake Word:** ESP-SR WakeNet (`wn9_hiesp`, `"Hi, ESP"`)
+- **Wake Word:** ESP-SR MultiNet7 English (`mn7_en`, `"Hey Mango"` / `"Hi Mango"`, `3500K` `model` partition)
 
 ## Architecture
 
@@ -51,6 +51,7 @@ Key modules under `firmware/echoear_brookesia/main/modules/`:
 | --- | --- |
 | `agent_realtime.cpp` / `.hpp` | Direct OpenAI Realtime WebSocket, audio tasks (`PlaySpeech`, `SendVoice`), `IdleSleepTimer` wiring, fatal error shutdown, `conversation.item.truncate`, `show_feeling` tool handling |
 | `realtime_protocol_utils.hpp` | Pure C++ helpers (host-tested): `WsTextFrameAccumulator`, `PlaybackWatchdog`, `SpeechReminder`, `IdleSleepTimer`, error classification, AEC/barge-in gating |
+| `wake_word.hpp` / `.cpp` | Offline `"Hey Mango"` / `"Hi Mango"` wake-word engine on ESP-SR MultiNet7 English (`mn7_en`), with host-tested `WakeChunkBuffer` |
 | `device_tools.hpp` | Pure C++ helpers (host-tested): percentage clamping, fur coat parsing (`apricot`/`midnight`/`blossom`), duration formatting, and fixed-capacity `CountdownTimerQueue` (up to 4 timers) |
 | `echo_canceller.cpp` | Full-duplex AFE setup (`AFE_TYPE_FD`, `AEC_MODE_FD_HIGH_PERF`, `AEC_NLP_LEVEL_AGGR`, `VAD_MODE_2`, `vad_min_speech_ms = 128`, `se/ns/agc = false`) |
 | `barge_in_gate.hpp` | Pure C++ playback barge-in gate (120 Hz HPF, 360 ms tail, 600 ms peak speaker hold, spike-safe echo floor, ZCR/subframe/HPF checks, pre-roll flush) + `limit_playback_for_aec()` soft limiter (`scale = 0.55`, `knee = 12000`, `ceiling = 16000`) |
@@ -61,10 +62,12 @@ Key modules under `firmware/echoear_brookesia/main/modules/`:
 | `general_services.cpp` | Service initialization and audio decoder feeder task pinned to Core 0 |
 | `ai_agents.cpp` / `display/display.cpp` | Agent/emote glue, touch gestures (center resets idle timer and interacts with face; edge swipe opens settings) |
 
-### Auto-Sleep, Nightlight Dimming & Wake
-- `esp-brookesia` only starts its built-in `afe_wakeup_end_task_` after a `WakeStart` (`"Hi, ESP"`) event, so without an app-level timer the board would stream audio indefinitely from boot.
+### Auto-Sleep, Nightlight Dimming & `"Hey Mango"` Wake
+- `esp-brookesia`'s built-in WakeNet hook is disabled so its 10 s `afe_wakeup_end_task_` never conflicts with `IdleSleepTimer`.
 - `IdleSleepTimer` in `RealTimeAgent` arms in `on_startup()` and `on_wakeup()`, resets on speech, assistant audio, touches, and deliberate handling movements, and triggers `GeneralAction::Sleep` after `CONFIG_EXAMPLE_AGENTS_REALTIME_IDLE_SLEEP_SECONDS` (default `90 s`; `0` disables).
-- While asleep, `on_encoder_data_ready()` and `encode_and_send_audio()` stop sending microphone audio to OpenAI, queued frames are cleared, and the screen dims to `15%` like a nightlight (restoring the previous brightness on wake). Say `"Hi, ESP"` (WakeNet `wn9_hiesp`), tap the screen, or let a countdown timer expire to wake it back up.
+- While asleep, `on_encoder_data_ready()` and `encode_and_send_audio()` stop sending microphone audio to OpenAI, queued frames are cleared, the screen dims to `15%` like a nightlight (restoring the previous brightness on wake, and recovering `<= 20%` brightness on boot), and `SendVoice` feeds raw 16 kHz PCM into `WakeWord` (`mn7_en`, `"HEY MANGO"` / `"HI MANGO"`).
+- Say `"Hey Mango"`, tap the screen (suppressed from emitting a stray poke note), or let a countdown timer expire to wake it back up.
+- The Settings screen hides the Factory Reset button (`ScreenSettings::init_reset()`) so Wi-Fi credentials cannot be wiped accidentally.
 
 ### Voice Device Tools & Tactile UX
 - `ASSISTANT_TOOLS` registers `show_feeling`, `set_volume`, `set_brightness`, `set_coat`, `set_timer`, `cancel_timer`, `go_to_sleep`, and `get_device_status` in `session.update` (`silence_duration_ms = 500`).
@@ -101,8 +104,8 @@ cd firmware\echoear_brookesia
 idf.py gen-bmgr-config -b esp_vocat_board_v1_2   # once per clone before sdkconfig exists
 idf.py build                                     # or .\build.ps1
 
-# Fast app-only flash (adjust COM port as needed):
-python -m esptool --chip esp32s3 -p COM4 -b 460800 --before default_reset --after hard_reset write_flash --flash_mode dio --flash_size 16MB --flash_freq 80m 0xb0000 build\example_agent_chatbot.bin
+# Fast app-only flash (adjust COM port as needed; factory partition starts at 0x380000 with 3500K model partition):
+python -m esptool --chip esp32s3 -p COM4 -b 460800 --before default_reset --after hard_reset write_flash --flash_mode dio --flash_size 16MB --flash_freq 80m 0x380000 build\example_agent_chatbot.bin
 
 # Full flash:
 idf.py -p COM4 flash
@@ -127,8 +130,8 @@ python -m serial.tools.miniterm COM4 115200 --raw
 - `tests/test_face.cpp` (compiled against `face.c` with `gcc -std=gnu11`)
 
 ## Current Verified Status
-- **Live face speed:** ~`21–23 fps` at rest (`40–45 ms/frame`), `11–14 fps` on full talking turns (`7–8 fps` occasionally on very short 3–4 s turns).
+- **Live face speed:** ~`23–25 fps` at rest (`36–39 ms/frame`), `14–15 fps` on full talking turns.
 - **Full-duplex audio:** Soft playback limiter (`-5.2 dB`, soft knee `12000`, ceiling `16000`) keeps the 3 W speaker linear at volume `98/100` (cutting measured playback echo by ~83–86% avg); `BargeInGate` rejects knocks, thumps, clicks, and echo while allowing sustained human barge-in.
-- **Auto-sleep & WakeNet:** `IdleSleepTimer` sleeps after idle silence from boot (stopping uplink mic streaming) and WakeNet `wn9_hiesp` wakes on `"Hi, ESP"`.
+- **Auto-sleep & `"Hey Mango"` wake:** `IdleSleepTimer` sleeps after idle silence from boot (stopping uplink mic streaming) and offline MultiNet7 English (`mn7_en`) wakes on `"Hey Mango"` / `"Hi Mango"`.
 - **Reconnect hardening:** On WebSocket disconnect/close, `RealTimeAgent` clears `is_user_speaking_`, sets `playback_cancelled_`, resets `SpeechReminder`, clears buffered `heard_` mic frames, and guards `reset_speaking_state()` so a disconnect while asleep never re-enables listening.
-- **Known caveat — internal SRAM headroom:** Steady-state connected free internal SRAM is ~`24–26 KB` (~8–9%) at idle and dips to ~`20.8 KB` (~7%, ~`9.2 KB` largest contiguous block) during TLS bursts (with `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0`, AEC3, WakeNet `wn9_hiesp`, TLS, and 3×5.7 KB SPI DMA face buffers). Profiler thresholds in `main.cpp` are set to `5%` / `8 KB` to avoid false-alarm log spam while still catching real memory pressure.
+- **Known caveat — internal SRAM headroom:** Steady-state connected free internal SRAM is ~`24–26 KB` (~8–9%) at idle and dips to ~`20.8 KB` (~7%, ~`9.2 KB` largest contiguous block) during TLS bursts (with `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0`, AEC3, TLS, MultiNet7 EN (`~6.2 KB` internal + `~3.2 MB` PSRAM), and 3×5.7 KB SPI DMA face buffers). Profiler thresholds in `main.cpp` are set to `5%` / `8 KB` to avoid false-alarm log spam while still catching real memory pressure.

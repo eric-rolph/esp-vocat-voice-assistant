@@ -75,7 +75,7 @@ constexpr bool is_hardware_aec_active() {
 }
 
 constexpr const char *FACE_INSTRUCTIONS =
-    " You have a kitten's face on a small round screen. Start every answer by calling show_feeling once with the "
+    " Your name is Mango and you have a kitten's face on a small round screen. Start every answer by calling show_feeling once with the "
     "feeling that fits what you are about to say, and give your spoken answer in the same response. "
     "Never mention the function or read the feeling out. You can also control your own volume, screen brightness, "
     "fur color (apricot, midnight, or blossom), countdown timers, sleep mode, and check device status using your tools. "
@@ -84,7 +84,7 @@ constexpr const char *FACE_INSTRUCTIONS =
 
 #if CONFIG_EXAMPLE_KITTEN_VOICE
 constexpr const char *KITTEN_INSTRUCTIONS =
-    " Talk like a playful little kitten: a bright, light and lively voice, warm and curious, with a small giggle or a "
+    " Talk like a playful little kitten named Mango: a bright, light and lively voice, warm and curious, with a small giggle or a "
     "soft mew now and then. Be gentle when the subject is sad or serious. Always stay easy to understand, and put a "
     "helpful answer before the play.";
 #endif
@@ -170,7 +170,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "go_to_sleep",
-    "description": "Goes to sleep right after saying a brief goodnight. Say 'Hi, ESP' or tap the screen to wake up.",
+    "description": "Goes to sleep right after saying a brief goodnight. Say 'Hey Mango' or tap the screen to wake up.",
     "parameters": {
       "type": "object",
       "properties": {}
@@ -525,6 +525,7 @@ bool RealTimeAgent::on_activate()
     last_speaker_ms_.store(0);
 
     afe_vad_connection_.disconnect();
+    wake_audio_connection_.disconnect();
     using AudioHelper = esp_brookesia::service::helper::Audio;
     afe_vad_connection_ = AudioHelper::subscribe_event(
         AudioHelper::EventId::AFE_EventHappened,
@@ -539,6 +540,26 @@ bool RealTimeAgent::on_activate()
             } else if (afe_event == AudioHelper::AFE_Event::VAD_End) {
                 afe_vad_seen_.store(true);
                 afe_vad_active_.store(false);
+            }
+        }
+    );
+    wake_word_.init();
+    wake_audio_connection_ = AudioHelper::subscribe_event(
+        AudioHelper::EventId::EncoderDataReady,
+        [this](const std::string &, const service::RawBuffer &item) {
+            if (!is_sleeping_.load() || !wake_word_.is_ready() || !wake_ring_ ||
+                !item.data_ptr || item.data_size < 2) {
+                return;
+            }
+            {
+                const std::lock_guard<std::mutex> lock(wake_ring_mutex_);
+                if (wake_ring_->space() < item.data_size) {
+                    wake_ring_->clear();
+                }
+                wake_ring_->push(item.to_const_ptr<uint8_t>(), item.data_size);
+            }
+            if (send_task_) {
+                xTaskNotifyGive(static_cast<TaskHandle_t>(send_task_));
             }
         }
     );
@@ -690,6 +711,28 @@ bool RealTimeAgent::on_startup()
     }
 
     set_listening(true);
+    // Recover from being stuck dim if the board was power-cycled while asleep.
+    using DeviceHelper = service::helper::Device;
+    if (DeviceHelper::is_available()) {
+        DeviceHelper::call_function_async(
+            DeviceHelper::FunctionId::GetDisplayBacklightBrightness,
+            [this](service::FunctionResult &&result) {
+                if (!result.success || is_sleeping_.load()) {
+                    return;
+                }
+                const int cur = static_cast<int>(result.get_data<double>());
+                if (cur <= 20) {
+                    saved_brightness_.store(80);
+                    DeviceHelper::call_function_async(
+                        DeviceHelper::FunctionId::SetDisplayBacklightBrightness, 80
+                    );
+                    ESP_LOGI(TAG, "Restored dim boot brightness: %d -> 80", cur);
+                } else {
+                    saved_brightness_.store(cur);
+                }
+            }
+        );
+    }
     trigger_general_event(GeneralEvent::Started);
     return true;
 }
@@ -699,6 +742,12 @@ void RealTimeAgent::on_shutdown()
     ESP_LOGI(TAG, "Shutting down RealTimeAgent...");
     drop_speech();
     afe_vad_connection_.disconnect();
+    wake_audio_connection_.disconnect();
+    if (wake_ring_) {
+        const std::lock_guard<std::mutex> lock(wake_ring_mutex_);
+        wake_ring_->clear();
+    }
+    wake_word_.reset();
     playback_cancelled_.store(true);
 
     is_ws_connected_.store(false);
@@ -775,6 +824,11 @@ bool RealTimeAgent::on_sleep()
         const std::lock_guard<std::mutex> lock(heard_mutex_);
         heard_->clear();
     }
+    if (wake_ring_) {
+        const std::lock_guard<std::mutex> lock(wake_ring_mutex_);
+        wake_ring_->clear();
+    }
+    wake_word_.reset();
     barge_in_gate_.on_playback_stopped();
     drop_speech();
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
@@ -801,6 +855,11 @@ bool RealTimeAgent::on_wakeup()
     is_sleeping_.store(false);
     is_user_speaking_.store(false);
     sleep_after_reply_.store(false);
+    if (wake_ring_) {
+        const std::lock_guard<std::mutex> lock(wake_ring_mutex_);
+        wake_ring_->clear();
+    }
+    wake_word_.reset();
     barge_in_gate_.on_playback_stopped();
     {
         const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
@@ -838,6 +897,7 @@ void RealTimeAgent::on_screen_touch()
 {
     if (is_sleeping_.load()) {
         ESP_LOGI(TAG, "Screen tapped while asleep; waking up");
+        woke_by_touch_.store(true);
         request_wakeup();
     } else {
         note_activity();
@@ -846,6 +906,9 @@ void RealTimeAgent::on_screen_touch()
 
 void RealTimeAgent::notice_touch(bool is_poke)
 {
+    if (woke_by_touch_.exchange(false)) {
+        return;
+    }
     if (is_sleeping_.load() || is_speaking_.load() || !session_configured_.load()) {
         return;
     }
@@ -1360,9 +1423,18 @@ bool RealTimeAgent::start_playing()
         }
         heard_ = std::make_unique<ByteRing>(memory, HEARD_BYTES);
     }
+    static constexpr size_t WAKE_BYTES = 32 * 1024;  // 1 s of 16 kHz PCM for offline wake word, in PSRAM
+    if (!wake_ring_) {
+        auto *memory = static_cast<uint8_t *>(heap_caps_malloc(WAKE_BYTES, MALLOC_CAP_SPIRAM));
+        if (!memory) {
+            ESP_LOGE(TAG, "Not enough memory for wake word audio ring");
+            return false;
+        }
+        wake_ring_ = std::make_unique<ByteRing>(memory, WAKE_BYTES);
+    }
     TaskHandle_t task = nullptr;
     if (!send_task_ && xTaskCreatePinnedToCoreWithCaps(
-                send_task, "SendVoice", 8192, this, 8, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+                send_task, "SendVoice", 12288, this, 8, &task, tskNO_AFFINITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
             ) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start the task that sends the microphone's sound");
         return false;
@@ -1437,6 +1509,7 @@ void RealTimeAgent::quiet_microphone()
     }
     if (recorder->set_channel_gains({{0, GAIN_DB}, {1, GAIN_DB}})) {
         voice_input_.make_louder(LOUDER);
+        mic_boosted_.store(true);
         ESP_LOGI(TAG, "Microphone gain: %.0f dB, and %.0f times louder after the echo canceller", GAIN_DB, LOUDER);
     }
 }
@@ -1478,8 +1551,31 @@ void RealTimeAgent::send_task(void *arg)
     auto *self = static_cast<RealTimeAgent *>(arg);
     static constexpr size_t PIECE_BYTES = 2880;  // 60 ms
     std::vector<uint8_t> piece(PIECE_BYTES);
+    std::string phrase;
     while (true) {
         const uint32_t wait = self->connect_when_ready();
+        if (self->is_sleeping_.load()) {
+            size_t wake_size = 0;
+            if (self->wake_ring_) {
+                const std::lock_guard<std::mutex> lock(self->wake_ring_mutex_);
+                wake_size = self->wake_ring_->pop(piece.data(), piece.size());
+            }
+            if (wake_size > 0) {
+                float prob = 0.0F;
+                const float gain = self->mic_boosted_.load() ? 8.0F : 1.0F;
+                if (self->wake_word_.feed(piece.data(), wake_size, gain, phrase, prob)) {
+                    ESP_LOGI(TAG, "Wake word detected: %s (prob=%.2f)", phrase.c_str(), prob);
+                    if (self->wake_ring_) {
+                        const std::lock_guard<std::mutex> lock(self->wake_ring_mutex_);
+                        self->wake_ring_->clear();
+                    }
+                    self->request_wakeup();
+                }
+            } else {
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+            }
+            continue;
+        }
         size_t size = 0;
         {
             const std::lock_guard<std::mutex> lock(self->heard_mutex_);

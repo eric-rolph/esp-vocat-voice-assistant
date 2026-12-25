@@ -132,21 +132,31 @@ void test_playback_suppresses_echo_clicks_and_thumps()
         assert(is_all_zero(out));
     }
 
-    // 4. Brief 3-frame (180 ms) echo syllable burst -> does NOT confirm (< 4 frames).
+    // 4a. Brief 1-frame (60 ms) echo syllable burst with VAD -> does NOT confirm (< 2 frames).
     const auto burst = make_speech(7000.0);
-    for (int k = 0; k < 3; ++k, t += 60) {
+    {
         const auto st = gate.process(burst.data(), burst.size(), true, true, true, 6000.0F, t, out);
+        assert(st.decision == BargeInGate::Decision::Suppressed);
+        assert(is_all_zero(out));
+        t += 60;
+    }
+    assert(gate.process(echo.data(), echo.size(), true, true, true, 6000.0F, t, out).decision == BargeInGate::Decision::Suppressed);
+    t += 60;
+
+    // 4b. Brief 3-frame (180 ms) burst without VAD -> does NOT confirm (< 4 frames).
+    for (int k = 0; k < 3; ++k, t += 60) {
+        const auto st = gate.process(burst.data(), burst.size(), true, true, false, 6000.0F, t, out);
         assert(st.decision == BargeInGate::Decision::Suppressed);
         assert(is_all_zero(out));
     }
     // 5. Delayed peak speaker envelope holds threshold high for 600 ms after a loud speaker syllable.
-    const auto delayed_echo = make_speech(3200.0);  // ~1400 RMS (above min_barge_in_rms=650, below 8000*0.22=1760)
+    const auto delayed_echo = make_speech(3200.0);  // ~1400 RMS (above min_barge_in_rms=650, below 8000*0.24=1920)
     assert(gate.process(echo.data(), echo.size(), true, true, true, 8000.0F, t, out).decision == BargeInGate::Decision::Suppressed);
     t += 60;
     for (int k = 0; k < 8; ++k, t += 60) {
         const auto st = gate.process(delayed_echo.data(), delayed_echo.size(), true, true, true, 200.0F, t, out);
         assert(st.peak_speaker_rms >= 8000.0F);
-        assert(st.threshold >= 1700.0F);
+        assert(st.threshold >= 1850.0F);
         assert(st.decision == BargeInGate::Decision::Suppressed);
     }
     // Followed by quiet echo -> counter resets cleanly.
@@ -168,18 +178,17 @@ void test_sustained_human_barge_in_flushes_preroll()
         assert(st.decision == BargeInGate::Decision::Suppressed);
     }
 
-    // Now a human starts speaking over the assistant (strong speech ~2200 RMS > 7000*0.22=1540).
+    // Now a human starts speaking over the assistant (strong speech ~2200 RMS > 7000*0.24=1680).
     const auto user = make_speech(5000.0);
-    // Frames 1..3 buffer silently while confirming.
-    for (int k = 0; k < 3; ++k, t += 60) {
-        assert(gate.process(user.data(), user.size(), true, true, true, 7000.0F, t, out).decision == BargeInGate::Decision::Suppressed);
-    }
+    // Frame 1 buffers silently while confirming.
+    assert(gate.process(user.data(), user.size(), true, true, true, 7000.0F, t, out).decision == BargeInGate::Decision::Suppressed);
+    t += 60;
 
-    // Frame 4 (240 ms) confirms barge-in and flushes lead-in + 4 speech frames (5 frames total!).
+    // Frame 2 (120 ms post-VAD) confirms barge-in and flushes lead-in + 2 speech frames (3 frames total!).
     const auto trig = gate.process(user.data(), user.size(), true, true, true, 7000.0F, t, out);
     assert(trig.decision == BargeInGate::Decision::BargeInTriggered);
     assert(gate.is_barge_in_open());
-    assert(out.size() == 5 * user.size());
+    assert(out.size() == 3 * user.size());
     assert(pcm_rms(out) > 1500.0);
 
     // Subsequent frame streams immediately as PassThrough.
@@ -223,17 +232,17 @@ void test_negative_vad_requires_stronger_sustained_speech()
         gate.process(echo.data(), echo.size(), true, true, false, 5000.0F, t, out);
     }
 
-    // Moderate noise (~1100 RMS) when AFE VAD says silence -> stays suppressed even after 5 frames.
+    // Moderate noise (~1100 RMS) when AFE VAD says silence -> stays suppressed even after 4 frames (< 5000*0.24*1.25=1500).
     const auto moderate = make_speech(2500.0);
-    for (int k = 0; k < 5; ++k, t += 60) {
+    for (int k = 0; k < 4; ++k, t += 60) {
         const auto st = gate.process(moderate.data(), moderate.size(), true, true, false, 5000.0F, t, out);
         assert(st.decision == BargeInGate::Decision::Suppressed);
     }
 
-    // Very strong sustained speech (>1.45x threshold = 1595 RMS for 5 frames) can still override if VAD misses it.
+    // Very strong sustained speech (>1.25x threshold = 1500 RMS for 4 frames) can still override if VAD misses it.
     const auto loud = make_speech(5500.0);
     BargeInGate::Decision last = BargeInGate::Decision::Suppressed;
-    for (int k = 0; k < 5; ++k, t += 60) {
+    for (int k = 0; k < 4; ++k, t += 60) {
         last = gate.process(loud.data(), loud.size(), true, true, false, 5000.0F, t, out).decision;
     }
     assert(last == BargeInGate::Decision::BargeInTriggered);
@@ -258,15 +267,14 @@ void test_clipping_spike_does_not_poison_echo_floor()
     }
     assert(gate.echo_floor() <= 450.0F);
 
-    // Subsequent sustained human speech still triggers cleanly on frame 4.
+    // Subsequent sustained human speech still triggers cleanly on frame 2.
     const auto user = make_speech(4500.0);
-    for (int k = 0; k < 3; ++k, t += 60) {
-        assert(gate.process(user.data(), user.size(), true, true, true, 4000.0F, t, out).decision == BargeInGate::Decision::Suppressed);
-    }
+    assert(gate.process(user.data(), user.size(), true, true, true, 4000.0F, t, out).decision == BargeInGate::Decision::Suppressed);
+    t += 60;
     const auto trig = gate.process(user.data(), user.size(), true, true, true, 4000.0F, t, out);
     assert(trig.decision == BargeInGate::Decision::BargeInTriggered);
-    assert(trig.confirm_frames == 4);
-    assert(out.size() == 5 * user.size());
+    assert(trig.confirm_frames == 2);
+    assert(out.size() == 3 * user.size());
 }
 
 void test_limit_playback_for_aec()

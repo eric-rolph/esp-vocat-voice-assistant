@@ -452,33 +452,13 @@ bool ScreenSettings::init_reset()
 {
     BROOKESIA_LOG_TRACE_GUARD_WITH_THIS();
 
-    auto clicked_slot = +[](lv_event_t *event) {
-        BROOKESIA_LOG_TRACE_GUARD();
-
-        if (WifiHelper::is_running()) {
-            auto reset_result = WifiHelper::call_function_sync(WifiHelper::FunctionId::ResetData);
-            BROOKESIA_CHECK_FALSE_EXECUTE(reset_result, {}, {
-                BROOKESIA_LOGE("Failed to reset Wi-Fi data");
-            });
-        }
-
-        if (AgentHelper::is_running()) {
-            auto reset_result = AgentHelper::call_function_sync(AgentHelper::FunctionId::ResetData);
-            BROOKESIA_CHECK_FALSE_EXECUTE(reset_result, {}, {
-                BROOKESIA_LOGE("Failed to reset agent data");
-            });
-        }
-
-        {
-            auto reset_result = DeviceHelper::call_function_sync(DeviceHelper::FunctionId::ResetData);
-            BROOKESIA_CHECK_FALSE_EXECUTE(reset_result, {}, {
-                BROOKESIA_LOGE("Failed to reset device data");
-            });
-        }
-
-        esp_restart();
-    };
-    lv_obj_add_event_cb(ui_SettingsButtonResetBtn, clicked_slot, LV_EVENT_CLICKED, this);
+    // Hide the factory reset panel/button so Wi-Fi credentials and settings cannot be wiped by accident.
+    if (ui_SettingsPanelReset) {
+        lv_obj_add_flag(ui_SettingsPanelReset, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (ui_SettingsButtonResetBtn) {
+        lv_obj_add_flag(ui_SettingsButtonResetBtn, LV_OBJ_FLAG_HIDDEN);
+    }
 
     return true;
 }

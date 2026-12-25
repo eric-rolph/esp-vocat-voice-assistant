@@ -49,15 +49,10 @@ bool AI_Agents::init(const Config &config)
         return false;
     }
 
-    // Configure the AFE
+    // Configure the AFE (VAD only; custom "Hey Mango" wake word runs in RealTimeAgent via MultiNet7 EN,
+    // which also keeps esp-brookesia's 10s afe_wakeup_end_task_ from conflicting with IdleSleepTimer).
     AudioHelper::AFE_Config afe_config{
         .vad = AudioHelper::AFE_VAD_Config{},
-        .wakenet = AudioHelper::AFE_WakeNetConfig{
-            .model_partition_label = AUDIO_WAKEUP_WORD_MODEL_PARTITION_LABEL,
-            .mn_language = AUDIO_WAKEUP_WORD_MN_LANGUAGE,
-            .start_timeout_ms = config.afe_wakeup_start_timeout_ms,
-            .end_timeout_ms = config.afe_wakeup_end_timeout_ms,
-        },
     };
     auto set_afe_result = AudioHelper::call_function_sync(
                               AudioHelper::FunctionId::SetAFE_Config, BROOKESIA_DESCRIBE_TO_JSON(afe_config).as_object()
