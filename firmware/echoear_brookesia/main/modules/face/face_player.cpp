@@ -315,6 +315,26 @@ bool FacePlayer::set_ambient_mode(int mode)
     return true;
 }
 
+void FacePlayer::show_badge(std::string_view text, uint32_t accent_rgb, float duration_sec)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    const size_t n = std::min<size_t>(text.size(), 8);
+    for (size_t i = 0; i < n; ++i) {
+        badge_text_[i] = text[i];
+    }
+    badge_text_[n] = '\0';
+    badge_rgb_ = accent_rgb;
+    badge_duration_ = std::max(duration_sec, 0.2F);
+    badge_dirty_ = true;
+}
+
+void FacePlayer::set_clock(int hour24, int minute, bool show)
+{
+    clock_hour_.store(std::clamp(hour24, 0, 23));
+    clock_minute_.store(std::clamp(minute, 0, 59));
+    clock_show_.store(show);
+}
+
 void FacePlayer::draw_bands(int thread, int stop_band)
 {
     while (true) {
@@ -390,6 +410,10 @@ void FacePlayer::draw_task(void *arg)
         float toast_prog = 1.0F;
         float toast_dur = 0.95F;
         bool toast_rb = false;
+        bool badge_to_apply = false;
+        char badge_buf[10]{};
+        uint32_t badge_rgb = 0;
+        float badge_dur = 3.2F;
         {
             const std::lock_guard<std::mutex> lock(self->mutex_);
             look = self->mind_.look(now);
@@ -416,6 +440,15 @@ void FacePlayer::draw_task(void *arg)
                 toast_rb = self->toast_rainbow_;
                 self->toast_dirty_ = false;
             }
+            if (self->badge_dirty_) {
+                badge_to_apply = true;
+                for (size_t i = 0; i < sizeof(badge_buf); ++i) {
+                    badge_buf[i] = self->badge_text_[i];
+                }
+                badge_rgb = self->badge_rgb_;
+                badge_dur = self->badge_duration_;
+                self->badge_dirty_ = false;
+            }
             if (self->is_touched_ || std::fabs(self->lean_) < 0.15F) {
                 face_look(self->touch_x_ / 180.0F - 1.0F, self->touch_y_ / 180.0F - 1.0F, self->is_touched_);
             } else {
@@ -434,7 +467,13 @@ void FacePlayer::draw_task(void *arg)
         if (toast_to_apply) {
             face_toast(toast_rgb, toast_prog, toast_dur, toast_rb ? 1 : 0);
         }
+        if (badge_to_apply) {
+            face_badge(badge_buf, badge_rgb, badge_dur);
+        }
         face_ambient(self->ambient_mode_.load());
+        if (self->clock_hour_.load() >= 0) {
+            face_clock(self->clock_hour_.load(), self->clock_minute_.load(), self->clock_show_.load() ? 1 : 0);
+        }
         face_expression(look.expression);
         face_talk(look.talk, look.shape);
         face_hear(look.hear);

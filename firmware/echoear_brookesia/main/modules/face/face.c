@@ -371,6 +371,14 @@ static struct {
     float toast_t, toast_dur, toast_prog;
     uint32_t toast_rgb;
     uint8_t toast_rainbow, ambient;
+    int prev_coat;
+    float coat_blend;
+    char badge[10];
+    uint32_t badge_rgb;
+    float badge_t, badge_dur;
+    int clock_h, clock_m;
+    uint8_t clock_show;
+    float firefly_in, firefly_t, firefly_life;
     bit_t bits[MAX_BITS];
 } S;
 static uint8_t rim_active;
@@ -392,11 +400,14 @@ void face_init(uint32_t seed)
     int costume_color = S.costume_color;
     __builtin_memset(&S, 0, sizeof S);
     S.coat = coat;
+    S.prev_coat = coat;
+    S.coat_blend = 1.0f;
     S.costume = costume;
     S.costume_color = costume_color;
     S.now = pose_for(FACE_NEUTRAL);
     S.blink_in = 1.2f;
     S.look_in = 1.5f;
+    S.firefly_in = 8.0f;
 }
 void face_expression(int e)
 {
@@ -412,7 +423,18 @@ void face_expression(int e)
     if (e == FACE_EXCITED || e == FACE_HAPPY || e == FACE_GIGGLING) S.vel.squash = -0.9f;
 }
 int face_current(void) { return S.expr; }
-void face_coat(int c) { if (c >= 0 && c < FACE_COATS) S.coat = c; }
+void face_coat(int c)
+{
+    if (c < 0 || c >= FACE_COATS || c == S.coat) return;
+    if (S.t > 0.05f) {
+        S.prev_coat = S.coat;
+        S.coat_blend = 0.0f;
+    } else {
+        S.prev_coat = c;
+        S.coat_blend = 1.0f;
+    }
+    S.coat = c;
+}
 void face_costume(int costume)
 {
     const int next = costume ? 1 : 0;
@@ -422,10 +444,11 @@ void face_costume(int costume)
     S.vel.y = next ? -70.0f : 30.0f;
     S.blink = 0.001f;
     if (next) {
-        for (int i = 0; i < 6; i++) {
-            float a = (2.0f * PI * i) / 6.0f - PI * 0.5f;
+        for (int i = 0; i < 10; i++) {
+            float a = (2.0f * PI * i) / 10.0f - PI * 0.5f;
+            float sp = (i & 1) ? 46.0f : 38.0f;
             add_bit(B_STAR, 180.0f + cos_(a) * 112.0f, 168.0f + sin_(a) * 86.0f,
-                    cos_(a) * 42.0f, sin_(a) * 34.0f, 0.9f, 13.0f, (i & 1) ? 2.4f : -2.4f);
+                    cos_(a) * sp, sin_(a) * (sp * 0.82f), 0.95f, (i & 1) ? 14.0f : 11.0f, (i & 1) ? 2.6f : -2.4f);
         }
     }
 }
@@ -475,6 +498,31 @@ int face_get_ambient(void)
 {
     return (int)S.ambient;
 }
+void face_badge(const char *text, uint32_t accent_rgb, float duration_sec)
+{
+    if (!text) {
+        S.badge_t = 0.0f;
+        S.badge[0] = '\0';
+        return;
+    }
+    int n = 0;
+    while (text[n] && n < 8) {
+        char ch = text[n];
+        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+        const int ok = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ':' || ch == '-' || ch == ' ';
+        S.badge[n++] = ok ? ch : ' ';
+    }
+    S.badge[n] = '\0';
+    S.badge_rgb = accent_rgb;
+    S.badge_dur = max_(duration_sec, 0.2f);
+    S.badge_t = n > 0 ? S.badge_dur : 0.0f;
+}
+void face_clock(int hour24, int minute, int show)
+{
+    S.clock_h = hour24 < 0 ? 0 : (hour24 > 23 ? 23 : hour24);
+    S.clock_m = minute < 0 ? 0 : (minute > 59 ? 59 : minute);
+    S.clock_show = show ? 1 : 0;
+}
 
 // Clockwise turn angle in [0, 1) starting at 12 o'clock, plain C (<0.15 deg error).
 static inline float rim_oct(float z) { return 0.125f * z + 0.0435f * z * (1.0f - z); }
@@ -508,6 +556,12 @@ void face_step(float dt)
     if (S.toast_t > 0.0f) {
         S.toast_t = max_(0.0f, S.toast_t - dt);
     }
+    if (S.badge_t > 0.0f) {
+        S.badge_t = max_(0.0f, S.badge_t - dt);
+    }
+    if (S.coat_blend < 1.0f) {
+        S.coat_blend = min_(1.0f, S.coat_blend + dt * (1.0f / 0.45f));
+    }
     float t = S.t;
     int petted = S.pet > 0.45f, e = petted ? FACE_PROUD : S.expr;
     pose_t p = pose_for(e);
@@ -529,6 +583,25 @@ void face_step(float dt)
     }
     if (S.follow) { p.gx = S.fx; p.gy = S.fy; p.roll += S.fx * 0.05f; p.x += S.fx * 7; p.y += S.fy * 5; }
     else { p.gx = clamp_(p.gx + S.lookx, -1, 1); p.gy = clamp_(p.gy + S.looky, -1, 1); p.x += p.gx * 5; p.y += p.gy * 3; }
+
+    // Living idle moment: occasional drifting firefly in the upper sky for Mango's eyes to track.
+    if ((e == FACE_NEUTRAL || e == FACE_CURIOUS) && !S.follow && S.speak <= 0.01f && !petted) {
+        if (S.firefly_t > 0.0f) {
+            S.firefly_t = max_(0.0f, S.firefly_t - dt);
+            float u = 1.0f - (S.firefly_t / max_(S.firefly_life, 0.1f));
+            float ffx = sin_(u * 2.0f * PI) * 0.68f;
+            float ffy = -0.58f + sin_(u * 4.0f * PI) * 0.16f;
+            p.gx = clamp_(mix_(p.gx, ffx, 0.85f), -1.0f, 1.0f);
+            p.gy = clamp_(mix_(p.gy, ffy, 0.85f), -1.0f, 1.0f);
+            p.roll += ffx * 0.05f;
+        } else if ((S.firefly_in -= dt) < 0.0f) {
+            S.firefly_life = 4.2f;
+            S.firefly_t = 4.2f;
+            S.firefly_in = rnd2(12.0f, 20.0f);
+        }
+    } else {
+        S.firefly_t = 0.0f;
+    }
 
     // Breathing, slower and deeper when asleep.
     float slow = e == FACE_ASLEEP ? 1.5f : e == FACE_SLEEPY ? 1.9f : 2.5f, deep = e == FACE_ASLEEP ? 2.6f : 1.3f;
@@ -998,6 +1071,16 @@ static void build(void)
         }
     }
     small_things(c);
+    if (S.firefly_t > 0.0f) {
+        float u = 1.0f - (S.firefly_t / max_(S.firefly_life, 0.1f));
+        float fa = min_(1.0f, u * 5.0f) * min_(1.0f, (1.0f - u) * 5.0f);
+        float fx = 180.0f + sin_(u * 2.0f * PI) * 112.0f;
+        float fy = 82.0f + sin_(u * 4.0f * PI) * 26.0f;
+        float pulse = 0.78f + 0.22f * sin_(S.t * 10.0f);
+        m_reset();
+        begin(); oval(fx, fy, 11.0f * pulse, 11.0f * pulse, 0, 12); end(0xFFF3A6, 0.42f * fa, 0);
+        begin(); oval(fx, fy, 4.0f, 4.0f, 0, 10); end(0xFFFFFF, 0.95f * fa, 0);
+    }
 }
 
 // ---------------------------------------------------------------- turning shapes into pixels
@@ -1253,6 +1336,167 @@ static void FACE_HOT FACE_NOINLINE row_to_565(const uint32_t *row, const uint32_
     if (to < W) memset(out + to, 0, (size_t)(W - to) * sizeof(uint16_t));
 }
 
+// Compact 5x7 font & translucent chin HUD pill / Always-On sleep clock (Flash-only, +0 B IRAM).
+static void FACE_NOINLINE glyph_5x7(char ch, uint8_t rows[7])
+{
+    static const uint8_t DIG[10][7] = {
+        {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}, // 0
+        {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}, // 1
+        {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}, // 2
+        {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}, // 3
+        {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}, // 4
+        {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}, // 5
+        {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}, // 6
+        {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}, // 7
+        {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}, // 8
+        {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}, // 9
+    };
+    static const uint8_t ALPHA[26][7] = {
+        {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}, // A
+        {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}, // B
+        {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}, // C
+        {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}, // D
+        {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}, // E
+        {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}, // F
+        {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}, // G
+        {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}, // H
+        {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}, // I
+        {0x07,0x02,0x02,0x02,0x02,0x12,0x0C}, // J
+        {0x11,0x12,0x14,0x18,0x14,0x12,0x11}, // K
+        {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}, // L
+        {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}, // M
+        {0x11,0x19,0x15,0x13,0x11,0x11,0x11}, // N
+        {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}, // O
+        {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}, // P
+        {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}, // Q
+        {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}, // R
+        {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}, // S
+        {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}, // T
+        {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}, // U
+        {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}, // V
+        {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}, // W
+        {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}, // X
+        {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}, // Y
+        {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}, // Z
+    };
+    if (ch >= '0' && ch <= '9') {
+        for (int i = 0; i < 7; i++) rows[i] = DIG[ch - '0'][i];
+    } else if (ch >= 'A' && ch <= 'Z') {
+        for (int i = 0; i < 7; i++) rows[i] = ALPHA[ch - 'A'][i];
+    } else if (ch == ':') {
+        static const uint8_t COL[7] = {0x00,0x04,0x04,0x00,0x04,0x04,0x00};
+        for (int i = 0; i < 7; i++) rows[i] = COL[i];
+    } else if (ch == '-') {
+        static const uint8_t DSH[7] = {0x00,0x00,0x00,0x1F,0x00,0x00,0x00};
+        for (int i = 0; i < 7; i++) rows[i] = DSH[i];
+    } else {
+        for (int i = 0; i < 7; i++) rows[i] = 0;
+    }
+}
+
+static void FACE_NOINLINE draw_badge_pill(uint32_t *row, int y, int from, int to)
+{
+    char txt[10];
+    uint32_t accent = S.badge_rgb;
+    float fade = 1.0f;
+    if (S.badge_t > 0.001f && S.badge[0]) {
+        int i = 0;
+        while (S.badge[i] && i < 8) { txt[i] = S.badge[i]; i++; }
+        txt[i] = '\0';
+        fade = min_(1.0f, (S.badge_dur - S.badge_t) * 10.0f) * min_(1.0f, S.badge_t * 3.0f);
+    } else if (S.clock_show && S.expr == FACE_ASLEEP) {
+        int h12 = S.clock_h % 12;
+        if (h12 == 0) h12 = 12;
+        int n = 0;
+        if (h12 >= 10) txt[n++] = (char)('0' + (h12 / 10));
+        txt[n++] = (char)('0' + (h12 % 10));
+        txt[n++] = ':';
+        txt[n++] = (char)('0' + (S.clock_m / 10));
+        txt[n++] = (char)('0' + (S.clock_m % 10));
+        txt[n] = '\0';
+        accent = 0xFFD166;
+        fade = 0.78f + 0.12f * sin_(S.t * 1.5f);
+    } else {
+        return;
+    }
+
+    int len = 0;
+    while (txt[len]) len++;
+    if (len == 0) return;
+
+    const int sc = (len <= 5 ? 4 : 3) * FACE_SCALE;
+    const int gap = 1 * sc;
+    const int gw = 5 * sc;
+    const int text_w = len * gw + (len - 1) * gap;
+    const int text_h = 7 * sc;
+    const int pad_x = 12 * FACE_SCALE;
+    const int pad_y = 8 * FACE_SCALE;
+    const int pill_w = text_w + pad_x * 2;
+    const int pill_h = text_h + pad_y * 2;
+    const int cy_p = 294 * FACE_SCALE;
+    const int y_top = cy_p - pill_h / 2;
+    const int y_bot = y_top + pill_h;
+    if (y < y_top || y >= y_bot) return;
+
+    const int cx_p = W / 2;
+    const int x_l = max_(from, cx_p - pill_w / 2);
+    const int x_r = min_(to, cx_p + pill_w / 2);
+    const float rad = (float)pill_h * 0.5f;
+    const float dy_p = (float)y + 0.5f - (float)cy_p;
+    const float inner_lx = (float)(cx_p - pill_w / 2) + rad;
+    const float inner_rx = (float)(cx_p + pill_w / 2) - rad;
+    const float border_in = max_(1.0f, rad - 2.6f * FACE_SCALE);
+    const float r2_out = rad * rad;
+    const float r2_in = border_in * border_in;
+
+    const uint32_t bg_c = roomy(0x0E172A);
+    const uint32_t bd_c = roomy(accent);
+    const uint32_t tx_c = roomy(0xFFFFFF);
+    const int gy_row = (y - (cy_p - text_h / 2)) / sc;
+    const int in_ty = (y >= cy_p - text_h / 2) && (y < cy_p - text_h / 2 + text_h) && gy_row >= 0 && gy_row < 7;
+    const int tx_start = cx_p - text_w / 2;
+    const int stride = gw + gap;
+    uint8_t glyph_row_bits[8] = {0};
+    if (in_ty) {
+        for (int i = 0; i < len; i++) {
+            uint8_t gr[7];
+            glyph_5x7(txt[i], gr);
+            glyph_row_bits[i] = gr[gy_row];
+        }
+    }
+
+    for (int x = x_l; x < x_r; x++) {
+        float px = (float)x + 0.5f;
+        float dx_cap = px < inner_lx ? (px - inner_lx) : (px > inner_rx ? (px - inner_rx) : 0.0f);
+        float d2 = dx_cap * dx_cap + dy_p * dy_p;
+        if (d2 > r2_out) continue;
+        uint32_t col = bg_c;
+        int alpha = (int)(205.0f * fade);
+        if (d2 >= r2_in) {
+            col = bd_c;
+            alpha = (int)(240.0f * fade);
+        } else if (in_ty && x >= tx_start && x < tx_start + text_w) {
+            int rel = x - tx_start;
+            int ci = rel / stride;
+            int local_x = rel - ci * stride;
+            if (ci < len && local_x < gw) {
+                int bit = 4 - (local_x / sc);
+                if (glyph_row_bits[ci] & (1u << bit)) {
+                    col = tx_c;
+                    alpha = (int)(255.0f * fade);
+                }
+            }
+        }
+        if (alpha > 0) {
+            uint32_t o = row[x], z = (uint32_t)alpha, n = 256 - z;
+            uint32_t rb = col & 0xFF00FF, cg = (col >> 8) & 255;
+            int og = (int)((o >> 8) & 255);
+            row[x] = ((((o & 0xFF00FF) * n + rb * z) >> 8) & 0xFF00FF) |
+                     ((uint32_t)(og + (((int)cg - og) * (int)z >> 8)) << 8 & 0x00FF00);
+        }
+    }
+}
+
 // Out-of-line flash/I-cache helper: keeps ~4-5 KB of analytical rim code out of precious internal IRAM.
 static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int to)
 {
@@ -1481,6 +1725,9 @@ static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int 
             }
             if (l_end >= to) break;
         }
+    }
+    if (S.badge_t > 0.001f || (S.clock_show && S.expr == FACE_ASLEEP)) {
+        draw_badge_pill(row, y, from, to);
     }
 }
 
@@ -1778,6 +2025,16 @@ void FACE_NOINLINE face_rows_on(int thread, int y0, int y1, uint16_t *out)
 }
 void face_rows(int y0, int y1, uint16_t *out) { face_rows_on(0, y0, y1, out); }
 
+static uint32_t fur_color_for(int cidx, int q, float phase)
+{
+    if (cidx == 5) {
+        float u = (float)q * (1.0f / 256.0f);
+        return hsv_rgb(phase + u * 0.85f, 0.28f + 0.56f * u, 1.00f - 0.08f * u);
+    }
+    const coat_t *c = &coats[(cidx >= 0 && cidx < FACE_COATS) ? cidx : 0];
+    return between(c->mid, c->edge, q * q >> 8);
+}
+
 void face_prepare(void)
 {
     static int ready, coat = -1;
@@ -1808,24 +2065,25 @@ void face_prepare(void)
         for (int t = 0; t <= 256; t++) rad_curve[t] = (uint16_t)(t * (512 - t) >> 8);
         ready = 1;
     }
-    if (S.coat == 5) {
-        float phase = S.t * 0.14f;
+    const float phase = S.t * 0.14f;
+    if (S.coat_blend < 0.999f) {
+        const int bq = (int)(smooth_(S.coat_blend) * 256.0f);
         for (int q = 0; q <= 256; q++) {
-            float u = (float)q * (1.0f / 256.0f);
-            float h = phase + u * 0.85f;
-            float sat = 0.28f + 0.56f * u;
-            float val = 1.00f - 0.08f * u;
-            fur[q] = roomy(hsv_rgb(h, sat, val));
+            uint32_t c_prev = fur_color_for(S.prev_coat, q, phase);
+            uint32_t c_curr = fur_color_for(S.coat, q, phase);
+            fur[q] = roomy(between(c_prev, c_curr, bq));
         }
-        coat = 5;
-    } else if (coat != S.coat) {
-        const coat_t *c = &coats[S.coat];
-        for (int q = 0; q <= 256; q++) fur[q] = roomy(between(c->mid, c->edge, q * q >> 8));
+        coat = -1;
+    } else if (S.coat == 5 || coat != S.coat) {
+        for (int q = 0; q <= 256; q++) {
+            fur[q] = roomy(fur_color_for(S.coat, q, phase));
+        }
         coat = S.coat;
     }
     build();
     rim_active = (uint8_t)(S.expr == FACE_LISTENING || S.timer_prog > 0.001f ||
-                           S.connecting || S.toast_t > 0.001f || S.ambient != 0);
+                           S.connecting || S.toast_t > 0.001f || S.ambient != 0 ||
+                           S.badge_t > 0.001f || (S.clock_show && S.expr == FACE_ASLEEP));
     for (int i = 0; i < nshapes; i++) {
         shape_t *s = &shapes[i];
         s->c0 = roomy(s->c0); s->c1 = roomy(s->c1);

@@ -605,6 +605,97 @@ void test_v4_helpers_modes_chimes_and_visuals()
     face_ambient(0);
 }
 
+void test_aaa_studio_visuals_and_helpers()
+{
+    // 1. Roll badge & 12-hour desk clock formatting helpers.
+    assert(format_roll_badge("flipped coin: heads") == "HEADS");
+    assert(format_roll_badge("flipped coin: tails") == "TAILS");
+    assert(format_roll_badge("rolled d20: 17") == "D20: 17");
+    assert(format_roll_badge("rolled d6: 6") == "D6: 6");
+    assert(format_roll_badge("rolled d100: 99") == "D100: 99");
+    assert(format_roll_badge("rolled d1000: 999") == "999");
+    assert(format_roll_badge("picked 1-100: 42") == "42");
+    assert(format_clock_12h(0, 5) == "12:05");
+    assert(format_clock_12h(9, 30) == "9:30");
+    assert(format_clock_12h(12, 0) == "12:00");
+    assert(format_clock_12h(22, 45) == "10:45");
+
+    // 2. Dice chime PCM sanity.
+    const auto dc = esp_brookesia::agent::sound_chime::dice_chime(120);
+    assert(!dc.empty() && dc.size() % 2 == 0);
+    assert(std::abs(get_s16(dc, 0)) < 50);
+    assert(std::abs(get_s16(dc, dc.size() / 2 - 1)) < 50);
+
+    // 3. Smooth coat crossfade after t > 0.05s blends intermediate fur pixels.
+    static uint16_t b0[FACE_W * 20];
+    static uint16_t bmid[FACE_W * 20];
+    static uint16_t b1[FACE_W * 20];
+    face_init(99);
+    face_coat(0);
+    face_expression(FACE_NEUTRAL);
+    for (int i = 0; i < 6; ++i) face_step(1 / 30.0F);  // advance past 0.05s snap window
+    face_prepare();
+    face_rows(0, 20, b0);
+    face_coat(1);  // apricot -> midnight starts 0.45s crossfade
+    face_step(0.22F);
+    face_prepare();
+    face_rows(0, 20, bmid);
+    for (int i = 0; i < 10; ++i) face_step(0.1F);
+    face_prepare();
+    face_rows(0, 20, b1);
+    const uint16_t p0 = b0[10 * FACE_W + 180];
+    const uint16_t pm = bmid[10 * FACE_W + 180];
+    const uint16_t p1 = b1[10 * FACE_W + 180];
+    assert(p0 != p1 && pm != p0 && pm != p1);
+
+    // 4. Floating HUD badge pill ("D20: 17", "HEADS", "10") renders and fades back cleanly.
+    static uint16_t base_chin[FACE_W * 60];
+    static uint16_t pill_chin[FACE_W * 60];
+    face_init(77);
+    face_expression(FACE_NEUTRAL);
+    face_clock(22, 45, 0);
+    face_step(1 / 30.0F);
+    face_prepare();
+    assert(face_points() < 450 && face_shapes() <= 80);
+    face_rows(260, 320, base_chin);
+
+    for (const char *txt : {"D20: 17", "HEADS", "10", "STUDIO"}) {
+        face_badge(txt, 0xFFD166, 2.0F);
+        face_step(0.15F);
+        face_prepare();
+        face_rows(260, 320, pill_chin);
+        assert(pill_chin[34 * FACE_W + 180] != base_chin[34 * FACE_W + 180]);
+    }
+    for (int i = 0; i < 25; ++i) face_step(0.1F);
+    face_prepare();
+    face_rows(260, 320, pill_chin);
+    assert(pill_chin[34 * FACE_W + 180] == base_chin[34 * FACE_W + 180]);
+
+    // 5. Always-On Sleep Clock renders on FACE_ASLEEP across full 360 rows under ASan/UBSan.
+    static uint16_t asleep_base[FACE_W * 60];
+    static uint16_t asleep_clk[FACE_W * 60];
+    static uint16_t sweep[FACE_W * 20];
+    face_init(55);
+    face_expression(FACE_ASLEEP);
+    face_clock(22, 45, 0);
+    for (int i = 0; i < 30; ++i) face_step(1 / 30.0F);
+    face_prepare();
+    face_rows(260, 320, asleep_base);
+    face_clock(22, 45, 1);
+    face_prepare();
+    face_rows(260, 320, asleep_clk);
+    assert(asleep_clk[34 * FACE_W + 180] != asleep_base[34 * FACE_W + 180]);
+    for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+
+    // 6. Idle firefly spawns after >8 s neutral and renders cleanly with zero polygon points added.
+    face_init(19);
+    face_expression(FACE_NEUTRAL);
+    for (int i = 0; i < 90; ++i) face_step(0.1F);  // 9.0 s -> firefly active
+    face_prepare();
+    assert(face_shapes() <= 80 && face_points() < 450);
+    for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+}
+
 } // namespace
 
 int main()
@@ -614,6 +705,7 @@ int main()
     test_hero_costumes_render();
     test_expanded_memory_and_custom_tools();
     test_v4_helpers_modes_chimes_and_visuals();
+    test_aaa_studio_visuals_and_helpers();
     std::puts("All EchoEar v2 tests passed");
     return 0;
 }

@@ -1,0 +1,104 @@
+{
+  "title": "EchoEar (Mango) — 90-Second Live YouTube Marketing Demo",
+  "beats": [
+    {
+      "id": 1,
+      "title": "Studio Mode Prep (Off-Camera)",
+      "text": "Hey Mango, turn on studio demo mode please!",
+      "fish_text": "[cheerful, upbeat creator voice] Hey Mango, turn on studio demo mode please!",
+      "eleven_text": "[cheerful] Hey Mango, turn on studio demo mode please!",
+      "emotion_instruction": "Warm, upbeat tech creator prepping a product demo. Clear, natural, friendly pace with a genuine smile in the voice.",
+      "camera_tip": "Frame before rolling. Verify brightness dims cleanly to 50% and STUDIO badge flashes.",
+      "gesture_tip": "None — off-camera setup beat.",
+      "wait_ms": 6000
+    },
+    {
+      "id": 2,
+      "title": "The Hook — Wake Up!",
+      "text": "Hey Mango! Good morning, sleepyhead!",
+      "fish_text": "[warm, delighted smile] Hey Mango! [bright, playful] Good morning, sleepyhead!",
+      "eleven_text": "[warm, smiling] Hey Mango! [playful] Good morning, sleepyhead!",
+      "emotion_instruction": "Genuinely delighted, warm, affectionate morning greeting—like waking up a favorite little pet on camera.",
+      "camera_tip": "Tight macro shot on sleeping face showing warm bedside clock glow, then wake chime & starry eyes.",
+      "gesture_tip": "Start asleep, or tap screen if awake.",
+      "wait_ms": 8000
+    },
+    {
+      "id": 3,
+      "title": "Alive Lip-Sync & Personality",
+      "text": "Tell me something adorable about yourself in two short sentences!",
+      "fish_text": "[curious, smiling] Tell me something adorable about yourself in two short sentences!",
+      "eleven_text": "[curious, amused] Tell me something adorable about yourself in two short sentences!",
+      "emotion_instruction": "Playful curiosity with a subtle chuckle and bright rising inflection—inviting, engaging YouTube host energy.",
+      "camera_tip": "Close-up on eyes and mouth to showcase real-time lip sync and shifting expressions.",
+      "gesture_tip": "Hold camera steady; optionally tilt board gently left/right so eyes follow.",
+      "wait_ms": 11000
+    },
+    {
+      "id": 4,
+      "title": "Story Setup (Prep for Interruption)",
+      "text": "Start telling me a cozy five-sentence story about a tiny orange kitten exploring a moonlit rooftop!",
+      "fish_text": "[warm storyteller] Start telling me a cozy five-sentence story about a tiny orange kitten exploring a moonlit rooftop!",
+      "eleven_text": "[warm, storytelling] Start telling me a cozy five-sentence story about a tiny orange kitten exploring a moonlit rooftop!",
+      "emotion_instruction": "Warm, inviting storyteller tone—relaxed, vivid pacing.",
+      "camera_tip": "Medium close-up showing face and bezel cleanly.",
+      "gesture_tip": "Listen for 2 seconds of Mango's story, then trigger Beat 5 right over Mango's voice!",
+      "wait_ms": 2500
+    },
+    {
+      "id": 5,
+      "title": "True Live Interruption!",
+      "text": "Wait a second, Mango! Stop the story—tell me a super quick space joke instead!",
+      "fish_text": "[sudden playful interruption] Wait a second, Mango! [laughing lightly] Stop the story—tell me a super quick space joke instead!",
+      "eleven_text": "[interrupting, playful] Wait a second, Mango! [chuckling] Stop the story—tell me a super quick space joke instead!",
+      "emotion_instruction": "Natural, energetic mid-sentence interruption—slightly faster opening, crisp pivot, lighthearted laugh in the voice.",
+      "camera_tip": "Catch the instant lip-sync stop, listening ring flash, and seamless pivot to the joke.",
+      "gesture_tip": "Press SPACE right in the middle of Mango's story sentence.",
+      "wait_ms": 12000
+    },
+    {
+      "id": 6,
+      "title": "Rainbow Fur & Hero Suit Showcase",
+      "text": "Whoa, awesome! Now turn on your rainbow fur and put on your hero costume in teal!",
+      "fish_text": "[amazed, excited] Whoa, awesome! [energetic] Now turn on your rainbow fur and put on your hero costume in teal!",
+      "eleven_text": "[excited] Whoa, awesome! Now turn on your rainbow fur and put on your hero costume in teal!",
+      "emotion_instruction": "Genuine wow-moment energy! Natural breath, bright excitement, crisp enunciation of 'rainbow fur' and 'teal'.",
+      "camera_tip": "Showcase smooth coat crossfade, 10-star hero burst, domino mask, metallic crest shimmer, and color-swatch rim halo.",
+      "gesture_tip": "After Mango finishes, try swiping left/right across the screen for pentatonic color notes & halos!",
+      "wait_ms": 12000
+    },
+    {
+      "id": 7,
+      "title": "Memory + Dice Roll (On-Screen Badge!)",
+      "text": "Remember that we're filming our launch video today, and roll a twenty-sided die for good luck!",
+      "fish_text": "[proud, upbeat] Remember that we're filming our launch video today, [excited] and roll a twenty-sided die for good luck!",
+      "eleven_text": "[upbeat] Remember that we're filming our launch video today, and [excited] roll a twenty-sided die for good luck!",
+      "emotion_instruction": "Enthusiastic creator celebrating launch day—warm, confident, playful anticipation on 'roll a twenty-sided die for good luck'.",
+      "camera_tip": "Frame the lower chin pill to catch the golden D20 result badge and dice chime!",
+      "gesture_tip": "Keep hands clear of bezel so the D20 badge reads cleanly on camera.",
+      "wait_ms": 13000
+    },
+    {
+      "id": 8,
+      "title": "Calm Breathing Glow + 10-Second Countdown",
+      "text": "Switch to breathing glow mode and start a ten-second countdown timer labeled launch!",
+      "fish_text": "[calm, cinematic] Switch to breathing glow mode and start a ten-second countdown timer labeled launch!",
+      "eleven_text": "[calm, warm] Switch to breathing glow mode and start a ten-second countdown timer labeled launch!",
+      "emotion_instruction": "Relaxed yet purposeful cinematic pacing—smooth calm delivery transitioning into excitement for the countdown.",
+      "camera_tip": "Capture the soft teal breathing rim aura + pulsing coral final-10s countdown digits on the chin pill!",
+      "gesture_tip": "Let the full 10 seconds run so the digits tick down and the chime rings on camera.",
+      "wait_ms": 16000
+    },
+    {
+      "id": 9,
+      "title": "Cozy Goodnight Closer",
+      "text": "That was incredible. Goodnight, Mango!",
+      "fish_text": "[soft, heartfelt smile] That was incredible. [whispered gentle warmth] Goodnight, Mango!",
+      "eleven_text": "[warm, soft] That was incredible. Goodnight, Mango!",
+      "emotion_instruction": "Warm, heartfelt, gently smiling sign-off—like ending a great video with a tiny friend.",
+      "camera_tip": "Slow pull-back as Mango plays the descending lullaby chime, dims down, and displays the warm bedside clock.",
+      "gesture_tip": "Let 4–5 seconds of sleeping breath & bedside clock linger for the end-card fade.",
+      "wait_ms": 10000
+    }
+  ]
+}

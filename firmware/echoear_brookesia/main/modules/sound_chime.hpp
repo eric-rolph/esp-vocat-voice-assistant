@@ -191,4 +191,16 @@ inline std::vector<uint8_t> sleep_chime(int pitch_percent = 100)
     return render_notes_pcm24k(NOTES, 3, pitch_percent);
 }
 
+// Playful ~190 ms 4-note wooden/marimba roll (G5 -> B5 -> D6 -> G6) played on dice/coin rolls.
+inline std::vector<uint8_t> dice_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {784.0F, 35U, 0.16F},   // G5
+        {987.8F, 35U, 0.18F},   // B5
+        {1174.7F, 35U, 0.20F},  // D6
+        {1568.0F, 85U, 0.24F},  // G6
+    };
+    return render_notes_pcm24k(NOTES, 4, pitch_percent);
+}
+
 } // namespace esp_brookesia::agent::sound_chime

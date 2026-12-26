@@ -584,6 +584,59 @@ inline bool roll_random_spec(std::string_view spec, uint32_t rng_val, std::strin
     return false;
 }
 
+inline std::string format_roll_badge(std::string_view roll_msg)
+{
+    if (roll_msg.find("heads") != std::string_view::npos) {
+        return "HEADS";
+    }
+    if (roll_msg.find("tails") != std::string_view::npos) {
+        return "TAILS";
+    }
+    const size_t colon = roll_msg.find(':');
+    if (colon == std::string_view::npos) {
+        return "ROLL";
+    }
+    std::string_view val = roll_msg.substr(colon + 1);
+    while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
+        val.remove_prefix(1);
+    }
+    while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) {
+        val.remove_suffix(1);
+    }
+    if (roll_msg.rfind("rolled ", 0) == 0 && colon > 7) {
+        std::string_view die = roll_msg.substr(7, colon - 7);
+        std::string label;
+        for (char ch : die) {
+            label.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+        }
+        std::string full = label + ": " + std::string(val);
+        if (full.size() <= 8) {
+            return full;
+        }
+    }
+    std::string num(val);
+    if (num.size() > 8) {
+        num.resize(8);
+    }
+    return num.empty() ? std::string("ROLL") : num;
+}
+
+inline std::string format_clock_12h(int hour24, int minute)
+{
+    const int h24 = std::clamp(hour24, 0, 23);
+    const int m = std::clamp(minute, 0, 59);
+    int h12 = h24 % 12;
+    if (h12 == 0) {
+        h12 = 12;
+    }
+    std::string out = std::to_string(h12) + ":";
+    if (m < 10) {
+        out.push_back('0');
+    }
+    out += std::to_string(m);
+    return out;
+}
+
 inline int step_costume_color(int current, int delta, int num_colors = 14)
 {
     if (num_colors <= 0) {
