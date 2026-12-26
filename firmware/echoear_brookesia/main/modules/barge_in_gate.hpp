@@ -52,6 +52,13 @@ public:
         uint64_t post_unduck_hold_ms = 0;  // cooldown after a false-echo un-duck while speaker ramps back to unity
         bool hold_audio_until_cancel = false;  // live_v2 keeps mic held in pre-roll until Stage 2 verifies speech
 
+        // Optional ambient room-noise adaptation (0 disables to preserve legacy Config{} defaults).
+        float room_noise_mult = 0.0F;
+        float room_noise_max = 0.0F;
+        float initial_room_noise = 120.0F;
+
+        enum class Mode : int { Normal = 0, Sensitive = 1, Strict = 2, Off = 3 };
+
         static Config live_v2() {
             Config c;
             c.playback_tail_ms = 480;
@@ -72,6 +79,33 @@ public:
             c.post_unduck_hold_ms = 550;
             c.hold_audio_until_cancel = true;
             c.max_pre_roll_frames = 12;
+            c.room_noise_mult = 1.8F;
+            c.room_noise_max = 500.0F;
+            c.initial_room_noise = 120.0F;
+            return c;
+        }
+
+        static Config for_mode(Mode mode) {
+            Config c = live_v2();
+            if (mode == Mode::Sensitive) {
+                c.min_barge_in_rms = 450.0F;
+                c.quiet_barge_in_rms = 360.0F;
+                c.speaker_echo_ratio = 0.26F;
+                c.confirm_frames_loud = 2;
+                c.hard_start_hold_ms = 450;
+                c.playback_start_hold_ms = 700;
+                c.room_noise_mult = 1.6F;
+            } else if (mode == Mode::Strict) {
+                c.min_barge_in_rms = 850.0F;
+                c.quiet_barge_in_rms = 700.0F;
+                c.speaker_echo_ratio = 0.40F;
+                c.confirm_frames_loud = 4;
+                c.confirm_frames_vad = 3;
+                c.cancel_confirm_frames = 3;
+                c.hard_start_hold_ms = 900;
+                c.playback_start_hold_ms = 1200;
+                c.room_noise_mult = 2.0F;
+            }
             return c;
         }
         // Extra RMS multiplier required to override a negative local AFE VAD.
@@ -111,7 +145,19 @@ public:
 
     BargeInGate() : BargeInGate(Config{}) {}
     explicit BargeInGate(const Config &config)
-        : config_(config), echo_floor_(config.initial_echo_floor) {}
+        : config_(config),
+          echo_floor_(config.initial_echo_floor),
+          room_noise_floor_(config.initial_room_noise) {}
+
+    void set_config(const Config &config) {
+        config_ = config;
+        echo_floor_ = std::clamp(echo_floor_, config_.echo_floor_min, config_.echo_floor_max);
+        if (config_.room_noise_max > 0.0F) {
+            room_noise_floor_ = std::clamp(room_noise_floor_, 80.0F, config_.room_noise_max);
+        } else {
+            room_noise_floor_ = config_.initial_room_noise;
+        }
+    }
 
     void reset() {
         hpf_prev_in_ = 0.0F;
@@ -128,6 +174,7 @@ public:
         post_duck_misses_ = 0;
         cancel_fired_ = false;
         echo_floor_ = config_.initial_echo_floor;
+        room_noise_floor_ = config_.initial_room_noise;
         speaker_hist_.fill(0.0F);
         speaker_hist_pos_ = 0;
         clear_pre_roll();
@@ -259,6 +306,15 @@ public:
 
         // 3. Listening mode (not talking): pass HPF-cleaned audio straight through with zero delay.
         if (!in_playback) {
+            if (config_.room_noise_mult > 0.0F && config_.room_noise_max > 0.0F &&
+                (!afe_vad_known || !afe_vad_speech) && rms <= 900.0F) {
+                const float alpha = rms > room_noise_floor_ ? 0.04F : 0.08F;
+                room_noise_floor_ = std::clamp(
+                    room_noise_floor_ + alpha * (rms - room_noise_floor_),
+                    80.0F,
+                    config_.room_noise_max
+                );
+            }
             barge_in_open_ = false;
             confirm_frames_ = 0;
             clear_pre_roll();
@@ -272,8 +328,12 @@ public:
         const float base_rms_floor = (!speaker_loud && config_.quiet_barge_in_rms > 0.0F)
             ? config_.quiet_barge_in_rms
             : config_.min_barge_in_rms;
+        const float room_thresh = config_.room_noise_mult > 0.0F
+            ? (room_noise_floor_ * config_.room_noise_mult)
+            : 0.0F;
         float thresh = std::max({
             base_rms_floor,
+            room_thresh,
             echo_floor_ * config_.echo_floor_mult,
             peak_speaker_rms * config_.speaker_echo_ratio
         });
@@ -285,6 +345,7 @@ public:
 
         const float post_duck_thresh = std::max({
             config_.min_barge_in_rms * 0.55F,
+            room_thresh * 0.70F,
             echo_floor_ * 1.45F,
             speaker_rms * config_.speaker_echo_ratio
         });
@@ -552,6 +613,7 @@ public:
     }
 
     float echo_floor() const { return echo_floor_; }
+    float room_noise_floor() const { return room_noise_floor_; }
     bool is_barge_in_open() const { return barge_in_open_; }
 
 private:
@@ -611,6 +673,7 @@ private:
     int post_duck_misses_ = 0;
     bool cancel_fired_ = false;
     float echo_floor_ = 180.0F;
+    float room_noise_floor_ = 120.0F;
     std::array<float, SPEAKER_HIST_FRAMES> speaker_hist_{};
     size_t speaker_hist_pos_ = 0;
     std::vector<uint8_t> cleaned_;

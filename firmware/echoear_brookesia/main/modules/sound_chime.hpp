@@ -134,4 +134,61 @@ inline std::vector<uint8_t> hero_chime(int pitch_percent = 100)
     return render_notes_pcm24k(NOTES, 4, pitch_percent);
 }
 
+// Pentatonic spectrum chime mapped across custom costume colors (0=auto, 1..12=scale, 13=rainbow shimmer).
+inline std::vector<uint8_t> color_chime(int color_idx, int pitch_percent = 100)
+{
+    if (color_idx == 13) {
+        static constexpr Note RAINBOW_NOTES[] = {
+            {1046.5F, 45U, 0.18F},  // C6
+            {1568.0F, 45U, 0.20F},  // G6
+            {2093.0F, 75U, 0.22F},  // C7
+        };
+        return render_notes_pcm24k(RAINBOW_NOTES, 3, pitch_percent);
+    }
+    if (color_idx <= 0 || color_idx > 12) {
+        static constexpr Note AUTO_NOTE[] = {
+            {1046.5F, 70U, 0.19F},  // C6
+        };
+        return render_notes_pcm24k(AUTO_NOTE, 1, pitch_percent);
+    }
+    static constexpr float PENTATONIC[12] = {
+        523.3F,   // C5
+        587.3F,   // D5
+        659.3F,   // E5
+        784.0F,   // G5
+        880.0F,   // A5
+        1046.5F,  // C6
+        1174.7F,  // D6
+        1318.5F,  // E6
+        1568.0F,  // G6
+        1760.0F,  // A6
+        2093.0F,  // C7
+        2349.3F,  // D7
+    };
+    const Note note{PENTATONIC[color_idx - 1], 75U, 0.20F};
+    return render_notes_pcm24k(&note, 1, pitch_percent);
+}
+
+// Bright ~165 ms major triad (E6 -> G#6 -> B6) played when creating or running a custom tool.
+inline std::vector<uint8_t> tool_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {1318.5F, 50U, 0.18F},  // E6
+        {1661.2F, 50U, 0.20F},  // G#6
+        {1975.5F, 65U, 0.22F},  // B6
+    };
+    return render_notes_pcm24k(NOTES, 3, pitch_percent);
+}
+
+// Soft ~250 ms descending lullaby (E6 -> C6 -> G5) played when Mango goes to sleep.
+inline std::vector<uint8_t> sleep_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {1318.5F, 75U, 0.14F},  // E6
+        {1046.5F, 80U, 0.12F},  // C6
+        {784.0F, 95U, 0.10F},   // G5
+    };
+    return render_notes_pcm24k(NOTES, 3, pitch_percent);
+}
+
 } // namespace esp_brookesia::agent::sound_chime

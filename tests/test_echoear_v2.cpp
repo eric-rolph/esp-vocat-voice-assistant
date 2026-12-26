@@ -445,6 +445,166 @@ void test_expanded_memory_and_custom_tools()
     assert(tools2.count() == 0);
 }
 
+void test_v4_helpers_modes_chimes_and_visuals()
+{
+    // 1. Device helpers: barge-in modes, ambient modes, level/delta, timer spec, roll, color RGB, memory search.
+    assert(parse_barge_in_mode("normal") == 0 && std::string(barge_in_mode_name(0)) == "normal");
+    assert(parse_barge_in_mode("Sensitive") == 1 && parse_barge_in_mode("easy") == 1);
+    assert(parse_barge_in_mode("story") == 2 && parse_barge_in_mode("STRICT") == 2);
+    assert(parse_barge_in_mode("off") == 3 && parse_barge_in_mode("manual") == 3);
+    assert(parse_barge_in_mode("bogus") == -1);
+
+    assert(parse_ambient_mode("normal") == 0 && std::string(ambient_mode_name(0)) == "normal");
+    assert(parse_ambient_mode("breathing") == 1 && parse_ambient_mode("calm") == 1);
+    assert(parse_ambient_mode("nightlight") == 2 && parse_ambient_mode("amber") == 2);
+    assert(parse_ambient_mode("disco") == -1);
+
+    int out_lvl = 0;
+    assert(parse_level_or_delta("75", 50, 0, 100, out_lvl) && out_lvl == 75);
+    assert(parse_level_or_delta("+15", 50, 0, 100, out_lvl) && out_lvl == 65);
+    assert(parse_level_or_delta("-80", 50, 10, 100, out_lvl) && out_lvl == 10);
+    assert(parse_level_or_delta("150", 50, 0, 100, out_lvl) && out_lvl == 100);
+    assert(!parse_level_or_delta("loud", 50, 0, 100, out_lvl));
+
+    uint32_t tsec = 0;
+    std::string tlbl;
+    assert(parse_timer_spec("60", "def", tsec, tlbl) && tsec == 60 && tlbl == "def");
+    assert(parse_timer_spec("300:tea", "def", tsec, tlbl) && tsec == 300 && tlbl == "tea");
+    assert(parse_timer_spec("45 : stretch ", "def", tsec, tlbl) && tsec == 45 && tlbl == "stretch");
+    assert(!parse_timer_spec("0:bad", "def", tsec, tlbl));
+    assert(!parse_timer_spec("90000:long", "def", tsec, tlbl));
+    assert(!parse_timer_spec("abc", "def", tsec, tlbl));
+
+    std::string rmsg;
+    assert(roll_random_spec("coin", 0, rmsg) && rmsg == "flipped coin: heads");
+    assert(roll_random_spec("coin", 1, rmsg) && rmsg == "flipped coin: tails");
+    assert(roll_random_spec("d6", 5, rmsg) && rmsg == "rolled d6: 6");
+    assert(roll_random_spec("d20", 13, rmsg) && rmsg == "rolled d20: 14");
+    assert(roll_random_spec("1-100", 41, rmsg) && rmsg == "picked 1-100: 42");
+    assert(!roll_random_spec("d1", 0, rmsg));
+    assert(!roll_random_spec("10-5", 0, rmsg));
+    assert(!roll_random_spec("banana", 0, rmsg));
+
+    assert(costume_color_rgb(1, 0) != costume_color_rgb(9, 0));
+    assert(costume_color_rgb(0, 0) != costume_color_rgb(0, 1));
+    assert(costume_color_rgb(13, 0) == 0x22D3EE);
+
+    MemoryStore mem(64, 120);
+    std::string mmsg;
+    assert(mem.remember("Favorite drink is green tea", mmsg));
+    assert(mem.remember("Cat name is Mango", mmsg));
+    assert(mem.remember("Morning alarm at 7am", mmsg));
+    assert(mem.search("TEA") == "Favorite drink is green tea");
+    assert(mem.search("pizza") == "none");
+    assert(mem.search("").find("Mango") != std::string::npos);
+
+    // 2. BargeInGate modes, set_config, and ambient room-noise adaptation.
+    const auto cfg_n = BargeInGate::Config::for_mode(BargeInGate::Config::Mode::Normal);
+    const auto cfg_s = BargeInGate::Config::for_mode(BargeInGate::Config::Mode::Sensitive);
+    const auto cfg_t = BargeInGate::Config::for_mode(BargeInGate::Config::Mode::Strict);
+    assert(cfg_s.min_barge_in_rms < cfg_n.min_barge_in_rms);
+    assert(cfg_t.min_barge_in_rms > cfg_n.min_barge_in_rms);
+    assert(cfg_t.confirm_frames_loud > cfg_n.confirm_frames_loud);
+    assert(cfg_s.confirm_frames_loud < cfg_n.confirm_frames_loud);
+
+    BargeInGate gate(cfg_n);
+    std::vector<uint8_t> out;
+    uint64_t t = 1000;
+    const auto fan_noise = make_speech(1100.0);  // ~443 RMS steady background noise
+    for (int k = 0; k < 80; ++k, t += 60) {
+        gate.process(fan_noise.data(), fan_noise.size(), false, true, false, 0.0F, t, out);
+    }
+    assert(gate.room_noise_floor() > 350.0F);
+    const float high_floor = gate.room_noise_floor();
+    // Loud speech with afe_vad_speech=true must NOT poison room_noise_floor_.
+    const auto user_loud = make_speech(8000.0);
+    for (int k = 0; k < 10; ++k, t += 60) {
+        gate.process(user_loud.data(), user_loud.size(), false, true, true, 0.0F, t, out);
+    }
+    assert(std::fabs(gate.room_noise_floor() - high_floor) < 1.0F);
+    // Playback threshold adapts safely above ambient room noise.
+    const auto st_noisy = gate.process(fan_noise.data(), fan_noise.size(), true, true, false, 500.0F, t, out);
+    assert(st_noisy.threshold >= high_floor * cfg_n.room_noise_mult - 1.0F);
+    gate.set_config(cfg_t);
+    assert(gate.room_noise_floor() >= 80.0F && gate.room_noise_floor() <= cfg_t.room_noise_max);
+
+    // 3. New chimes: color_chime(0..13), tool_chime, sleep_chime.
+    for (int c = 0; c < 14; ++c) {
+        const auto pcm = esp_brookesia::agent::sound_chime::color_chime(c, 120);
+        assert(!pcm.empty() && pcm.size() % 2 == 0);
+        assert(std::abs(get_s16(pcm, 0)) < 50);
+        assert(std::abs(get_s16(pcm, pcm.size() / 2 - 1)) < 50);
+    }
+    const auto tool_c = esp_brookesia::agent::sound_chime::tool_chime(120);
+    const auto sleep_c = esp_brookesia::agent::sound_chime::sleep_chime(120);
+    assert(!tool_c.empty() && tool_c.size() % 2 == 0 && std::abs(get_s16(tool_c, 0)) < 50);
+    assert(!sleep_c.empty() && sleep_c.size() % 2 == 0 && std::abs(get_s16(sleep_c, 0)) < 50);
+    assert(sleep_c.size() > tool_c.size());
+
+    // 4. Face visual toasts (color halo, rainbow halo, radial 50% gauge) & ambient modes (breathing, nightlight).
+    static uint16_t base_row[FACE_W * 20];
+    static uint16_t fx_row[FACE_W * 20];
+    face_init(42);
+    face_expression(FACE_NEUTRAL);
+    face_ambient(0);
+    assert(face_get_ambient() == 0);
+    face_step(1 / 30.0F);
+    face_prepare();
+    face_rows(170, 190, base_row);
+
+    // Color swatch full halo.
+    face_toast(0xFF2D55, 1.0F, 0.9F, 0);
+    face_step(0.1F);
+    face_prepare();
+    assert(face_shapes() <= 80 && face_points() < 1200);
+    face_rows(170, 190, fx_row);
+    const size_t mid_off = 10 * FACE_W;
+    assert(fx_row[mid_off + 357] != base_row[mid_off + 357]);
+    assert(fx_row[mid_off + 2] != base_row[mid_off + 2]);
+
+    // Radial 50% gauge (right rim bright, left rim dim track).
+    face_toast(0x38F2C4, 0.5F, 1.2F, 0);
+    face_step(0.1F);
+    face_prepare();
+    face_rows(170, 190, fx_row);
+    assert(fx_row[mid_off + 357] != fx_row[mid_off + 2]);
+
+    // Rainbow halo sweep across full 360 rows under ASan/UBSan.
+    face_toast(0x22D3EE, 1.0F, 0.9F, 1);
+    face_step(0.1F);
+    face_prepare();
+    for (int y = 0; y < FACE_H; y += 20) {
+        face_rows(y, y + 20, fx_row);
+    }
+    // Wait out toast fade -> returns to baseline.
+    for (int i = 0; i < 15; ++i) face_step(0.1F);
+    face_prepare();
+    face_rows(170, 190, fx_row);
+    assert(fx_row[mid_off + 357] == base_row[mid_off + 357]);
+
+    // Ambient breathing mode (14 s inhale/hold/exhale) & nightlight mode.
+    face_ambient(1);
+    assert(face_get_ambient() == 1);
+    face_step(0.05F);
+    face_prepare();
+    for (int y = 0; y < FACE_H; y += 20) {
+        face_rows(y, y + 20, fx_row);
+    }
+    face_rows(170, 190, fx_row);
+    assert(fx_row[mid_off + 357] != base_row[mid_off + 357]);
+
+    face_ambient(2);
+    assert(face_get_ambient() == 2);
+    face_step(0.05F);
+    face_prepare();
+    for (int y = 0; y < FACE_H; y += 20) {
+        face_rows(y, y + 20, fx_row);
+    }
+    face_rows(170, 190, fx_row);
+    assert(fx_row[mid_off + 357] != base_row[mid_off + 357]);
+    face_ambient(0);
+}
+
 } // namespace
 
 int main()
@@ -453,6 +613,7 @@ int main()
     test_costume_helpers_and_hero_chime();
     test_hero_costumes_render();
     test_expanded_memory_and_custom_tools();
+    test_v4_helpers_modes_chimes_and_visuals();
     std::puts("All EchoEar v2 tests passed");
     return 0;
 }

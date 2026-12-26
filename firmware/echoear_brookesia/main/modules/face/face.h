@@ -50,6 +50,9 @@ void face_pet(float amount);
 void face_poke(void);
 void face_timer(float progress, int urgent);  // 0 hides ring; (0..1] shows countdown arc; urgent pulses
 void face_status(int connecting);  // 1 shows rotating cyan connecting radar arc; 0 hides
+void face_toast(uint32_t rgb, float progress, float duration_sec, int rainbow);
+void face_ambient(int mode);  // 0=normal, 1=breathing, 2=nightlight
+int face_get_ambient(void);
 
 void face_step(float seconds);  // move on
 void face_prepare(void);        // work out the shapes of this moment

@@ -368,8 +368,12 @@ static struct {
     float timer_prog;
     int timer_urgent;
     int connecting;
+    float toast_t, toast_dur, toast_prog;
+    uint32_t toast_rgb;
+    uint8_t toast_rainbow, ambient;
     bit_t bits[MAX_BITS];
 } S;
+static uint8_t rim_active;
 
 static void add_bit(int kind, float x, float y, float vx, float vy, float life, float size, float vr)
 {
@@ -455,6 +459,22 @@ void face_status(int connecting)
 {
     S.connecting = connecting ? 1 : 0;
 }
+void face_toast(uint32_t rgb, float progress, float duration_sec, int rainbow)
+{
+    S.toast_rgb = rgb;
+    S.toast_prog = clamp_(progress, 0.0f, 1.0f);
+    S.toast_dur = max_(duration_sec, 0.1f);
+    S.toast_t = S.toast_dur;
+    S.toast_rainbow = rainbow ? 1 : 0;
+}
+void face_ambient(int mode)
+{
+    S.ambient = (mode >= 0 && mode <= 2) ? (uint8_t)mode : 0;
+}
+int face_get_ambient(void)
+{
+    return (int)S.ambient;
+}
 
 // Clockwise turn angle in [0, 1) starting at 12 o'clock, plain C (<0.15 deg error).
 static inline float rim_oct(float z) { return 0.125f * z + 0.0435f * z * (1.0f - z); }
@@ -485,6 +505,9 @@ void face_step(float dt)
     // Wrap elapsed animation clock every 12 h to prevent float32 trig precision loss over multi-day uptime.
     if (S.t > 43200.0f) S.t -= 43200.0f;
     S.since += dt;
+    if (S.toast_t > 0.0f) {
+        S.toast_t = max_(0.0f, S.toast_t - dt);
+    }
     float t = S.t;
     int petted = S.pet > 0.45f, e = petted ? FACE_PROUD : S.expr;
     pose_t p = pose_for(e);
@@ -899,6 +922,10 @@ static void hero_mask(void)
         heart(180.0f, 75.0f, 8.2f);
     }
     end(su->emblem, 1.0f, 0);
+    // Subtle animated metallic sheen ellipse across forehead crest (0 polygon points, Flash only).
+    begin();
+    oval(175.0f + sin_(S.t * 1.4f) * 3.0f, 69.0f, 5.2f, 2.6f, 0, 12);
+    end(0xFFFFFF, 0.55f, 0);
 }
 
 static void build(void)
@@ -1308,6 +1335,63 @@ static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int 
             }
             if (l_end >= to) break;
         }
+    } else if (S.toast_t > 0.001f) {
+        const float fade = min_(1.0f, (S.toast_dur - S.toast_t) * 8.0f) * min_(1.0f, S.toast_t * 2.5f);
+        const float r_in = (179.0f - 8.5f) * FACE_SCALE;
+        const float r_in2 = r_in * r_in;
+        const float r_lo2 = (r_in - 0.7f) * (r_in - 0.7f);
+        const float r_hi2 = (r_in + 0.7f) * (r_in + 0.7f);
+        const uint32_t c_on = roomy(S.toast_rgb);
+        const uint32_t c_off = roomy(0xFFFFFF);
+        const uint32_t rb_on = c_on & 0xFF00FF, cg_on = (c_on >> 8) & 255;
+        const uint32_t rb_off = c_off & 0xFF00FF, cg_off = (c_off >> 8) & 255;
+        const int is_full = S.toast_prog >= 0.999f;
+        const int is_rb = S.toast_rainbow != 0;
+        const float prog = S.toast_prog;
+        int l_end = to, r_start = to;
+        if (dy2 < r_in2) {
+            const float hx = sqrt_(r_in2 - dy2) - 1.0f;
+            l_end = min_(to, (int)(cx_mid - hx) + 2);
+            r_start = max_(from, (int)(cx_mid + hx) - 1);
+        }
+        for (int seg = 0; seg < 2; seg++) {
+            int x0 = seg == 0 ? from : r_start;
+            int x1 = seg == 0 ? l_end : to;
+            if (seg == 1 && r_start <= l_end) x0 = l_end;
+            for (int x = x0; x < x1; x++) {
+                float dx = x + 0.5f - cx_mid;
+                float r2 = dx * dx + dy2;
+                if (r2 <= r_lo2) continue;
+                int a = 0;
+                uint32_t rb = rb_on, cg = cg_on;
+                if (is_full) {
+                    a = (int)(235.0f * fade);
+                    if (is_rb) {
+                        uint32_t hc = roomy(hsv_rgb(rim_turn(dx, dy) + S.t * 0.6f, 0.85f, 1.0f));
+                        rb = hc & 0xFF00FF;
+                        cg = (hc >> 8) & 255;
+                    }
+                } else {
+                    const int active = rim_turn(dx, dy) <= prog;
+                    a = (int)((active ? 245.0f : 55.0f) * fade);
+                    if (!active) {
+                        rb = rb_off;
+                        cg = cg_off;
+                    }
+                }
+                if (r2 < r_hi2) {
+                    float t = clamp_((sqrt_(r2) - (r_in - 0.7f)) * (1.0f / 1.4f), 0.0f, 1.0f);
+                    a = (int)(a * t);
+                }
+                if (a) {
+                    uint32_t o = row[x], z = (uint32_t)a, n = 256 - z;
+                    int og = (int)((o >> 8) & 255);
+                    row[x] = ((((o & 0xFF00FF) * n + rb * z) >> 8) & 0xFF00FF) |
+                             ((uint32_t)(og + (((int)cg - og) * (int)z >> 8)) << 8 & 0x00FF00);
+                }
+            }
+            if (l_end >= to) break;
+        }
     } else if (S.connecting && S.expr != FACE_LISTENING) {
         const float r_in = (179.0f - 5.5f) * FACE_SCALE;
         const float r_in2 = r_in * r_in;
@@ -1339,6 +1423,55 @@ static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int 
                     float t = clamp_((sqrt_(r2) - (r_in - 0.7f)) * (1.0f / 1.4f), 0.0f, 1.0f);
                     a = (int)(a * t);
                 }
+                if (a) {
+                    uint32_t o = row[x], z = (uint32_t)a, n = 256 - z;
+                    int og = (int)((o >> 8) & 255);
+                    row[x] = ((((o & 0xFF00FF) * n + rb * z) >> 8) & 0xFF00FF) |
+                             ((uint32_t)(og + (((int)cg - og) * (int)z >> 8)) << 8 & 0x00FF00);
+                }
+            }
+            if (l_end >= to) break;
+        }
+    } else if (S.ambient != 0 && S.expr != FACE_LISTENING) {
+        const int is_breath = (S.ambient == 1);
+        float w_px = 14.0f;
+        float alpha_peak = 195.0f;
+        uint32_t amb_col = 0xFFA94D;
+        if (is_breath) {
+            float cyc = S.t * (1.0f / 14.0f);
+            float phase = (cyc - (float)(int)cyc) * 14.0f;
+            float b = (phase < 4.0f) ? smooth_(phase * 0.25f)
+                    : (phase < 8.0f) ? 1.0f
+                    : (1.0f - smooth_((phase - 8.0f) * (1.0f / 6.0f)));
+            w_px = 5.0f + 15.0f * b;
+            alpha_peak = 160.0f + 85.0f * b;
+            amb_col = between(0x4A90E2, 0x38F2D6, (int)(b * 256.0f));
+        } else {
+            alpha_peak = 185.0f * (0.85f + 0.15f * sin_(S.t * 1.4f));
+        }
+        const float r_out = 180.0f * FACE_SCALE;
+        const float w_s = w_px * FACE_SCALE;
+        const float r_in = r_out - w_s;
+        const float r_in2 = r_in * r_in;
+        const float inv_w = 1.0f / max_(w_s, 1.0f);
+        const uint32_t c = roomy(amb_col);
+        const uint32_t rb = c & 0xFF00FF, cg = (c >> 8) & 255;
+        int l_end = to, r_start = to;
+        if (dy2 < r_in2) {
+            const float hx = sqrt_(r_in2 - dy2) - 1.0f;
+            l_end = min_(to, (int)(cx_mid - hx) + 2);
+            r_start = max_(from, (int)(cx_mid + hx) - 1);
+        }
+        for (int seg = 0; seg < 2; seg++) {
+            int x0 = seg == 0 ? from : r_start;
+            int x1 = seg == 0 ? l_end : to;
+            if (seg == 1 && r_start <= l_end) x0 = l_end;
+            for (int x = x0; x < x1; x++) {
+                float dx = x + 0.5f - cx_mid;
+                float r2 = dx * dx + dy2;
+                if (r2 <= r_in2) continue;
+                float u = clamp_((sqrt_(r2) - r_in) * inv_w, 0.0f, 1.0f);
+                int a = (int)(alpha_peak * u * u);
                 if (a) {
                     uint32_t o = row[x], z = (uint32_t)a, n = 256 - z;
                     int og = (int)((o >> 8) & 255);
@@ -1628,7 +1761,7 @@ static void FACE_HOT FACE_NOINLINE draw_strip(int thread, int y0, int y1, uint16
         }
 
         // Analytical rim overlays (zero polygon edges): out-of-line in I-cache to preserve internal IRAM.
-        if (S.expr == FACE_LISTENING || S.timer_prog > 0.001f || S.connecting) {
+        if (rim_active) {
             draw_rim_overlays(row, y, from, to);
         }
 
@@ -1691,6 +1824,8 @@ void face_prepare(void)
         coat = S.coat;
     }
     build();
+    rim_active = (uint8_t)(S.expr == FACE_LISTENING || S.timer_prog > 0.001f ||
+                           S.connecting || S.toast_t > 0.001f || S.ambient != 0);
     for (int i = 0; i < nshapes; i++) {
         shape_t *s = &shapes[i];
         s->c0 = roomy(s->c0); s->c1 = roomy(s->c1);
