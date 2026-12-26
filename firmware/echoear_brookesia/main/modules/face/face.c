@@ -381,6 +381,7 @@ typedef struct {
     uint64_t dirty_band_mask;
     uint32_t last_collar_rev;
     int16_t last_collar_vis_q;
+    float bg_hx, bg_hy, bg_roll, bg_squash;
     die_body_t body[FACE_MAX_DICE];
 } dice_state_t;
 
@@ -2636,7 +2637,8 @@ static void FACE_NOINLINE prepare_cat_collar(void)
     uint32_t accent_a = 0, accent_b = 0;
     int show_tod_icon = 0;
     int blink_colon = 0;
-    const float rb_q = (float)((int)(S.t * 4.0f)) * 0.25f;
+    // Throttle rainbow collar strap cache rebuild to 1 Hz (eliminates 4 Hz 45K-pixel hitch!).
+    const float rb_q = (float)((int)S.t);
     accent_a = (S.coat == 5) ? hsv_rgb(rb_q * 0.25f, 0.85f, 1.0f) : art->rim_a;
     accent_b = (S.coat == 5) ? hsv_rgb(rb_q * 0.25f + 0.42f, 0.85f, 1.0f) : art->rim_b;
 
@@ -3883,9 +3885,6 @@ static void FACE_NOINLINE draw_buddy_565(int y0, int y1, uint16_t *out)
     const int has_fx = (BUDDY.fx_kind != 0 && BUDDY.fx_t > 0.001f);
     if (!BUDDY.accessory && !BUDDY.treat_active && !BUDDY.laser_active && !has_fx) return;
     const float sc = (float)FACE_SCALE;
-    const float hx = S.now.x * sc;
-    const float hy = S.now.y * sc;
-    const float roll = S.now.roll;
 
     // 1. Weather / Disco particles (pure-integer RGB565)
     if (has_fx) {
@@ -3975,14 +3974,24 @@ static void FACE_NOINLINE draw_buddy_565(int y0, int y1, uint16_t *out)
     }
 
     // 2. Head-tracked accessories: Sunglasses (1), Reading Glasses (2), Party Hat (3)
-    // Pure per-scanline interval math (0 per-pixel sqrt / 0 nested lens loop in Flash).
+    // Exact (180, 200) pivot + roll + squash transform matching build(), using fast scanline intervals.
+    const float bg_x = DICE.bg_ready_flag ? DICE.bg_hx : S.now.x;
+    const float bg_y = DICE.bg_ready_flag ? DICE.bg_hy : S.now.y;
+    const float bg_r = DICE.bg_ready_flag ? DICE.bg_roll : S.now.roll;
+    const float bg_sq = DICE.bg_ready_flag ? DICE.bg_squash : S.now.squash;
+    const float h_sx = 1.0f + bg_sq * 0.6f;
+    const float h_sy = 1.0f - bg_sq;
+    const float h_cr = cos_(bg_r), h_sr = sin_(bg_r);
     if (BUDDY.accessory == 1 || BUDDY.accessory == 2) {
-        const float lx_c = (180.0f - 69.0f) * sc + hx;
-        const float rx_c = (180.0f + 69.0f) * sc + hx;
-        const float ey_base = (BUDDY.accessory == 1 ? 173.0f : 169.0f) * sc + hy;
-        const float tilt = 69.0f * sc * roll;
-        const float ly_c = ey_base - tilt;
-        const float ry_c = ey_base + tilt;
+        const float ey_local = (BUDDY.accessory == 1 ? 173.0f : 169.0f);
+        const float ay_e = (ey_local - 200.0f + bg_y) * h_sy;
+        const float lax = (-69.0f + bg_x) * h_sx;
+        const float rax = ( 69.0f + bg_x) * h_sx;
+        const float lx_c = (180.0f + lax * h_cr - ay_e * h_sr) * sc;
+        const float ly_c = (200.0f + lax * h_sr + ay_e * h_cr) * sc;
+        const float rx_c = (180.0f + rax * h_cr - ay_e * h_sr) * sc;
+        const float ry_c = (200.0f + rax * h_sr + ay_e * h_cr) * sc;
+        const float ey_base = (ly_c + ry_c) * 0.5f;
         const uint16_t gold_c = pack565(0xF5C542);
         const uint16_t dark_f = pack565(0x141824);
         const uint16_t lens_d = pack565(0x131728);
@@ -3990,7 +3999,7 @@ static void FACE_NOINLINE draw_buddy_565(int y0, int y1, uint16_t *out)
         const uint16_t sky_tint = pack565(0xD8F3FF);
 
         if (BUDDY.accessory == 1) {  // Sleek glossy dark shades with gold rim & specular streak
-            const float rw = 57.0f * sc, rh = 50.0f * sc, corner = 18.0f * sc;
+            const float rw = 57.0f * h_sx * sc, rh = 50.0f * h_sy * sc, corner = 18.0f * min_(h_sx, h_sy) * sc;
             const float ins1 = 1.8f * sc, ins2 = 3.6f * sc;
             const float flat_o = rh - corner;
             const float rw_m = rw - ins1, rh_m = rh - ins1, c_m = max_(0.0f, corner - ins1), flat_m = rh_m - c_m;
@@ -4062,7 +4071,8 @@ static void FACE_NOINLINE draw_buddy_565(int y0, int y1, uint16_t *out)
                 }
             }
         } else {  // Classic gold round reading glasses for Focus mode
-            const float r_out = 58.0f * sc, r_in = 53.0f * sc;
+            const float r_avg = (h_sx + h_sy) * 0.5f;
+            const float r_out = 58.0f * r_avg * sc, r_in = 53.0f * r_avg * sc;
             const float ro2 = r_out * r_out, ri2 = r_in * r_in;
             const float g_lo = -38.0f * sc, g_hi = -26.0f * sc;
             const float bry = ey_base - 6.0f * sc, br_half = 3.0f * sc;
@@ -4115,10 +4125,14 @@ static void FACE_NOINLINE draw_buddy_565(int y0, int y1, uint16_t *out)
             }
         }
     } else if (BUDDY.accessory == 3) {  // Festive striped party hat + golden pom-pom
-        const float apex_x = 180.0f * sc + hx + sin_(roll) * 14.0f * sc;
-        const float apex_y = 22.0f * sc + hy;
-        const float base_y = 82.0f * sc + hy;
-        const float base_hw = 48.0f * sc;
+        const float hax = bg_x * h_sx;
+        const float a_y = (22.0f - 200.0f + bg_y) * h_sy;
+        const float b_y = (82.0f - 200.0f + bg_y) * h_sy;
+        const float apex_x = (180.0f + hax * h_cr - a_y * h_sr) * sc;
+        const float apex_y = (200.0f + hax * h_sr + a_y * h_cr) * sc;
+        const float base_x = (180.0f + hax * h_cr - b_y * h_sr) * sc;
+        const float base_y = (200.0f + hax * h_sr + b_y * h_cr) * sc;
+        const float base_hw = 48.0f * h_sx * sc;
         if (y1 > (int)(apex_y - 12.0f * sc) && y0 <= (int)(base_y + 10.0f * sc)) {
             const uint16_t pom_c = pack565(0xFFE066);
             const uint16_t pom_hi = pack565(0xFFF9DB);
@@ -4135,8 +4149,9 @@ static void FACE_NOINLINE draw_buddy_565(int y0, int y1, uint16_t *out)
                 if (py >= apex_y && py <= base_y) {
                     const float u = (py - apex_y) / max_(base_y - apex_y, 1.0f);
                     const float hw = base_hw * u;
-                    const int xl = max_(row_from[y], (int)(apex_x - hw));
-                    const int xr = min_(row_to[y], (int)(apex_x + hw) + 1);
+                    const float cx_row = mix_(apex_x, base_x, u);
+                    const int xl = max_(row_from[y], (int)(cx_row - hw));
+                    const int xr = min_(row_to[y], (int)(cx_row + hw) + 1);
                     if (py > base_y - 6.0f * sc) {
                         for (int x = xl; x < xr; x++) r[x] = trim_c;
                     } else {
@@ -4239,6 +4254,18 @@ static void FACE_NOINLINE draw_buddy_565(int y0, int y1, uint16_t *out)
     }
 }
 
+// 64-entry rainbow LUT in PSRAM (eliminates per-pixel float hsv_rgb() inside rim overlays).
+FACE_FAR static uint32_t rb_lut64[64];
+static uint8_t rb_lut_ready = 0;
+static inline uint32_t rainbow_lut_get(float h)
+{
+    if (!rb_lut_ready) {
+        rb_lut_ready = 1;
+        for (int i = 0; i < 64; i++) rb_lut64[i] = roomy(hsv_rgb((float)i * (1.0f / 64.0f), 0.88f, 1.0f));
+    }
+    return rb_lut64[(int)(h * 64.0f + 1024.0f) & 63];
+}
+
 // Out-of-line flash/I-cache helper: keeps ~4-5 KB of analytical rim code out of precious internal IRAM.
 static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int to)
 {
@@ -4317,7 +4344,7 @@ static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int 
                 uint32_t col = c_off;
                 if (active) {
                     if (S.coat == 5 && !S.timer_urgent) {
-                        col = roomy(hsv_rgb(turn + S.t * 0.35f, 0.88f, 1.0f));
+                        col = rainbow_lut_get(turn + S.t * 0.35f);
                     } else {
                         col = between(c_a, c_b, (int)(clamp_(turn / max_(prog, 0.01f), 0.0f, 1.0f) * 256.0f));
                     }
@@ -4370,7 +4397,7 @@ static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int 
                 if (is_full) {
                     a = (int)(235.0f * fade);
                     if (is_rb) {
-                        uint32_t hc = roomy(hsv_rgb(rim_turn(dx, dy) + S.t * 0.6f, 0.85f, 1.0f));
+                        uint32_t hc = rainbow_lut_get(rim_turn(dx, dy) + S.t * 0.6f);
                         rb = hc & 0xFF00FF;
                         cg = (hc >> 8) & 255;
                     }
@@ -4539,7 +4566,7 @@ static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int 
             for (int x = x0; x < x1; x++) {
                 float dx = x + 0.5f - cx_mid;
                 if (dx * dx + dy2 <= r_in2) continue;
-                uint32_t col = roomy(hsv_rgb(rim_turn(dx, dy) + S.t * 0.75f, 0.90f, 1.0f));
+                uint32_t col = rainbow_lut_get(rim_turn(dx, dy) + S.t * 0.75f);
                 blend_px(&row[x], col, (int)(220.0f * fade));
             }
             if (l_end >= to) break;
@@ -4870,7 +4897,7 @@ void FACE_NOINLINE face_rows_on(int thread, int y0, int y1, uint16_t *out)
             draw_strip(thread, by, end_y, out + (size_t)(by - y0) * W);
         }
         if (DICE.active && !all_cached) {
-            // Snapshot darkened kitten backdrop once into PSRAM so 3D tumbling hits 35-55 FPS!
+            // Snapshot darkened kitten backdrop once into PSRAM so 3D tumbling hits 30-40 FPS!
             const size_t n = (size_t)(y1 - y0) * W;
             uint16_t *dst = dice_bg + (size_t)y0 * W;
             for (size_t i = 0; i < n; i++) {
@@ -4879,6 +4906,10 @@ void FACE_NOINLINE face_rows_on(int thread, int y0, int y1, uint16_t *out)
             for (int b = b0; b < b1 && b < (FACE_H / 8); b++) {
                 DICE.bg_band_valid[b] = 1;
             }
+            DICE.bg_hx = S.now.x;
+            DICE.bg_hy = S.now.y;
+            DICE.bg_roll = S.now.roll;
+            DICE.bg_squash = S.now.squash;
         }
     }
     if (BUDDY.accessory || BUDDY.treat_active || BUDDY.laser_active || (BUDDY.fx_kind && BUDDY.fx_t > 0.001f)) {
@@ -4940,7 +4971,12 @@ void face_prepare(void)
         ready = 1;
     }
     int bg_ready = 0;
-    if (face_dice_turbo()) {
+    const int full_anim_active =
+        (BUDDY.fx_kind != 0 && BUDDY.fx_t > 0.001f) ||
+        BUDDY.treat_active || BUDDY.laser_active ||
+        (BUDDY.boop_t > 0.0f) || BUDDY.simon_active ||
+        (S.toast_t > 0.001f) || (S.coat_blend < 0.999f) || (S.coat == 5);
+    if (face_dice_turbo() && !full_anim_active) {
         bg_ready = 1;
         for (int b = 0; b < (FACE_H / 8); b++) {
             if (!DICE.bg_band_valid[b]) { bg_ready = 0; break; }

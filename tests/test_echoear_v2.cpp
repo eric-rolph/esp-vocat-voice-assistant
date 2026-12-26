@@ -1103,6 +1103,27 @@ void test_fun_buddy_and_utility_pack()
         }
     }
     face_simon(0, -1, 0);
+
+    // 5. Simultaneous overlay + dice tumble forces full-frame dirty mask (~0ULL, prevents frozen/torn FX strips).
+    int dvals[2] = { 14, 19 };
+    uint8_t dkp[2] = { 1U, 1U };
+    face_init(912);
+    face_coat(0);
+    face_accessory(1);
+    face_expression(FACE_EXCITED);
+    face_weather_fx(2, 4.0F);
+    face_roll_dice_many(20, dvals, dkp, 2, 2, 1, 0xBEEF1234u);
+    face_step(1.0F / 30.0F);
+    face_prepare();
+    for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+    face_step(1.0F / 30.0F);
+    face_prepare();
+    assert(face_turbo_dirty_bands() == ~0ULL);
+    face_weather_fx(0, 0.0F);
+    face_step(1.0F / 30.0F);
+    face_prepare();
+    assert(face_turbo_dirty_bands() != ~0ULL);
+    face_accessory(0);
 }
 
 } // namespace

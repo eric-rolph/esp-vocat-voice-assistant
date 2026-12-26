@@ -116,6 +116,7 @@ bool Display::start(const Config &config)
                 const int dx = info.stop_x - info.start_x;
                 if ((info.direction == GestureDirection::Left || info.direction == GestureDirection::Right) &&
                     std::abs(dx) >= 95) {
+                    FacePlayer::get_instance().clear_laser();
                     esp_brookesia::agent::RealTimeAgent::get_instance().step_costume_color(
                         info.direction == GestureDirection::Right ? 1 : -1
                     );
@@ -135,11 +136,13 @@ bool Display::start(const Config &config)
                 }
                 if (FacePlayer::get_instance().is_visible()) {
                     if (action == DisplayAction::EdgeScrollUp) {
+                        FacePlayer::get_instance().clear_laser();
                         esp_brookesia::agent::RealTimeAgent::get_instance().cycle_costume();
                         is_ui_state_action_triggered_ = true;
                         return;
                     }
                     if (action == DisplayAction::EdgeScrollLeft || action == DisplayAction::EdgeScrollRight) {
+                        FacePlayer::get_instance().clear_laser();
                         esp_brookesia::agent::RealTimeAgent::get_instance().step_costume_color(
                             action == DisplayAction::EdgeScrollRight ? 1 : -1
                         );
@@ -147,6 +150,7 @@ bool Display::start(const Config &config)
                         return;
                     }
                 }
+                FacePlayer::get_instance().clear_laser();
 
                 auto action_ret = ui_state_machine_->trigger_action(BROOKESIA_DESCRIBE_TO_STR(action));
                 BROOKESIA_CHECK_FALSE_EXIT(action_ret, "Failed to trigger action");

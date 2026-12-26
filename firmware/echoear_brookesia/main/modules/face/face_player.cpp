@@ -120,6 +120,7 @@ void FacePlayer::show()
 void FacePlayer::hide()
 {
     if (is_shown_.exchange(false)) {
+        clear_laser();
         ESP_LOGI(TAG, "Hidden");
     }
 }
@@ -263,6 +264,8 @@ void FacePlayer::touch_down(int x, int y)
     is_touched_ = true;
     touch_x_ = x;
     touch_y_ = y;
+    touch_start_x_ = x;
+    touch_start_y_ = y;
     mind_.touch(now_ms());
 }
 
@@ -272,7 +275,10 @@ void FacePlayer::touch_move(int x, int y)
     pet_ += std::hypot(static_cast<float>(x - touch_x_), static_cast<float>(y - touch_y_)) / 260.0F;
     touch_x_ = x;
     touch_y_ = y;
-    if (!simon_active_.load()) {
+    const int dx0 = x - touch_start_x_;
+    const int dy0 = y - touch_start_y_;
+    // Only ignite manual red laser dot after deliberate drag (>= 28 px), avoiding flashes on taps/swipes.
+    if (!simon_active_.load() && (dx0 * dx0 + dy0 * dy0 >= 28 * 28)) {
         laser_dirty_ = true;
         laser_on_ = true;
         laser_auto_ = false;
@@ -280,6 +286,15 @@ void FacePlayer::touch_move(int x, int y)
         laser_y_ = static_cast<float>(y);
     }
     mind_.touch(now_ms());
+}
+
+void FacePlayer::clear_laser()
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (laser_on_ && !laser_auto_) {
+        laser_dirty_ = true;
+        laser_on_ = false;
+    }
 }
 
 void FacePlayer::touch_up(bool is_tap)
@@ -523,6 +538,7 @@ void FacePlayer::draw_task(void *arg)
     int64_t since_us = 0;
     uint32_t frames = 0;
     uint32_t drawing_ms = 0;
+    uint32_t max_frame_ms = 0;
     bool was_turbo = false;
     int turbo_dice = 0;
     int64_t turbo_start_us = 0;
@@ -718,7 +734,10 @@ void FacePlayer::draw_task(void *arg)
         face_timer_detail(self->timer_progress_.load(), self->timer_remaining_sec_.load(),
                           self->timer_urgent_.load() ? 1 : 0);
         face_status(self->connecting_.load() ? 1 : 0);
-        face_step(static_cast<float>(start_us - last_us) / 1.0e6F);
+        const float raw_dt = static_cast<float>(start_us - last_us) / 1.0e6F;
+        // Cap single-frame awake dt spikes to avoid visual jumps after brief Wi-Fi/audio preemption.
+        const float step_dt = (look.expression == FACE_ASLEEP) ? std::min(raw_dt, 0.10F) : std::min(raw_dt, 0.065F);
+        face_step(step_dt);
         last_us = start_us;
         face_prepare();
         const int64_t after_prep_us = esp_timer_get_time();
@@ -764,12 +783,15 @@ void FacePlayer::draw_task(void *arg)
         if (frames++ == 0) {
             since_us = start_us;
             drawing_ms = 0;
+            max_frame_ms = 0;
         }
         drawing_ms += spent_ms;
+        if (spent_ms > max_frame_ms) max_frame_ms = spent_ms;
         if (frames == SPEED_FRAMES) {
-            ESP_LOGI(TAG, "%.0f frames a second, %d ms to draw one",
+            ESP_LOGI(TAG, "%.0f frames a second, %d ms to draw one (max %d ms)",
                      static_cast<float>(frames) * 1.0e6F / static_cast<float>(after_wait_us - since_us),
-                     static_cast<int>(drawing_ms / frames));
+                     static_cast<int>(drawing_ms / frames),
+                     static_cast<int>(max_frame_ms));
             frames = 0;
         }
         // Pace 3D dice turbo tumble at 16 ms (~60 Hz cap), asleep at ~12 fps, awake at 30 fps.
@@ -796,8 +818,11 @@ void FacePlayer::draw_task(void *arg)
             turbo_frames = 0;
         }
         was_turbo = turbo;
-        const uint32_t target_frame_ms = turbo ? 16U : ((look.expression == FACE_ASLEEP) ? 83U : FRAME_MS);
-        vTaskDelay(pdMS_TO_TICKS(spent_ms + 1 < target_frame_ms ? target_frame_ms - spent_ms : 1));
+        // Cap turbo 3D dice at ~41 Hz with a 4 ms floor yield so Core 0 networking/audio never starves.
+        const uint32_t target_frame_ms = turbo ? 24U : ((look.expression == FACE_ASLEEP) ? 83U : FRAME_MS);
+        const uint32_t min_yield_ms = turbo ? 4U : 1U;
+        const uint32_t sleep_ms = (spent_ms + min_yield_ms < target_frame_ms) ? (target_frame_ms - spent_ms) : min_yield_ms;
+        vTaskDelay(pdMS_TO_TICKS(sleep_ms));
     }
 }
 
