@@ -696,6 +696,138 @@ void test_aaa_studio_visuals_and_helpers()
     for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
 }
 
+void test_dnd_dice_and_artistic_timepiece()
+{
+    uint32_t rng_st = 0x13579BDFu;
+    auto next_rng = [&rng_st]() -> uint32_t {
+        rng_st ^= rng_st << 13;
+        rng_st ^= rng_st >> 17;
+        rng_st ^= rng_st << 5;
+        return rng_st;
+    };
+
+    // 1. Full D&D dice spec coverage
+    DiceRollResult r;
+    assert(roll_dnd_dice("coin", next_rng, r) && r.is_coin && r.sides == 2 && (r.badge == "HEADS" || r.badge == "TAILS"));
+    for (const char *spec : {"d4", "d6", "d8", "d10", "d12", "d20", "d100", "d%", "percentile", "d1000", "1-100"}) {
+        assert(roll_dnd_dice(spec, next_rng, r));
+        assert(!r.message.empty() && !r.badge.empty() && r.badge.size() <= 8);
+    }
+    assert(roll_dnd_dice("d%", next_rng, r) && r.is_percentile && r.show_two_dice && r.sides == 100);
+    assert(r.total >= 1 && r.total <= 100);
+    assert(roll_dnd_dice("4d6dl1", next_rng, r) && r.count == 4 && r.sides == 6 && r.total >= 3 && r.total <= 18);
+    assert(roll_dnd_dice("stat", next_rng, r) && r.count == 4 && r.sides == 6);
+    assert(roll_dnd_dice("4d6kh3", next_rng, r) && r.count == 4 && r.total >= 3 && r.total <= 18);
+    assert(roll_dnd_dice("2d20kh1+5", next_rng, r) && r.count == 2 && r.show_two_dice && r.modifier == 5 && r.total >= 6 && r.total <= 25);
+    assert(roll_dnd_dice("d20+5 adv", next_rng, r) && r.count == 2 && r.show_two_dice && r.modifier == 5);
+    assert(roll_dnd_dice("d20-2 dis", next_rng, r) && r.count == 2 && r.show_two_dice && r.modifier == -2);
+    assert(roll_dnd_dice("8d6", next_rng, r) && r.count == 8 && r.total >= 8 && r.total <= 48);
+    assert(roll_dnd_dice("40d6", next_rng, r) && r.count == 40 && r.message.find("min ") != std::string::npos);
+    assert(roll_dnd_dice("100d100", next_rng, r) && r.count == 100 && r.total >= 100 && r.total <= 10000);
+    // Reject invalid specs
+    for (const char *bad : {"0d6", "101d6", "d1", "d1001", "4d6kh0", "4d6dl4", "banana", "10-5"}) {
+        assert(!roll_dnd_dice(bad, next_rng, r));
+    }
+    // Crit detection
+    assert(roll_dnd_dice("d20", []() { return 19u; }, r) && r.is_crit_high && !r.is_crit_low && r.badge == "NAT 20!");
+    assert(roll_dnd_dice("d20", []() { return 0u; }, r) && r.is_crit_low && !r.is_crit_high && r.badge == "NAT 1!");
+    assert(roll_dnd_dice("d100", []() { return 99u; }, r) && r.is_crit_high && r.primary_die == 0 && r.secondary_die == 0);
+    // Unbiased spread across 4,000 d20 rolls
+    int hist[20] = {};
+    for (int i = 0; i < 4000; ++i) {
+        assert(roll_dnd_dice("d20", next_rng, r) && r.total >= 1 && r.total <= 20);
+        hist[r.total - 1]++;
+    }
+    for (int b = 0; b < 20; ++b) {
+        assert(hist[b] > 120 && hist[b] < 290);
+    }
+
+    // 2. Randomized tumble chimes (normal, crit_high, crit_low)
+    const auto cn = esp_brookesia::agent::sound_chime::dice_tumble_chime(20, false, false, 111u, 120);
+    const auto ch = esp_brookesia::agent::sound_chime::dice_tumble_chime(20, true, false, 222u, 120);
+    const auto cl = esp_brookesia::agent::sound_chime::dice_tumble_chime(20, false, true, 333u, 120);
+    assert(!cn.empty() && cn.size() % 2 == 0 && std::abs(get_s16(cn, 0)) < 50);
+    assert(ch.size() > cn.size() && std::abs(get_s16(ch, ch.size() / 2 - 1)) < 50);
+    assert(cl.size() > cn.size() && std::abs(get_s16(cl, cl.size() / 2 - 1)) < 50);
+
+    // 3. Cat-styled timepiece & countdown timer across all 6 coats and 4 times of day
+    static uint16_t sweep[FACE_W * 20];
+    const int hours[4] = { 6, 13, 18, 22 };
+    for (int coat = 0; coat < FACE_COATS; ++coat) {
+        face_init(100 + coat);
+        face_coat(coat);
+        face_expression(coat & 1 ? FACE_ASLEEP : FACE_NEUTRAL);
+        face_clock(hours[coat & 3], 45, 1);
+        face_clock_peek(coat == 2 ? 4.0F : 0.0F);
+        face_step(0.1F);
+        face_prepare();
+        assert(face_shapes() <= 80 && face_points() < 450);
+        for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+
+        face_timer_detail(0.75F, 272U, 0);
+        face_step(0.1F);
+        face_prepare();
+        for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+
+        face_timer_detail(0.15F, 7U, 1);
+        face_step(0.1F);
+        face_prepare();
+        for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+        face_timer_detail(0.0F, 0U, 0);
+    }
+
+    // 4. All 3D dice shapes tumble, bounce, settle & fade cleanly under ASan+UBSan (0 extra shapes/pts!)
+    struct DiceCase { int sides, res, sec, cnt, flags; };
+    const DiceCase cases[] = {
+        { 2, 1, 0, 1, 2 },        // coin heads
+        { 4, 4, 0, 1, 0 },        // d4
+        { 6, 5, 0, 1, 0 },        // d6 with 3D pips
+        { 8, 7, 0, 1, 0 },        // d8
+        { 10, 9, 0, 1, 0 },       // d10
+        { 12, 11, 0, 1, 0 },      // d12
+        { 20, 20, 0, 1, 8 },      // d20 Nat 20 starburst
+        { 20, 1, 0, 1, 16 },      // d20 Nat 1
+        { 100, 70, 3, 1, 5 },     // d100 twin percentile
+        { 20, 18, 7, 2, 1 },      // 2d20 adv
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const auto &dc = cases[ci];
+        face_init(500 + static_cast<uint32_t>(ci));
+        face_coat(static_cast<int>(ci % FACE_COATS));
+        face_expression(FACE_NEUTRAL);
+        face_roll_dice(dc.sides, dc.res, dc.sec, dc.cnt, dc.flags, 0xCAFE0001u + static_cast<uint32_t>(ci) * 997u);
+        for (int step = 0; step < 8; ++step) {
+            for (int k = 0; k < 20; ++k) face_step(1.0F / 30.0F);
+            face_prepare();
+            assert(face_shapes() <= 80 && face_points() < 1200);
+            for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+        }
+    }
+
+    // 5. Non-predictability check: two d20 rolls with different seeds produce distinct mid-tumble frames.
+    static uint16_t mid_a[FACE_W * FACE_H];
+    static uint16_t mid_b[FACE_W * FACE_H];
+    face_init(7);
+    face_expression(FACE_NEUTRAL);
+    face_roll_dice(20, 14, 0, 1, 0, 0x11112222u);
+    for (int k = 0; k < 15; ++k) face_step(1.0F / 30.0F);
+    face_prepare();
+    face_rows(0, FACE_H, mid_a);
+
+    face_init(7);
+    face_expression(FACE_NEUTRAL);
+    face_roll_dice(20, 14, 0, 1, 0, 0x9999AAAau);
+    for (int k = 0; k < 15; ++k) face_step(1.0F / 30.0F);
+    face_prepare();
+    face_rows(0, FACE_H, mid_b);
+
+    int diff_px = 0;
+    for (size_t i = 0; i < static_cast<size_t>(FACE_W * FACE_H); ++i) {
+        if (mid_a[i] != mid_b[i]) diff_px++;
+    }
+    assert(diff_px > 500);
+}
+
 } // namespace
 
 int main()
@@ -706,6 +838,7 @@ int main()
     test_expanded_memory_and_custom_tools();
     test_v4_helpers_modes_chimes_and_visuals();
     test_aaa_studio_visuals_and_helpers();
+    test_dnd_dice_and_artistic_timepiece();
     std::puts("All EchoEar v2 tests passed");
     return 0;
 }

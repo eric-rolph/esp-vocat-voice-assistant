@@ -64,12 +64,15 @@ public:
     void touch_move(int x, int y);
     void touch_up(bool is_tap);
     void set_timer(float progress, bool urgent);
+    void set_timer_detail(float progress, uint32_t remaining_sec, bool urgent);
     void set_connecting(bool connecting);
     void flash_toast(uint32_t rgb, float progress = 1.0F, float duration_sec = 0.95F, bool rainbow = false);
     bool set_ambient_mode(int mode);
     int ambient_mode() const { return ambient_mode_.load(); }
     void show_badge(std::string_view text, uint32_t accent_rgb, float duration_sec = 3.2F);
     void set_clock(int hour24, int minute, bool show);
+    void peek_clock(float duration_sec = 6.0F);
+    void roll_dice_3d(int sides, int result, int secondary, int count, int flags, uint32_t seed);
 
 private:
     FacePlayer() = default;
@@ -87,6 +90,7 @@ private:
     std::atomic<int> costume_value_{0};
     std::atomic<int> costume_color_value_{0};
     std::atomic<float> timer_progress_{0.0F};
+    std::atomic<uint32_t> timer_remaining_sec_{0U};
     std::atomic<bool> timer_urgent_{false};
     std::atomic<bool> connecting_{false};
     std::atomic<int> ambient_mode_{0};
@@ -111,6 +115,18 @@ private:
     char badge_text_[10]{};
     uint32_t badge_rgb_ = 0xFFD166;
     float badge_duration_ = 3.2F;
+    bool clock_peek_dirty_ = false;
+    float clock_peek_duration_ = 6.0F;
+    struct PendingDice {
+        int sides = 6;
+        int result = 1;
+        int secondary = 0;
+        int count = 1;
+        int flags = 0;
+        uint32_t seed = 0;
+    };
+    bool dice_dirty_ = false;
+    PendingDice pending_dice_{};
     float pet_ = 0;
     bool poked_ = false;
     bool is_touched_ = false;

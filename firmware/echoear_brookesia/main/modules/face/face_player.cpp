@@ -288,6 +288,17 @@ void FacePlayer::touch_up(bool is_tap)
 void FacePlayer::set_timer(float progress, bool urgent)
 {
     timer_progress_.store(std::clamp(progress, 0.0F, 1.0F));
+    if (progress <= 0.001F) {
+        timer_remaining_sec_.store(0U);
+    }
+    timer_urgent_.store(urgent);
+}
+
+void FacePlayer::set_timer_detail(float progress, uint32_t remaining_sec, bool urgent)
+{
+    const float clamped = std::clamp(progress, 0.0F, 1.0F);
+    timer_progress_.store(clamped);
+    timer_remaining_sec_.store(clamped > 0.001F ? remaining_sec : 0U);
     timer_urgent_.store(urgent);
 }
 
@@ -333,6 +344,20 @@ void FacePlayer::set_clock(int hour24, int minute, bool show)
     clock_hour_.store(std::clamp(hour24, 0, 23));
     clock_minute_.store(std::clamp(minute, 0, 59));
     clock_show_.store(show);
+}
+
+void FacePlayer::peek_clock(float duration_sec)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    clock_peek_duration_ = std::max(duration_sec, 0.5F);
+    clock_peek_dirty_ = true;
+}
+
+void FacePlayer::roll_dice_3d(int sides, int result, int secondary, int count, int flags, uint32_t seed)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    pending_dice_ = PendingDice{sides, result, secondary, count, flags, seed};
+    dice_dirty_ = true;
 }
 
 void FacePlayer::draw_bands(int thread, int stop_band)
@@ -414,6 +439,10 @@ void FacePlayer::draw_task(void *arg)
         char badge_buf[10]{};
         uint32_t badge_rgb = 0;
         float badge_dur = 3.2F;
+        bool peek_to_apply = false;
+        float peek_dur = 6.0F;
+        bool dice_to_apply = false;
+        PendingDice dice_req{};
         {
             const std::lock_guard<std::mutex> lock(self->mutex_);
             look = self->mind_.look(now);
@@ -449,6 +478,16 @@ void FacePlayer::draw_task(void *arg)
                 badge_dur = self->badge_duration_;
                 self->badge_dirty_ = false;
             }
+            if (self->clock_peek_dirty_) {
+                peek_to_apply = true;
+                peek_dur = self->clock_peek_duration_;
+                self->clock_peek_dirty_ = false;
+            }
+            if (self->dice_dirty_) {
+                dice_to_apply = true;
+                dice_req = self->pending_dice_;
+                self->dice_dirty_ = false;
+            }
             if (self->is_touched_ || std::fabs(self->lean_) < 0.15F) {
                 face_look(self->touch_x_ / 180.0F - 1.0F, self->touch_y_ / 180.0F - 1.0F, self->is_touched_);
             } else {
@@ -470,6 +509,13 @@ void FacePlayer::draw_task(void *arg)
         if (badge_to_apply) {
             face_badge(badge_buf, badge_rgb, badge_dur);
         }
+        if (peek_to_apply) {
+            face_clock_peek(peek_dur);
+        }
+        if (dice_to_apply) {
+            face_roll_dice(dice_req.sides, dice_req.result, dice_req.secondary,
+                           dice_req.count, dice_req.flags, dice_req.seed);
+        }
         face_ambient(self->ambient_mode_.load());
         if (self->clock_hour_.load() >= 0) {
             face_clock(self->clock_hour_.load(), self->clock_minute_.load(), self->clock_show_.load() ? 1 : 0);
@@ -483,7 +529,8 @@ void FacePlayer::draw_task(void *arg)
         if (poked) {
             face_poke();
         }
-        face_timer(self->timer_progress_.load(), self->timer_urgent_.load() ? 1 : 0);
+        face_timer_detail(self->timer_progress_.load(), self->timer_remaining_sec_.load(),
+                          self->timer_urgent_.load() ? 1 : 0);
         face_status(self->connecting_.load() ? 1 : 0);
         face_step(static_cast<float>(start_us - last_us) / 1.0e6F);
         last_us = start_us;

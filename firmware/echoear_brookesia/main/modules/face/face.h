@@ -55,6 +55,10 @@ void face_ambient(int mode);  // 0=normal, 1=breathing, 2=nightlight
 int face_get_ambient(void);
 void face_badge(const char *text, uint32_t accent_rgb, float duration_sec);
 void face_clock(int hour24, int minute, int show);
+void face_timer_detail(float progress, uint32_t remaining_sec, int urgent);
+void face_clock_peek(float duration_sec);
+// flags: bit0=two_dice, bit1=is_coin, bit2=is_percentile, bit3=crit_high, bit4=crit_low
+void face_roll_dice(int sides, int result, int secondary, int count, int flags, uint32_t seed);
 
 void face_step(float seconds);  // move on
 void face_prepare(void);        // work out the shapes of this moment

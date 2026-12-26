@@ -349,7 +349,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "roll_dice",
-    "description": "Roll die/coin/range (coin,d6,d20,1-100).",
+    "description": "Roll D&D dice/coin/range (coin,d4..d100,d%,4d6dl1,8d6,d20+5 adv/dis,1-100).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -713,6 +713,7 @@ void RealTimeAgent::announce_expired_timer(const device_tools::CountdownTimerQue
     const std::string dur = device_tools::format_duration_sec(expired.duration_sec);
     ESP_LOGI(TAG, "Timer finished: %s (%u s)", expired.label.c_str(), static_cast<unsigned>(expired.duration_sec));
     play_chime(sound_chime::timer_chime(voice_pitch_percent_.load()));
+    FacePlayer::get_instance().show_badge("DONE!", 0xFFD166, 2.6F);
     FacePlayer::get_instance().feel("excited");
     note_activity();
     if (!session_configured_.load()) {
@@ -1826,12 +1827,8 @@ void RealTimeAgent::sync_timer_face(uint64_t now_ms)
         const std::lock_guard<std::mutex> lock(timers_mutex_);
         active = timers_.nearest_active_progress(now_ms, progress, rem_s);
     }
-    FacePlayer::get_instance().set_timer(active ? progress : 0.0F, active && rem_s <= 10U);
-    if (active && rem_s >= 1U && rem_s <= 10U) {
-        if (last_countdown_badge_sec_.exchange(rem_s) != rem_s) {
-            FacePlayer::get_instance().show_badge(std::to_string(rem_s), 0xFF6B4A, 1.3F);
-        }
-    } else if (!active || rem_s > 10U) {
+    FacePlayer::get_instance().set_timer_detail(active ? progress : 0.0F, active ? rem_s : 0U, active && rem_s <= 10U);
+    if (!active || rem_s > 10U) {
         last_countdown_badge_sec_.store(0);
     }
 }
@@ -2302,6 +2299,10 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
         out = "Going to sleep right after you say a brief goodnight.";
     } else if (strcmp(name, "get_current_time") == 0) {
         const std::string formatted = format_current_time();
+        if (formatted != "unsynced") {
+            sync_clock_face();
+            FacePlayer::get_instance().peek_clock(6.0F);
+        }
         ESP_LOGI(TAG, "Tool get_current_time: %s", formatted.c_str());
         out = formatted == "unsynced"
             ? "Clock has not synced with NTP yet."
@@ -2322,6 +2323,10 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
             }
             save_timezone_nvs(posix_tz, tz_lbl);
             const std::string now_str = format_current_time();
+            if (now_str != "unsynced") {
+                sync_clock_face();
+                FacePlayer::get_instance().peek_clock(6.0F);
+            }
             ESP_LOGI(TAG, "Tool set_timezone: %s (%s) -> %s", tz_lbl.c_str(), posix_tz.c_str(), now_str.c_str());
             out = "Timezone set to " + tz_lbl + " and saved. Local time is now " + now_str + ".";
         }
@@ -2425,10 +2430,33 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
         }
     } else if (strcmp(name, "roll_dice") == 0) {
         const char *spec = cjson_str_or_empty(args, "spec");
-        device_tools::roll_random_spec(spec ? spec : "d6", esp_random(), out);
-        FacePlayer::get_instance().show_badge(device_tools::format_roll_badge(out), 0xFFD166, 3.5F);
-        if (!is_speaking_.load()) {
-            play_chime(sound_chime::dice_chime(voice_pitch_percent_.load()));
+        device_tools::DiceRollResult r;
+        const bool ok = device_tools::roll_dnd_dice(spec && spec[0] ? spec : "d6", []() { return esp_random(); }, r);
+        out = r.message;
+        if (ok) {
+            const uint32_t anim_seed = esp_random();
+            const int flags = (r.show_two_dice ? 1 : 0) |
+                              (r.is_coin ? 2 : 0) |
+                              (r.is_percentile ? 4 : 0) |
+                              (r.is_crit_high ? 8 : 0) |
+                              (r.is_crit_low ? 16 : 0);
+            if (r.sides >= 2) {
+                FacePlayer::get_instance().roll_dice_3d(r.sides, r.primary_die, r.secondary_die, r.count, flags, anim_seed);
+            }
+            if (r.count > 1 || r.modifier != 0 || r.sides == 0 || r.is_crit_high || r.is_crit_low) {
+                FacePlayer::get_instance().show_badge(
+                    r.badge, r.is_crit_high ? 0xFFE066 : (r.is_crit_low ? 0xFF5A5F : 0xFFD166), 4.8F
+                );
+            }
+            if (r.is_crit_high) {
+                FacePlayer::get_instance().feel("excited");
+            } else if (r.is_crit_low) {
+                FacePlayer::get_instance().feel("surprised");
+            }
+            if (!is_speaking_.load()) {
+                play_chime(sound_chime::dice_tumble_chime(r.sides, r.is_crit_high, r.is_crit_low, esp_random(),
+                                                          voice_pitch_percent_.load()));
+            }
         }
         ESP_LOGI(TAG, "Tool roll_dice (%s): %s", spec && spec[0] ? spec : "d6", out.c_str());
     } else if (strcmp(name, "set_demo_mode") == 0) {
@@ -2690,11 +2718,32 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                         apply_demo_mode(on);
                         summary += std::string("studio=") + (on ? "on" : "off");
                     } else if (k == "roll") {
-                        std::string rmsg;
-                        if (device_tools::roll_random_spec(v, esp_random(), rmsg)) {
-                            FacePlayer::get_instance().show_badge(device_tools::format_roll_badge(rmsg), 0xFFD166, 3.5F);
-                            play_chime(sound_chime::dice_chime(voice_pitch_percent_.load()));
-                            summary += rmsg;
+                        device_tools::DiceRollResult r;
+                        if (device_tools::roll_dnd_dice(v, []() { return esp_random(); }, r)) {
+                            const int flags = (r.show_two_dice ? 1 : 0) |
+                                              (r.is_coin ? 2 : 0) |
+                                              (r.is_percentile ? 4 : 0) |
+                                              (r.is_crit_high ? 8 : 0) |
+                                              (r.is_crit_low ? 16 : 0);
+                            if (r.sides >= 2) {
+                                FacePlayer::get_instance().roll_dice_3d(
+                                    r.sides, r.primary_die, r.secondary_die, r.count, flags, esp_random()
+                                );
+                            }
+                            if (r.count > 1 || r.modifier != 0 || r.sides == 0 || r.is_crit_high || r.is_crit_low) {
+                                FacePlayer::get_instance().show_badge(
+                                    r.badge, r.is_crit_high ? 0xFFE066 : (r.is_crit_low ? 0xFF5A5F : 0xFFD166), 4.8F
+                                );
+                            }
+                            if (r.is_crit_high) {
+                                FacePlayer::get_instance().feel("excited");
+                            } else if (r.is_crit_low) {
+                                FacePlayer::get_instance().feel("surprised");
+                            }
+                            play_chime(sound_chime::dice_tumble_chime(
+                                r.sides, r.is_crit_high, r.is_crit_low, esp_random(), voice_pitch_percent_.load()
+                            ));
+                            summary += r.message;
                         }
                     } else if (k == "sleep") {
                         sleep_after_reply_.store(true);
