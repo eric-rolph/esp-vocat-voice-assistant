@@ -51,7 +51,7 @@ extern "C" void __wrap_afe_config_print(const afe_config_t *afe_config)
         // Disable AFE AGC so quiet pauses and residual echo are not amplified before VoiceInput's fixed gain.
         cfg->agc_init = false;
         cfg->vad_mode = VAD_MODE_2;  // responsive on real speech over playback while BargeInGate rejects echo
-        cfg->vad_min_speech_ms = 64;  // fast trigger on natural barge-in while Verify-Before-Send checks post-duck speech
+        cfg->vad_min_speech_ms = 96;  // 3 AFE frames: filters 64 ms speaker plosives while keeping fast barge-in
     }
     __real_afe_config_print(afe_config);
 }

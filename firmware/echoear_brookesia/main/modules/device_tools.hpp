@@ -7,8 +7,10 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace esp_brookesia::agent::device_tools {
@@ -192,11 +194,12 @@ inline const char *coat_name(int coat)
     case 2: return "blossom";
     case 3: return "snow";
     case 4: return "mint";
+    case 5: return "rainbow";
     default: return "unknown";
     }
 }
 
-inline int parse_coat_name(std::string_view name)
+inline int parse_coat_name(std::string_view name, bool allow_extended = false)
 {
     while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front()))) {
         name.remove_prefix(1);
@@ -229,6 +232,12 @@ inline int parse_coat_name(std::string_view name)
         detail::iequals(name, "emerald") || detail::iequals(name, "jade")) {
         return 4;
     }
+    if (allow_extended && (
+        detail::iequals(name, "rainbow") || detail::iequals(name, "prism") ||
+        detail::iequals(name, "spectrum") || detail::iequals(name, "multicolor") ||
+        detail::iequals(name, "tie-dye") || detail::iequals(name, "tiedye"))) {
+        return 5;
+    }
     return -1;
 }
 
@@ -243,8 +252,116 @@ inline const char *costume_name(int coat, int costume)
     case 2: return "ribbon hero";
     case 3: return "frost hero";
     case 4: return "emerald hero";
+    case 5: return "prism hero";
     default: return "hero";
     }
+}
+
+inline const char *costume_color_name(int color)
+{
+    switch (color) {
+    case 0: return "auto";
+    case 1: return "red";
+    case 2: return "orange";
+    case 3: return "yellow";
+    case 4: return "lime";
+    case 5: return "green";
+    case 6: return "teal";
+    case 7: return "cyan";
+    case 8: return "blue";
+    case 9: return "purple";
+    case 10: return "pink";
+    case 11: return "white";
+    case 12: return "black";
+    case 13: return "rainbow";
+    default: return "unknown";
+    }
+}
+
+inline int parse_costume_color(std::string_view name)
+{
+    while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front()))) {
+        name.remove_prefix(1);
+    }
+    while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) {
+        name.remove_suffix(1);
+    }
+    if (detail::iequals(name, "auto") || detail::iequals(name, "default") ||
+        detail::iequals(name, "match") || detail::iequals(name, "matching")) {
+        return 0;
+    }
+    if (detail::iequals(name, "red") || detail::iequals(name, "crimson") ||
+        detail::iequals(name, "ruby") || detail::iequals(name, "scarlet")) {
+        return 1;
+    }
+    if (detail::iequals(name, "orange") || detail::iequals(name, "amber") ||
+        detail::iequals(name, "tangerine") || detail::iequals(name, "coral")) {
+        return 2;
+    }
+    if (detail::iequals(name, "yellow") || detail::iequals(name, "gold") ||
+        detail::iequals(name, "golden") || detail::iequals(name, "sun") ||
+        detail::iequals(name, "lemon")) {
+        return 3;
+    }
+    if (detail::iequals(name, "lime") || detail::iequals(name, "chartreuse") ||
+        detail::iequals(name, "neon green")) {
+        return 4;
+    }
+    if (detail::iequals(name, "green") || detail::iequals(name, "emerald") ||
+        detail::iequals(name, "jade") || detail::iequals(name, "mint") ||
+        detail::iequals(name, "forest")) {
+        return 5;
+    }
+    if (detail::iequals(name, "teal") || detail::iequals(name, "aqua") ||
+        detail::iequals(name, "turquoise") || detail::iequals(name, "seafoam")) {
+        return 6;
+    }
+    if (detail::iequals(name, "cyan") || detail::iequals(name, "sky") ||
+        detail::iequals(name, "ice") || detail::iequals(name, "light blue")) {
+        return 7;
+    }
+    if (detail::iequals(name, "blue") || detail::iequals(name, "royal") ||
+        detail::iequals(name, "cobalt") || detail::iequals(name, "navy") ||
+        detail::iequals(name, "sapphire")) {
+        return 8;
+    }
+    if (detail::iequals(name, "purple") || detail::iequals(name, "violet") ||
+        detail::iequals(name, "indigo") || detail::iequals(name, "lavender") ||
+        detail::iequals(name, "lilac")) {
+        return 9;
+    }
+    if (detail::iequals(name, "pink") || detail::iequals(name, "magenta") ||
+        detail::iequals(name, "rose") || detail::iequals(name, "fuchsia") ||
+        detail::iequals(name, "berry")) {
+        return 10;
+    }
+    if (detail::iequals(name, "white") || detail::iequals(name, "silver") ||
+        detail::iequals(name, "pearl") || detail::iequals(name, "snow")) {
+        return 11;
+    }
+    if (detail::iequals(name, "black") || detail::iequals(name, "dark") ||
+        detail::iequals(name, "shadow") || detail::iequals(name, "obsidian") ||
+        detail::iequals(name, "charcoal")) {
+        return 12;
+    }
+    if (detail::iequals(name, "rainbow") || detail::iequals(name, "prism") ||
+        detail::iequals(name, "spectrum") || detail::iequals(name, "multicolor") ||
+        detail::iequals(name, "tie-dye") || detail::iequals(name, "tiedye")) {
+        return 13;
+    }
+    return -1;
+}
+
+inline int step_costume_color(int current, int delta, int num_colors = 14)
+{
+    if (num_colors <= 0) {
+        return 0;
+    }
+    int next = (current + delta) % num_colors;
+    if (next < 0) {
+        next += num_colors;
+    }
+    return next;
 }
 
 // Returns 1=on, 0=off, 2=toggle, 3=next/cycle, -1=unknown.
@@ -462,15 +579,19 @@ private:
     std::array<Slot, MAX_TIMERS> slots_{};
 };
 
-// Bounded persistent memory of short user facts (saved in NVS as newline-separated text).
+// Bounded persistent memory of short user facts (saved in /storage FATFS with NVS fallback).
 class MemoryStore {
 public:
     static constexpr size_t MAX_MEMORIES = 8;
     static constexpr size_t MAX_FACT_LEN = 96;
 
+    explicit MemoryStore(size_t max_memories = MAX_MEMORIES, size_t max_fact_len = MAX_FACT_LEN)
+        : max_memories_(std::max<size_t>(1, max_memories)),
+          max_fact_len_(std::max<size_t>(16, max_fact_len)) {}
+
     bool remember(std::string_view fact, std::string &out_msg)
     {
-        std::string clean = sanitize(fact);
+        std::string clean = sanitize(fact, max_fact_len_);
         if (clean.empty()) {
             out_msg = "Nothing to remember.";
             return false;
@@ -483,7 +604,7 @@ public:
                 return true;
             }
         }
-        if (facts_.size() >= MAX_MEMORIES) {
+        if (facts_.size() >= max_memories_) {
             facts_.erase(facts_.begin());
         }
         facts_.push_back(clean);
@@ -493,7 +614,7 @@ public:
 
     int forget(std::string_view query)
     {
-        std::string clean = sanitize(query);
+        std::string clean = sanitize(query, max_fact_len_);
         if (clean.empty() || detail::iequals(clean, "all")) {
             const int n = static_cast<int>(facts_.size());
             facts_.clear();
@@ -526,15 +647,28 @@ public:
         return out;
     }
 
-    std::string format_for_prompt() const
+    std::string format_for_prompt(size_t max_chars = 1800) const
     {
         if (facts_.empty()) {
             return {};
         }
+        // Include newest facts first if total exceeds max_chars so prompt stays bounded.
+        std::vector<size_t> chosen;
+        size_t used = 40;
+        for (size_t idx = facts_.size(); idx > 0; --idx) {
+            const size_t i = idx - 1;
+            const size_t add = facts_[i].size() + 5;
+            if (!chosen.empty() && used + add > max_chars) {
+                break;
+            }
+            chosen.push_back(i);
+            used += add;
+        }
+        std::reverse(chosen.begin(), chosen.end());
         std::string out = " Things you remember about the person:";
-        for (size_t i = 0; i < facts_.size(); ++i) {
-            out += (i == 0) ? " - " : "; - ";
-            out += facts_[i];
+        for (size_t k = 0; k < chosen.size(); ++k) {
+            out += (k == 0) ? " - " : "; - ";
+            out += facts_[chosen[k]];
         }
         out += '.';
         return out;
@@ -556,12 +690,12 @@ public:
     {
         facts_.clear();
         size_t pos = 0;
-        while (pos < data.size() && facts_.size() < MAX_MEMORIES) {
+        while (pos < data.size() && facts_.size() < max_memories_) {
             const size_t nl = data.find('\n', pos);
             const std::string_view line = (nl == std::string_view::npos)
                 ? data.substr(pos)
                 : data.substr(pos, nl - pos);
-            const std::string clean = sanitize(line);
+            const std::string clean = sanitize(line, max_fact_len_);
             if (!clean.empty()) {
                 facts_.push_back(clean);
             }
@@ -573,12 +707,13 @@ public:
     }
 
     size_t count() const { return facts_.size(); }
+    size_t capacity() const { return max_memories_; }
 
 private:
-    static std::string sanitize(std::string_view raw)
+    static std::string sanitize(std::string_view raw, size_t max_len)
     {
         std::string out;
-        out.reserve(std::min(raw.size(), MAX_FACT_LEN));
+        out.reserve(std::min(raw.size(), max_len));
         for (char ch : raw) {
             if (ch == '\r' || ch == '\n') {
                 out += ' ';
@@ -588,7 +723,7 @@ private:
                 continue;
             }
             out += ch;
-            if (out.size() >= MAX_FACT_LEN) {
+            if (out.size() >= max_len) {
                 break;
             }
         }
@@ -601,7 +736,284 @@ private:
         return out;
     }
 
+    size_t max_memories_ = MAX_MEMORIES;
+    size_t max_fact_len_ = MAX_FACT_LEN;
     std::vector<std::string> facts_;
+};
+
+// User-defined persistent macro/tool store (saved in /storage/tools.txt FATFS with NVS fallback).
+// Each tool holds up to 6 semicolon-separated `key=value` steps plus a persistent integer counter.
+class CustomToolStore {
+public:
+    static constexpr size_t MAX_TOOLS = 12;
+    static constexpr size_t MAX_STEPS = 6;
+    static constexpr size_t MAX_NAME_LEN = 32;
+    static constexpr size_t MAX_DESC_LEN = 96;
+    static constexpr size_t MAX_STEPS_LEN = 220;
+
+    struct Tool {
+        std::string name;
+        std::string description;
+        std::string steps;
+        int32_t counter = 0;
+    };
+
+    static std::vector<std::pair<std::string, std::string>> parse_steps(std::string_view raw)
+    {
+        std::vector<std::pair<std::string, std::string>> out;
+        size_t pos = 0;
+        while (pos < raw.size() && out.size() < MAX_STEPS) {
+            const size_t semi = raw.find(';', pos);
+            std::string_view tok = (semi == std::string_view::npos)
+                ? raw.substr(pos)
+                : raw.substr(pos, semi - pos);
+            trim(tok);
+            const size_t eq = tok.find('=');
+            if (eq != std::string_view::npos) {
+                std::string_view k = tok.substr(0, eq);
+                std::string_view v = tok.substr(eq + 1);
+                trim(k);
+                trim(v);
+                if (!k.empty() && !v.empty()) {
+                    std::string kl;
+                    kl.reserve(k.size());
+                    for (char ch : k) {
+                        kl.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+                    }
+                    out.emplace_back(std::move(kl), std::string(v));
+                }
+            }
+            if (semi == std::string_view::npos) {
+                break;
+            }
+            pos = semi + 1;
+        }
+        return out;
+    }
+
+    bool create_or_update(
+        std::string_view name,
+        std::string_view description,
+        std::string_view steps,
+        std::string &out_msg
+    )
+    {
+        const std::string cname = sanitize_field(name, MAX_NAME_LEN);
+        const std::string cdesc = sanitize_field(description, MAX_DESC_LEN);
+        const std::string csteps = sanitize_field(steps, MAX_STEPS_LEN);
+        if (cname.empty()) {
+            out_msg = "Custom tool needs a short name.";
+            return false;
+        }
+        const auto parsed = parse_steps(csteps);
+        if (parsed.empty()) {
+            out_msg = "Custom tool needs at least one key=value step (e.g. brightness=20; volume=30; timer=60).";
+            return false;
+        }
+        for (auto &t : tools_) {
+            if (detail::iequals(t.name, cname)) {
+                t.name = cname;
+                t.description = cdesc;
+                t.steps = csteps;
+                out_msg = "Updated custom tool \"" + cname + "\".";
+                return true;
+            }
+        }
+        if (tools_.size() >= MAX_TOOLS) {
+            out_msg = "Already saved 12 custom tools. Delete one before creating another.";
+            return false;
+        }
+        tools_.push_back(Tool{cname, cdesc, csteps, 0});
+        out_msg = "Saved custom tool \"" + cname + "\" (" + std::to_string(parsed.size()) +
+                  (parsed.size() == 1 ? " step)." : " steps).");
+        return true;
+    }
+
+    Tool *find_mut(std::string_view name)
+    {
+        std::string_view q = name;
+        trim(q);
+        if (q.empty()) {
+            return nullptr;
+        }
+        for (auto &t : tools_) {
+            if (detail::iequals(t.name, q)) {
+                return &t;
+            }
+        }
+        for (auto &t : tools_) {
+            if (detail::icontains(t.name, q)) {
+                return &t;
+            }
+        }
+        return nullptr;
+    }
+
+    const Tool *find(std::string_view name) const
+    {
+        std::string_view q = name;
+        trim(q);
+        if (q.empty()) {
+            return nullptr;
+        }
+        for (const auto &t : tools_) {
+            if (detail::iequals(t.name, q)) {
+                return &t;
+            }
+        }
+        for (const auto &t : tools_) {
+            if (detail::icontains(t.name, q)) {
+                return &t;
+            }
+        }
+        return nullptr;
+    }
+
+    bool remove(std::string_view name, std::string &out_msg)
+    {
+        std::string_view q = name;
+        trim(q);
+        if (detail::iequals(q, "all")) {
+            const size_t n = tools_.size();
+            tools_.clear();
+            out_msg = "Deleted " + std::to_string(n) + " custom tools.";
+            return n > 0;
+        }
+        for (auto it = tools_.begin(); it != tools_.end(); ++it) {
+            if (detail::iequals(it->name, q) || detail::icontains(it->name, q)) {
+                const std::string removed_name = it->name;
+                tools_.erase(it);
+                out_msg = "Deleted custom tool \"" + removed_name + "\".";
+                return true;
+            }
+        }
+        out_msg = "No custom tool matched \"" + std::string(q) + "\".";
+        return false;
+    }
+
+    std::string list() const
+    {
+        if (tools_.empty()) {
+            return "none";
+        }
+        std::string out;
+        for (size_t i = 0; i < tools_.size(); ++i) {
+            if (i > 0) {
+                out += "; ";
+            }
+            out += tools_[i].name;
+            if (!tools_[i].description.empty()) {
+                out += " (" + tools_[i].description + ")";
+            }
+            if (tools_[i].counter != 0) {
+                out += " [count=" + std::to_string(tools_[i].counter) + "]";
+            }
+        }
+        return out;
+    }
+
+    std::string format_for_prompt(size_t max_chars = 900) const
+    {
+        if (tools_.empty()) {
+            return {};
+        }
+        std::string out = " Saved custom user tools (run with custom_tool action='run'):";
+        for (size_t i = 0; i < tools_.size(); ++i) {
+            std::string entry = (i == 0 ? " " : "; ") + tools_[i].name;
+            if (!tools_[i].description.empty()) {
+                entry += " (" + tools_[i].description + ")";
+            }
+            if (out.size() + entry.size() + 1 > max_chars) {
+                break;
+            }
+            out += entry;
+        }
+        out += '.';
+        return out;
+    }
+
+    std::string serialize() const
+    {
+        std::string out;
+        for (const auto &t : tools_) {
+            out += t.name;
+            out += '\t';
+            out += std::to_string(t.counter);
+            out += '\t';
+            out += t.description;
+            out += '\t';
+            out += t.steps;
+            out += '\n';
+        }
+        return out;
+    }
+
+    void deserialize(std::string_view data)
+    {
+        tools_.clear();
+        size_t pos = 0;
+        while (pos < data.size() && tools_.size() < MAX_TOOLS) {
+            const size_t nl = data.find('\n', pos);
+            const std::string_view line = (nl == std::string_view::npos)
+                ? data.substr(pos)
+                : data.substr(pos, nl - pos);
+            const size_t t1 = line.find('\t');
+            const size_t t2 = (t1 == std::string_view::npos) ? t1 : line.find('\t', t1 + 1);
+            const size_t t3 = (t2 == std::string_view::npos) ? t2 : line.find('\t', t2 + 1);
+            if (t1 != std::string_view::npos && t2 != std::string_view::npos && t3 != std::string_view::npos) {
+                Tool tool;
+                tool.name = sanitize_field(line.substr(0, t1), MAX_NAME_LEN);
+                std::string cstr(line.substr(t1 + 1, t2 - t1 - 1));
+                tool.counter = static_cast<int32_t>(std::strtol(cstr.c_str(), nullptr, 10));
+                tool.description = sanitize_field(line.substr(t2 + 1, t3 - t2 - 1), MAX_DESC_LEN);
+                tool.steps = sanitize_field(line.substr(t3 + 1), MAX_STEPS_LEN);
+                if (!tool.name.empty() && !parse_steps(tool.steps).empty()) {
+                    tools_.push_back(std::move(tool));
+                }
+            }
+            if (nl == std::string_view::npos) {
+                break;
+            }
+            pos = nl + 1;
+        }
+    }
+
+    size_t count() const { return tools_.size(); }
+
+private:
+    static void trim(std::string_view &sv)
+    {
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
+            sv.remove_prefix(1);
+        }
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) {
+            sv.remove_suffix(1);
+        }
+    }
+
+    static std::string sanitize_field(std::string_view raw, size_t max_len)
+    {
+        std::string out;
+        out.reserve(std::min(raw.size(), max_len));
+        for (char ch : raw) {
+            if (ch == '\r' || ch == '\n' || ch == '\t') {
+                out += ' ';
+                continue;
+            }
+            if (static_cast<unsigned char>(ch) < 0x20) {
+                continue;
+            }
+            out += ch;
+            if (out.size() >= max_len) {
+                break;
+            }
+        }
+        std::string_view sv(out);
+        trim(sv);
+        return std::string(sv);
+    }
+
+    std::vector<Tool> tools_;
 };
 
 // Simple host-tested stopwatch supporting start/resume, pause/stop, laps (up to 8), and reset.

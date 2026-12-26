@@ -90,40 +90,57 @@ void test_live_v2_barge_in_and_louder_fused_dsp()
     assert(get_s16(fused, 0) > 5300);
     assert(get_s16(fused, 199) < 380 && get_s16(fused, 199) > 290);
 
-    // 2. Hard startup hold (450 ms) blocks even loud AEC bursts; 750 ms / 1.85x blocks elevated bursts.
+    // 2. Hard startup hold (650 ms) blocks even loud AEC bursts; 900 ms / 1.90x blocks elevated bursts.
     BargeInGate gate(BargeInGate::Config::live_v2());
     std::vector<uint8_t> out;
     uint64_t t = 50000;
     const auto quiet = make_speech(200.0);
     gate.process(quiet.data(), quiet.size(), true, true, false, 1500.0F, t, out);
-    t += 240;
-    const auto startup_burst = make_speech(15000.0);  // huge burst inside hard_start_hold_ms=450
-    assert(gate.process(startup_burst.data(), startup_burst.size(), true, true, true, 1500.0F, t, out).decision ==
-           BargeInGate::Decision::Suppressed);
+    t += 480;
+    const auto startup_burst = make_speech(15000.0);  // huge burst inside hard_start_hold_ms=650
+    for (int k = 0; k < 3; ++k) {
+        assert(gate.process(startup_burst.data(), startup_burst.size(), true, true, true, 1500.0F, t, out).decision ==
+               BargeInGate::Decision::Suppressed);
+        t += 60;
+    }
+    // At +720 ms (past 650 ms hard hold, inside 900 ms soft hold: 600*1.90 = 1140), moderate burst stays suppressed.
     t += 60;
-    assert(gate.process(startup_burst.data(), startup_burst.size(), true, true, true, 1500.0F, t, out).decision ==
-           BargeInGate::Decision::Suppressed);
-    // At +540 ms (past 450 ms hard hold, inside 750 ms soft hold: 550*1.85 = 1017), moderate burst stays suppressed.
-    t += 240;
-    const auto soft_burst = make_speech(2200.0);  // ~885 RMS < 1017
-    assert(gate.process(soft_burst.data(), soft_burst.size(), true, true, true, 1500.0F, t, out).decision ==
-           BargeInGate::Decision::Suppressed);
-    t += 60;
-    assert(gate.process(soft_burst.data(), soft_burst.size(), true, true, true, 1500.0F, t, out).decision ==
-           BargeInGate::Decision::Suppressed);
+    const auto soft_burst = make_speech(2500.0);  // ~1007 RMS < 1140
+    for (int k = 0; k < 3; ++k) {
+        assert(gate.process(soft_burst.data(), soft_burst.size(), true, true, true, 1500.0F, t, out).decision ==
+               BargeInGate::Decision::Suppressed);
+        t += 60;
+    }
 
-    // Clear 750 ms start hold.
-    t += 300;
+    // Clear 900 ms start hold.
+    gate.reset();
+    gate.process(quiet.data(), quiet.size(), true, true, false, 1500.0F, t, out);
+    t += 960;
     gate.process(quiet.data(), quiet.size(), true, true, false, 1500.0F, t, out);
     t += 60;
 
-    // 3. Verify-Before-Send: false echo triggers Stage-1 duck with ZERO bytes leaked to OpenAI,
-    // then un-ducks cleanly within 3 quiet frames after 260 ms settle and activates 500 ms post-unduck cooldown!
-    const auto loud_user = make_speech(4800.0);
-    const auto strong_user = make_speech(5600.0);  // ~2256 RMS > 6000*0.28=1680
-    const auto quiet_user = make_speech(1500.0);   // ~604 RMS (below pre-duck 1680, above post-duck ~303)
+    // 2b. HF rattle (>3.5 kHz) is rejected by core-voice LF ratio (min_lf_energy_ratio=0.20).
+    std::vector<uint8_t> hf_rattle(FRAME_SAMPLES * 2);
+    for (size_t i = 0; i < FRAME_SAMPLES; ++i) {
+        const auto v = static_cast<int16_t>(6000.0 * std::sin(2.0 * 3.14159265358979 * 3600.0 * i / SR));
+        hf_rattle[2 * i] = static_cast<uint8_t>(v & 0xFF);
+        hf_rattle[2 * i + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    }
+    for (int k = 0; k < 5; ++k, t += 60) {
+        const auto st = gate.process(hf_rattle.data(), hf_rattle.size(), true, true, true, 1500.0F, t, out);
+        assert(st.lf_ratio < 0.20F);
+        assert(st.decision == BargeInGate::Decision::Suppressed);
+    }
+
+    // 3. Dual-regime + Verify-Before-Send: when speaker is loud (6000 > 1200), Stage-1 requires 3 frames (180 ms)!
+    // False echo triggers probe-duck with ZERO bytes leaked, un-ducks in 3 quiet frames, sets 550 ms cooldown.
+    const auto strong_user = make_speech(5600.0);  // ~2256 RMS > 6000*0.32=1920
+    const auto quiet_user = make_speech(1500.0);   // ~604 RMS (below pre-duck 1920, above post-duck ~330)
     assert(gate.process(strong_user.data(), strong_user.size(), true, true, true, 6000.0F, t, out).decision ==
            BargeInGate::Decision::Suppressed);
+    t += 60;
+    assert(gate.process(strong_user.data(), strong_user.size(), true, true, true, 6000.0F, t, out).decision ==
+           BargeInGate::Decision::Suppressed);  // 2nd frame still suppressed while loud!
     t += 60;
     const auto trig_false = gate.process(strong_user.data(), strong_user.size(), true, true, true, 6000.0F, t, out);
     assert(trig_false.decision == BargeInGate::Decision::BargeInTriggered);
@@ -135,7 +152,7 @@ void test_live_v2_barge_in_and_louder_fused_dsp()
         assert(!st.should_cancel_response);
         assert(is_all_zero(out));  // zero leaked audio during 260 ms DMA settle!
     }
-    // Now echo vanishes once speaker is ducked -> 3 quiet frames close gate with zero bytes leaked.
+    // Echo vanishes once speaker is ducked -> 3 quiet frames close gate with zero bytes leaked.
     for (int k = 0; k < 3; ++k) {
         t += 60;
         const auto st = gate.process(quiet.data(), quiet.size(), true, true, false, 120.0F, t, out);
@@ -144,23 +161,38 @@ void test_live_v2_barge_in_and_louder_fused_dsp()
     }
     assert(!gate.is_barge_in_open());
 
-    // Post-unduck cooldown (500 ms, 1.85x): moderate shock right after un-duck stays suppressed (prevents oscillation!).
+    // Post-unduck cooldown (550 ms, 1.90x): shock right after un-duck stays suppressed (prevents oscillation!).
     t += 120;
-    assert(gate.process(strong_user.data(), strong_user.size(), true, true, true, 6000.0F, t, out).decision ==
-           BargeInGate::Decision::Suppressed);
-    t += 60;
-    assert(gate.process(strong_user.data(), strong_user.size(), true, true, true, 6000.0F, t, out).decision ==
-           BargeInGate::Decision::Suppressed);
+    for (int k = 0; k < 3; ++k, t += 60) {
+        assert(gate.process(strong_user.data(), strong_user.size(), true, true, true, 6000.0F, t, out).decision ==
+               BargeInGate::Decision::Suppressed);
+    }
 
-    // Clear 500 ms post-unduck cooldown and settle echo floor for a quiet-user test.
+    // Clear cooldown and settle echo floor for quiet-user tests.
     gate.reset();
-    gate.process(quiet.data(), quiet.size(), true, true, false, 1500.0F, t, out);
-    t += 860;
-    gate.process(quiet.data(), quiet.size(), true, true, false, 1500.0F, t, out);
+    gate.process(quiet.data(), quiet.size(), true, true, false, 800.0F, t, out);
+    t += 960;
+    gate.process(quiet.data(), quiet.size(), true, true, false, 800.0F, t, out);
     t += 60;
+
+    // 3b. During a speaker pause/quiet interval (spk=800 <= 1200), gentler speech (~523 RMS) triggers in 2 frames!
+    const auto gentle_pause_user = make_speech(1300.0);  // ~523 RMS (> quiet_barge_in_rms=480, < 600)
+    assert(gate.process(gentle_pause_user.data(), gentle_pause_user.size(), true, true, true, 800.0F, t, out).decision ==
+           BargeInGate::Decision::Suppressed);
+    t += 60;
+    assert(gate.process(gentle_pause_user.data(), gentle_pause_user.size(), true, true, true, 800.0F, t, out).decision ==
+           BargeInGate::Decision::BargeInTriggered);
 
     // 4. Verify-Before-Send: real human speech (including quiet ~604 RMS) persisting after 260 ms settle
-    // fires should_cancel_response AND flushes the ENTIRE buffered pre_roll (>= 6 frames)!
+    // fires should_cancel_response AND flushes the ENTIRE buffered pre_roll (>= 7 frames)!
+    gate.reset();
+    gate.process(quiet.data(), quiet.size(), true, true, false, 6000.0F, t, out);
+    t += 960;
+    gate.process(quiet.data(), quiet.size(), true, true, false, 6000.0F, t, out);
+    t += 60;
+    assert(gate.process(strong_user.data(), strong_user.size(), true, true, true, 6000.0F, t, out).decision ==
+           BargeInGate::Decision::Suppressed);
+    t += 60;
     assert(gate.process(strong_user.data(), strong_user.size(), true, true, true, 6000.0F, t, out).decision ==
            BargeInGate::Decision::Suppressed);
     t += 60;
@@ -180,14 +212,15 @@ void test_live_v2_barge_in_and_louder_fused_dsp()
     const auto s2_2 = gate.process(quiet_user.data(), quiet_user.size(), true, true, true, 120.0F, t, out);
     assert(s2_2.should_cancel_response);
     assert(s2_2.decision == BargeInGate::Decision::PassThrough);
-    assert(out.size() >= 6 * strong_user.size());
-    (void)loud_user;
+    assert(out.size() >= 7 * strong_user.size());
 
     // 5. 1-frame syllable dip grace in Stage 2 (speech -> dip -> speech cancels & flushes pre-roll).
     gate.on_playback_stopped();
-    t += 900;
+    t += 960;
     gate.process(quiet.data(), quiet.size(), true, true, false, 1500.0F, t, out);
-    t += 900;
+    t += 960;
+    gate.process(strong_user.data(), strong_user.size(), true, true, true, 1500.0F, t, out);
+    t += 60;
     gate.process(strong_user.data(), strong_user.size(), true, true, true, 1500.0F, t, out);
     t += 60;
     assert(gate.process(strong_user.data(), strong_user.size(), true, true, true, 1500.0F, t, out).decision ==
@@ -199,6 +232,12 @@ void test_live_v2_barge_in_and_louder_fused_dsp()
     t += 60;
     const auto dip_ok = gate.process(strong_user.data(), strong_user.size(), true, true, true, 120.0F, t, out);
     assert(dip_ok.should_cancel_response && out.size() >= 5 * strong_user.size());
+
+    // 6. Extended 480 ms playback tail covers I2S DMA drain after playback ends.
+    gate.on_playback_stopped();
+    gate.process(quiet.data(), quiet.size(), true, true, false, 2000.0F, t, out);
+    assert(gate.process(quiet.data(), quiet.size(), false, true, false, 0.0F, t + 420, out).in_playback);
+    assert(!gate.process(quiet.data(), quiet.size(), false, true, false, 0.0F, t + 500, out).in_playback);
 }
 
 void test_costume_helpers_and_hero_chime()
@@ -209,6 +248,27 @@ void test_costume_helpers_and_hero_chime()
     assert(std::string(costume_name(2, 1)) == "ribbon hero");
     assert(std::string(costume_name(3, 1)) == "frost hero");
     assert(std::string(costume_name(4, 1)) == "emerald hero");
+    assert(std::string(costume_name(5, 1)) == "prism hero");
+    assert(std::string(coat_name(5)) == "rainbow");
+    assert(parse_coat_name("rainbow") == -1);          // legacy default preserved for locked test
+    assert(parse_coat_name("rainbow", true) == 5);
+    assert(parse_coat_name("Spectrum", true) == 5);
+
+    // Spectrum custom costume color names, aliases & wrap-around stepping.
+    assert(std::string(costume_color_name(0)) == "auto");
+    assert(std::string(costume_color_name(1)) == "red");
+    assert(std::string(costume_color_name(9)) == "purple");
+    assert(std::string(costume_color_name(13)) == "rainbow");
+    assert(parse_costume_color("crimson") == 1);
+    assert(parse_costume_color("Gold") == 3);
+    assert(parse_costume_color("aqua") == 6);
+    assert(parse_costume_color("violet") == 9);
+    assert(parse_costume_color("obsidian") == 12);
+    assert(parse_costume_color("prism") == 13);
+    assert(parse_costume_color("nonsense") == -1);
+    assert(step_costume_color(0, -1, 14) == 13);
+    assert(step_costume_color(13, 1, 14) == 0);
+    assert(step_costume_color(5, 1, 14) == 6);
 
     assert(parse_costume_action("on") == 1);
     assert(parse_costume_action("Hero") == 1);
@@ -283,6 +343,48 @@ void test_hero_costumes_render()
         assert(face_get_costume() == 0);
     }
 
+    // Verify full 7-step cycle with Rainbow coat (coat 5).
+    int rc = 0, rs = 0;
+    for (int i = 0; i < 6; ++i) advance_costume_cycle(rc, rs, FACE_COATS);
+    assert(rc == 5 && rs == 1);
+    advance_costume_cycle(rc, rs, FACE_COATS);
+    assert(rc == 0 && rs == 0);
+
+    // Verify animated Rainbow coat shifts over time & renders all 14 custom costume colors cleanly.
+    face_init(21);
+    face_coat(5);
+    face_costume(1);
+    face_costume_color(0);
+    face_step(1 / 30.0F);
+    face_prepare();
+    face_rows(0, 20, casual_band);
+    for (int i = 0; i < 30; ++i) face_step(0.1F);
+    face_prepare();
+    face_rows(0, 20, hero_band);
+    assert(casual_band[10 * FACE_W + 180] != hero_band[10 * FACE_W + 180]);  // animated rainbow fur shifts!
+    assert(hero_band[10 * FACE_W + 179] == hero_band[10 * FACE_W + 180]);    // radially symmetric
+
+    uint16_t red_px = 0, purple_px = 0, rainbow_px0 = 0, rainbow_px1 = 0;
+    face_coat(0);
+    face_costume(1);
+    for (int col = 0; col < FACE_COSTUME_COLORS; ++col) {
+        face_costume_color(col);
+        assert(face_get_costume_color() == col);
+        face_step(1 / 30.0F);
+        face_prepare();
+        face_rows(130, 150, full_band);
+        if (col == 1) red_px = full_band[8 * FACE_W + 52];
+        if (col == 9) purple_px = full_band[8 * FACE_W + 52];
+        if (col == 13) rainbow_px0 = full_band[8 * FACE_W + 52];
+    }
+    assert(red_px != purple_px && red_px != rainbow_px0);
+    for (int i = 0; i < 20; ++i) face_step(0.1F);
+    face_prepare();
+    face_rows(130, 150, full_band);
+    rainbow_px1 = full_band[8 * FACE_W + 52];
+    assert(rainbow_px0 != rainbow_px1);  // rainbow hero suit animates too!
+    face_costume_color(0);
+
     // Verify long-uptime step wrap keeps rendering valid.
     face_init(7);
     face_costume(1);
@@ -294,6 +396,55 @@ void test_hero_costumes_render()
     face_costume(0);
 }
 
+void test_expanded_memory_and_custom_tools()
+{
+    // 1. Expanded MemoryStore (64 facts, 120 chars each) + bounded prompt formatting.
+    MemoryStore mem(64, 120);
+    assert(mem.capacity() == 64);
+    std::string msg;
+    for (int i = 0; i < 64; ++i) {
+        assert(mem.remember("Persistent fact number " + std::to_string(i) + " stored on FATFS", msg));
+    }
+    assert(mem.count() == 64);
+    const std::string prompt = mem.format_for_prompt(600);
+    assert(prompt.size() <= 600);
+    assert(prompt.find("number 63") != std::string::npos);  // newest facts prioritized!
+    MemoryStore mem2(64, 120);
+    mem2.deserialize(mem.serialize());
+    assert(mem2.count() == 64);
+
+    // 2. CustomToolStore create, update, step parsing, counter, roundtrip, cap & delete.
+    CustomToolStore tools;
+    assert(!tools.create_or_update("", "bad", "volume=50", msg));
+    assert(!tools.create_or_update("empty", "bad", "no_equals_here", msg));
+    assert(tools.create_or_update("Water Tracker", "Log water", "counter=+1; coat=rainbow; color=cyan", msg));
+    assert(tools.count() == 1);
+    auto steps = CustomToolStore::parse_steps("counter=+1; coat=rainbow; color=cyan");
+    assert(steps.size() == 3 && steps[0].first == "counter" && steps[0].second == "+1");
+
+    auto *wt = tools.find_mut("water");
+    assert(wt != nullptr);
+    wt->counter = 5;
+    assert(tools.format_for_prompt().find("Water Tracker") != std::string::npos);
+
+    CustomToolStore tools2;
+    tools2.deserialize(tools.serialize());
+    assert(tools2.count() == 1);
+    assert(tools2.find("Water Tracker")->counter == 5);
+    assert(tools2.create_or_update("Water Tracker", "Updated desc", "counter=+2; say=hydrate!", msg));
+    assert(tools2.count() == 1 && tools2.find("water")->counter == 5);  // counter preserved on update!
+
+    for (int i = 1; i < static_cast<int>(CustomToolStore::MAX_TOOLS); ++i) {
+        assert(tools2.create_or_update("Tool" + std::to_string(i), "d", "brightness=40", msg));
+    }
+    assert(tools2.count() == CustomToolStore::MAX_TOOLS);
+    assert(!tools2.create_or_update("Overflow", "d", "brightness=40", msg));
+    assert(tools2.remove("water", msg));
+    assert(tools2.count() == CustomToolStore::MAX_TOOLS - 1);
+    assert(tools2.remove("all", msg));
+    assert(tools2.count() == 0);
+}
+
 } // namespace
 
 int main()
@@ -301,6 +452,7 @@ int main()
     test_live_v2_barge_in_and_louder_fused_dsp();
     test_costume_helpers_and_hero_chime();
     test_hero_costumes_render();
+    test_expanded_memory_and_custom_tools();
     std::puts("All EchoEar v2 tests passed");
     return 0;
 }

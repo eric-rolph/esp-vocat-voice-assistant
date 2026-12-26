@@ -50,9 +50,11 @@ public:
     // Wakes the assistant if asleep, otherwise resets the idle auto-sleep timer.
     void on_screen_touch();
     // Rate-limited conversation awareness when somebody pets or pokes the face while awake.
-    void notice_touch(bool is_poke);
+    void notice_touch(bool is_poke, bool is_long_press = false);
     // Cycles hero costume / coat on bottom-edge swipe up and persists to NVS.
     void cycle_costume();
+    // Steps custom hero costume color across the full spectrum on side/horizontal swipe.
+    void step_costume_color(int delta);
 
     RealTimeAgent();
     ~RealTimeAgent();
@@ -88,10 +90,12 @@ private:
     void load_preferences();
     void save_coat_nvs(int coat);
     void save_costume_nvs(int costume);
+    void save_costume_color_nvs(int color);
     void save_timezone_nvs(const std::string &posix_tz, const std::string &label);
     void save_idle_sleep_nvs(uint32_t seconds);
     void save_pitch_nvs(int percent);
     void save_memories_nvs();
+    void save_custom_tools();
     void play_chime(const std::vector<uint8_t> &pcm);
     void sync_timer_face(uint64_t now_ms);
     std::string format_current_time() const;
@@ -186,8 +190,10 @@ private:
     device_tools::CountdownTimerQueue timers_;
     std::mutex timers_mutex_;
     std::vector<device_tools::CountdownTimerQueue::ExpiredTimer> pending_expired_timers_;
-    device_tools::MemoryStore memories_;
+    device_tools::MemoryStore memories_{64, 120};
     std::mutex memories_mutex_;
+    device_tools::CustomToolStore custom_tools_;
+    std::mutex custom_tools_mutex_;
     device_tools::Stopwatch stopwatch_;
     std::mutex stopwatch_mutex_;
     int mic_gain_retries_ = 0;

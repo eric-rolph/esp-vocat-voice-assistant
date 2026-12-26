@@ -93,7 +93,7 @@ bool Display::start(const Config &config)
         // Start gesture detection
         BROOKESIA_CHECK_FALSE_RETURN(start_gesture(config.gesture_thread_config), false, "Failed to start gesture");
         // The face reacts to touches outside top/bottom edges. Top-edge swipe down opens settings;
-        // bottom-edge swipe up cycles the hero costume.
+        // bottom-edge swipe up cycles the hero costume; horizontal/side swipes cycle custom costume colors.
         auto is_face_touched = [](const GestureInfo & info) {
             const uint8_t top_or_bottom = to_area_mask(GestureArea::TopEdge) | to_area_mask(GestureArea::BottomEdge);
             return ((info.start_area & top_or_bottom) == 0) &&
@@ -113,6 +113,15 @@ bool Display::start(const Config &config)
                 return;
             }
             if (is_face_touched(info)) {
+                const int dx = info.stop_x - info.start_x;
+                if ((info.direction == GestureDirection::Left || info.direction == GestureDirection::Right) &&
+                    std::abs(dx) >= 95) {
+                    esp_brookesia::agent::RealTimeAgent::get_instance().step_costume_color(
+                        info.direction == GestureDirection::Right ? 1 : -1
+                    );
+                    is_ui_state_action_triggered_ = true;
+                    return;
+                }
                 FacePlayer::get_instance().touch_move(info.stop_x, info.stop_y);
                 return;
             }
@@ -124,10 +133,19 @@ bool Display::start(const Config &config)
                 if (action == DisplayAction::Max) {
                     return;
                 }
-                if (FacePlayer::get_instance().is_visible() && action == DisplayAction::EdgeScrollUp) {
-                    esp_brookesia::agent::RealTimeAgent::get_instance().cycle_costume();
-                    is_ui_state_action_triggered_ = true;
-                    return;
+                if (FacePlayer::get_instance().is_visible()) {
+                    if (action == DisplayAction::EdgeScrollUp) {
+                        esp_brookesia::agent::RealTimeAgent::get_instance().cycle_costume();
+                        is_ui_state_action_triggered_ = true;
+                        return;
+                    }
+                    if (action == DisplayAction::EdgeScrollLeft || action == DisplayAction::EdgeScrollRight) {
+                        esp_brookesia::agent::RealTimeAgent::get_instance().step_costume_color(
+                            action == DisplayAction::EdgeScrollRight ? 1 : -1
+                        );
+                        is_ui_state_action_triggered_ = true;
+                        return;
+                    }
                 }
 
                 auto action_ret = ui_state_machine_->trigger_action(BROOKESIA_DESCRIBE_TO_STR(action));
@@ -146,12 +164,14 @@ bool Display::start(const Config &config)
 
             // BROOKESIA_LOGI("Gesture release: %1%", info);
 
+            const bool was_ui_action = is_ui_state_action_triggered_;
             is_ui_state_action_triggered_ = false;
             const bool touched_face = is_face_touched(info);
-            const bool is_tap = touched_face && info.flags_short_duration && (info.distance_px < 14.0F);
+            const bool is_tap = touched_face && !was_ui_action && info.flags_short_duration && (info.distance_px < 14.0F);
+            const bool is_long_press = touched_face && !was_ui_action && (info.duration_ms >= 400U) && (info.distance_px < 20.0F);
             FacePlayer::get_instance().touch_up(is_tap);
-            if (touched_face) {
-                esp_brookesia::agent::RealTimeAgent::get_instance().notice_touch(is_tap);
+            if (touched_face && !was_ui_action) {
+                esp_brookesia::agent::RealTimeAgent::get_instance().notice_touch(is_tap, is_long_press);
             }
         };
         ui_state_gesture_release_connection_ = connect_gesture_release_signal(release_slot);

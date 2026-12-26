@@ -163,6 +163,21 @@ bool FacePlayer::set_costume(int costume)
     return true;
 }
 
+bool FacePlayer::set_costume_color(int color)
+{
+    if (color < 0 || color >= FACE_COSTUME_COLORS) {
+        return false;
+    }
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        costume_color_ = color;
+        costume_color_dirty_ = true;
+        mind_.touch(now_ms());
+    }
+    costume_color_value_.store(color);
+    return true;
+}
+
 void FacePlayer::person_talks(bool talks)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -350,6 +365,7 @@ void FacePlayer::draw_task(void *arg)
         bool is_talking = false;
         int coat_to_apply = -1;
         int costume_to_apply = -1;
+        int costume_color_to_apply = -1;
         {
             const std::lock_guard<std::mutex> lock(self->mutex_);
             look = self->mind_.look(now);
@@ -364,6 +380,10 @@ void FacePlayer::draw_task(void *arg)
                 costume_to_apply = self->costume_;
                 self->costume_dirty_ = false;
             }
+            if (self->costume_color_dirty_) {
+                costume_color_to_apply = self->costume_color_;
+                self->costume_color_dirty_ = false;
+            }
             if (self->is_touched_ || std::fabs(self->lean_) < 0.15F) {
                 face_look(self->touch_x_ / 180.0F - 1.0F, self->touch_y_ / 180.0F - 1.0F, self->is_touched_);
             } else {
@@ -375,6 +395,9 @@ void FacePlayer::draw_task(void *arg)
         }
         if (costume_to_apply >= 0) {
             face_costume(costume_to_apply);
+        }
+        if (costume_color_to_apply >= 0) {
+            face_costume_color(costume_color_to_apply);
         }
         face_expression(look.expression);
         face_talk(look.talk, look.shape);
