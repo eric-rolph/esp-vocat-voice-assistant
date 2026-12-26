@@ -8,6 +8,7 @@
 #include "brookesia/lib_utils/task_scheduler.hpp"
 #include "cJSON.h"
 #include "esp_timer.h"
+#include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_memory_utils.h"
@@ -80,6 +81,58 @@ void run_on_internal_stack(const char *task_name, uint32_t stack_bytes, Fn &&fn)
     vSemaphoreDelete(ctx.done);
 }
 
+bool http_get_json_psram(const std::string &url, std::string &body_out, size_t max_bytes = 2048)
+{
+    struct Ctx {
+        const std::string *url;
+        std::string *out;
+        size_t max_bytes;
+        bool ok;
+        SemaphoreHandle_t done;
+    };
+    body_out.clear();
+    Ctx ctx{&url, &body_out, max_bytes, false, xSemaphoreCreateBinary()};
+    if (!ctx.done) return false;
+    auto worker = +[](void *arg) {
+        auto *c = static_cast<Ctx *>(arg);
+        esp_http_client_config_t cfg{};
+        cfg.url = c->url->c_str();
+        cfg.timeout_ms = 2800;
+        cfg.buffer_size = 512;
+        cfg.buffer_size_tx = 256;
+        cfg.max_redirection_count = 2;
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client) {
+            if (esp_http_client_open(client, 0) == ESP_OK) {
+                (void)esp_http_client_fetch_headers(client);
+                const int status = esp_http_client_get_status_code(client);
+                if (status >= 200 && status < 300) {
+                    char buf[256];
+                    while (c->out->size() < c->max_bytes) {
+                        const int want = static_cast<int>(std::min<size_t>(sizeof(buf), c->max_bytes - c->out->size()));
+                        const int n = esp_http_client_read(client, buf, want);
+                        if (n <= 0) break;
+                        c->out->append(buf, static_cast<size_t>(n));
+                    }
+                    c->ok = !c->out->empty();
+                }
+            }
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+        }
+        xSemaphoreGive(c->done);
+        vTaskDelete(nullptr);
+    };
+    if (xTaskCreateWithCaps(worker, "WeatherHTTP", 6144, &ctx, 4, nullptr,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        vSemaphoreDelete(ctx.done);
+        return false;
+    }
+    xSemaphoreTake(ctx.done, portMAX_DELAY);
+    vSemaphoreDelete(ctx.done);
+    return ctx.ok;
+}
+
 template <typename T>
 auto ws_event_is_fin(const T *d, int) -> decltype(d->fin, bool()) {
     return d->fin;
@@ -124,8 +177,10 @@ constexpr const char *FACE_INSTRUCTIONS =
     "studio/demo mode, status, time, or sleep, you MUST call that action tool FIRST before speaking—never say 'let me do that' or claim you did it without invoking the tool. "
     "For normal replies (and after tool results), call show_feeling once with the matching feeling and speak in the same response; never mention function names. "
     "Available capabilities: volume, brightness, fur (apricot/midnight/blossom/snow/mint/rainbow), hero costume (on/off/toggle/next + 14 spectrum colors), "
-    "pitch (100-140%), timers, stopwatch, sleep, sleep timeout, time/timezone, status, interruption mode (normal/sensitive/strict/off), "
-    "ambient glow (normal/breathing/nightlight), studio/demo mode, dice/coin rolls, 64 searchable memories, and 12 custom tools (custom_tool). "
+    "pitch (100-140%), timers, stopwatch, sleep, sleep timeout, time/date/timezone, live weather/temp/AQI/humidity (get_weather), "
+    "on-demand collar locket charm (hidden by default even asleep; show_locket flashes any short info like time/date/temp/AQI/battery up to 8 chars, ° OK), "
+    "status, interruption mode (normal/sensitive/strict/off), ambient glow (normal/breathing/nightlight), studio/demo mode, "
+    "dice/coin rolls, 64 searchable memories, and 12 custom tools (custom_tool). "
     "React playfully to [bracketed] touch/motion/timer notes without reading brackets aloud.";
 
 #if CONFIG_EXAMPLE_KITTEN_VOICE
@@ -246,10 +301,39 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "get_current_time",
-    "description": "Get local date/time.",
+    "description": "Get local date/time and optionally show time or date on the collar locket.",
     "parameters": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "show": { "type": "string", "enum": ["time", "date", "none"] }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "get_weather",
+    "description": "Fetch live temp, humidity, weather, or US AQI (Open-Meteo, no key) and show it on the collar locket.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["temp", "aqi", "humidity", "both"] },
+        "city": { "type": "string" }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "show_locket",
+    "description": "Briefly show short info on Mango's collar locket (max 8 chars, ° OK; e.g. DEC 26, 72°F, AQI 28, BAT 84%).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "text": { "type": "string" },
+        "icon": { "type": "string", "enum": ["auto", "sun", "moon", "cloud", "drop", "leaf", "wind", "cal", "temp", "bolt", "none"] },
+        "color": { "type": "string" },
+        "seconds": { "type": "number" }
+      },
+      "required": ["text"]
     }
   },
   {
@@ -349,11 +433,11 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "set_clock_mode",
-    "description": "Set collar clock visibility (bedside/always/off).",
+    "description": "Set collar clock mode (on_demand=hidden unless asked, bedside=show while asleep, always).",
     "parameters": {
       "type": "object",
       "properties": {
-        "mode": { "type": "string", "enum": ["bedside", "always", "off"] }
+        "mode": { "type": "string", "enum": ["on_demand", "bedside", "always"] }
       },
       "required": ["mode"]
     }
@@ -396,7 +480,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "custom_tool",
-    "description": "Saved macros (k=v; volume/brightness/coat/costume/color/pitch/timer=sec[:lbl]/stopwatch/sleep/counter/feeling/remember/chime/ambient/clock/barge_in/studio/roll/say).",
+    "description": "Saved macros (k=v; volume/brightness/coat/costume/color/pitch/timer=sec[:lbl]/stopwatch/sleep/counter/feeling/remember/chime/ambient/clock/locket=txt[:icon[:col[:sec]]]/weather/barge_in/studio/roll/say).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -2328,15 +2412,158 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
         ESP_LOGI(TAG, "Tool go_to_sleep: will sleep after reply finishes");
         out = "Going to sleep right after you say a brief goodnight.";
     } else if (strcmp(name, "get_current_time") == 0) {
+        const char *show_str = cjson_str_or_empty(args, "show");
         const std::string formatted = format_current_time();
         if (formatted != "unsynced") {
             sync_clock_face();
-            FacePlayer::get_instance().peek_clock(6.0F);
+            if (show_str && strcmp(show_str, "date") == 0) {
+                time_t now_s = 0;
+                struct tm lt{};
+                time(&now_s);
+                localtime_r(&now_s, &lt);
+                FacePlayer::get_instance().show_locket(
+                    device_tools::format_date_badge(lt.tm_mon, lt.tm_mday), 7, 0xFFD166u, 6.0F);
+            } else if (!show_str || strcmp(show_str, "none") != 0) {
+                FacePlayer::get_instance().peek_clock(6.0F);
+            }
         }
-        ESP_LOGI(TAG, "Tool get_current_time: %s", formatted.c_str());
+        ESP_LOGI(TAG, "Tool get_current_time (show=%s): %s",
+                 show_str && show_str[0] ? show_str : "time", formatted.c_str());
         out = formatted == "unsynced"
             ? "Clock has not synced with NTP yet."
             : ("Current time is " + formatted + ".");
+    } else if (strcmp(name, "show_locket") == 0) {
+        const char *txt = cjson_str_or_empty(args, "text");
+        const char *icon_str = cjson_str_or_empty(args, "icon");
+        const char *col_str = cjson_str_or_empty(args, "color");
+        const cJSON *sec_item = cJSON_GetObjectItemCaseSensitive(args, "seconds");
+        const float dur = cJSON_IsNumber(sec_item)
+            ? std::clamp(static_cast<float>(sec_item->valuedouble), 1.0F, 30.0F)
+            : 6.0F;
+        if (!txt || txt[0] == '\0') {
+            out = "Provide short text (up to 8 characters) to display on the collar locket.";
+        } else {
+            const int icon = device_tools::parse_locket_icon(icon_str ? icon_str : "");
+            const uint32_t col = device_tools::parse_locket_color(col_str ? col_str : "", 0xFFD166u);
+            FacePlayer::get_instance().show_locket(txt, icon, col, dur);
+            out = std::string("Showing \"") + txt + "\" on collar locket for " +
+                  std::to_string(static_cast<int>(dur + 0.5F)) + " s.";
+            ESP_LOGI(TAG, "Tool show_locket: '%s' icon=%d col=0x%06lx dur=%.1f",
+                     txt, icon, static_cast<unsigned long>(col), dur);
+        }
+    } else if (strcmp(name, "get_weather") == 0) {
+        const char *kind_str = cjson_str_or_empty(args, "kind");
+        const char *city_in = cjson_str_or_empty(args, "city");
+        const std::string kind = (kind_str && kind_str[0]) ? kind_str : "temp";
+        double lat = 39.7392, lon = -104.9903;
+        std::string city_label;
+        {
+            const std::lock_guard<std::mutex> lock(tz_mutex_);
+            device_tools::default_city_for_tz(tz_label_, lat, lon, city_label);
+        }
+        bool geo_ok = true;
+        if (city_in && city_in[0]) {
+            std::string geo_body;
+            const std::string geo_url =
+                "http://geocoding-api.open-meteo.com/v1/search?name=" +
+                device_tools::url_encode_simple(city_in) + "&count=1";
+            if (http_get_json_psram(geo_url, geo_body)) {
+                cJSON *gj = cJSON_Parse(geo_body.c_str());
+                const cJSON *res = gj ? cJSON_GetObjectItemCaseSensitive(gj, "results") : nullptr;
+                const cJSON *first = (res && cJSON_IsArray(res) && cJSON_GetArraySize(res) > 0)
+                    ? cJSON_GetArrayItem(res, 0) : nullptr;
+                const cJSON *jlat = first ? cJSON_GetObjectItemCaseSensitive(first, "latitude") : nullptr;
+                const cJSON *jlon = first ? cJSON_GetObjectItemCaseSensitive(first, "longitude") : nullptr;
+                const cJSON *jname = first ? cJSON_GetObjectItemCaseSensitive(first, "name") : nullptr;
+                if (cJSON_IsNumber(jlat) && cJSON_IsNumber(jlon)) {
+                    lat = jlat->valuedouble;
+                    lon = jlon->valuedouble;
+                    city_label = (jname && cJSON_IsString(jname) && jname->valuestring)
+                        ? jname->valuestring : city_in;
+                } else {
+                    geo_ok = false;
+                }
+                if (gj) cJSON_Delete(gj);
+            } else {
+                geo_ok = false;
+            }
+        }
+        if (!geo_ok) {
+            out = std::string("Could not look up location \"") + (city_in ? city_in : "") + "\".";
+        } else {
+            char coord[64];
+            snprintf(coord, sizeof(coord), "latitude=%.4f&longitude=%.4f", lat, lon);
+            std::string parts;
+            bool any_ok = false;
+            int badge_icon = 8;
+            uint32_t badge_col = 0xFFD166u;
+            std::string badge_txt;
+
+            if (kind == "temp" || kind == "humidity" || kind == "both" || kind == "weather") {
+                std::string wbody;
+                const std::string wurl = std::string("http://api.open-meteo.com/v1/forecast?") + coord +
+                    "&current=temperature_2m,relative_humidity_2m,weather_code,is_day&temperature_unit=fahrenheit";
+                if (http_get_json_psram(wurl, wbody)) {
+                    cJSON *wj = cJSON_Parse(wbody.c_str());
+                    const cJSON *cur = wj ? cJSON_GetObjectItemCaseSensitive(wj, "current") : nullptr;
+                    const cJSON *jt = cur ? cJSON_GetObjectItemCaseSensitive(cur, "temperature_2m") : nullptr;
+                    const cJSON *jh = cur ? cJSON_GetObjectItemCaseSensitive(cur, "relative_humidity_2m") : nullptr;
+                    const cJSON *jc = cur ? cJSON_GetObjectItemCaseSensitive(cur, "weather_code") : nullptr;
+                    const cJSON *jd = cur ? cJSON_GetObjectItemCaseSensitive(cur, "is_day") : nullptr;
+                    if (cJSON_IsNumber(jt)) {
+                        any_ok = true;
+                        const int tf = static_cast<int>(std::lround(jt->valuedouble));
+                        const int hum = cJSON_IsNumber(jh) ? static_cast<int>(std::lround(jh->valuedouble)) : -1;
+                        const int wcode = cJSON_IsNumber(jc) ? jc->valueint : 0;
+                        const bool is_day = !cJSON_IsNumber(jd) || jd->valueint != 0;
+                        parts = city_label + ": " + std::to_string(tf) + "°F, " + device_tools::wmo_weather_desc(wcode);
+                        if (hum >= 0) parts += ", " + std::to_string(hum) + "% humidity";
+                        if (kind == "humidity" && hum >= 0) {
+                            badge_txt = std::to_string(hum) + "% HUM";
+                            badge_icon = 4;
+                            badge_col = 0x38D9FFu;
+                        } else {
+                            badge_txt = device_tools::format_temp_badge(tf);
+                            badge_icon = device_tools::wmo_weather_icon(wcode, is_day);
+                            badge_col = tf >= 82 ? 0xFB923Cu : (tf <= 40 ? 0x60A5FAu : 0xFFD166u);
+                        }
+                    }
+                    if (wj) cJSON_Delete(wj);
+                }
+            }
+            if (kind == "aqi" || kind == "both") {
+                std::string abody;
+                const std::string aurl = std::string("http://air-quality-api.open-meteo.com/v1/air-quality?") +
+                    coord + "&current=us_aqi";
+                if (http_get_json_psram(aurl, abody)) {
+                    cJSON *aj = cJSON_Parse(abody.c_str());
+                    const cJSON *cur = aj ? cJSON_GetObjectItemCaseSensitive(aj, "current") : nullptr;
+                    const cJSON *ja = cur ? cJSON_GetObjectItemCaseSensitive(cur, "us_aqi") : nullptr;
+                    if (cJSON_IsNumber(ja)) {
+                        any_ok = true;
+                        const int aqi = static_cast<int>(std::lround(ja->valuedouble));
+                        if (!parts.empty()) parts += "; ";
+                        else parts = city_label + ": ";
+                        parts += "US AQI " + std::to_string(aqi) + " (" + device_tools::aqi_label(aqi) + ")";
+                        if (kind == "aqi" || badge_txt.empty()) {
+                            badge_txt = device_tools::format_aqi_badge(aqi);
+                            badge_icon = aqi <= 100 ? 5 : 6;
+                            badge_col = device_tools::aqi_accent_color(aqi);
+                        }
+                    }
+                    if (aj) cJSON_Delete(aj);
+                }
+            }
+            if (any_ok) {
+                if (!badge_txt.empty()) {
+                    FacePlayer::get_instance().show_locket(badge_txt, badge_icon, badge_col, 6.5F);
+                }
+                out = parts + ".";
+            } else {
+                out = "Could not reach Open-Meteo right now.";
+            }
+        }
+        ESP_LOGI(TAG, "Tool get_weather (%s, %s): %s", kind.c_str(), city_label.c_str(), out.c_str());
     } else if (strcmp(name, "set_timezone") == 0) {
         const char *tz_in = cjson_str_or_empty(args, "timezone");
         std::string posix_tz;
@@ -2462,7 +2689,7 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
         const char *mode_str = cjson_str_or_empty(args, "mode");
         const int mode = device_tools::parse_clock_mode(mode_str ? mode_str : "");
         if (mode < 0) {
-            out = "Unknown clock mode. Valid options are bedside, always, or off.";
+            out = "Unknown clock mode. Valid options are on_demand, bedside, or always.";
         } else {
             FacePlayer::get_instance().set_clock_mode(mode);
             save_clock_mode_nvs(mode);
@@ -2784,6 +3011,26 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                             if (cm == 1) sync_clock_face();
                             summary += std::string("clock=") + device_tools::clock_mode_name(cm);
                         }
+                    } else if (k == "locket" && !v.empty()) {
+                        std::string ltxt = v, lico, lcol;
+                        float lsec = 6.0F;
+                        const size_t c1 = v.find(':');
+                        if (c1 != std::string::npos) {
+                            ltxt = v.substr(0, c1);
+                            const size_t c2 = v.find(':', c1 + 1);
+                            lico = (c2 == std::string::npos) ? v.substr(c1 + 1) : v.substr(c1 + 1, c2 - c1 - 1);
+                            if (c2 != std::string::npos) {
+                                const size_t c3 = v.find(':', c2 + 1);
+                                lcol = (c3 == std::string::npos) ? v.substr(c2 + 1) : v.substr(c2 + 1, c3 - c2 - 1);
+                                if (c3 != std::string::npos) {
+                                    lsec = std::clamp(static_cast<float>(atof(v.substr(c3 + 1).c_str())), 1.0F, 30.0F);
+                                }
+                            }
+                        }
+                        FacePlayer::get_instance().show_locket(
+                            ltxt, device_tools::parse_locket_icon(lico),
+                            device_tools::parse_locket_color(lcol, 0xFFD166u), lsec);
+                        summary += "locket=" + ltxt;
                     } else if (k == "barge_in") {
                         const int bm = device_tools::parse_barge_in_mode(v);
                         if (bm >= 0) {

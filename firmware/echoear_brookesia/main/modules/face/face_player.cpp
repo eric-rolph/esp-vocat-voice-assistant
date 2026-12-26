@@ -335,17 +335,24 @@ bool FacePlayer::set_clock_mode(int mode)
     return true;
 }
 
-void FacePlayer::show_badge(std::string_view text, uint32_t accent_rgb, float duration_sec)
+void FacePlayer::show_locket(std::string_view text, int icon, uint32_t accent_rgb, float duration_sec)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
-    const size_t n = std::min<size_t>(text.size(), 8);
+    // Allow up to 12 bytes so multi-byte UTF-8 degree signs (° = 2 bytes) pass intact to face_badge_icon().
+    const size_t n = std::min<size_t>(text.size(), 12);
     for (size_t i = 0; i < n; ++i) {
         badge_text_[i] = text[i];
     }
     badge_text_[n] = '\0';
+    badge_icon_ = std::clamp(icon, 0, 10);
     badge_rgb_ = accent_rgb;
     badge_duration_ = std::max(duration_sec, 0.2F);
     badge_dirty_ = true;
+}
+
+void FacePlayer::show_badge(std::string_view text, uint32_t accent_rgb, float duration_sec)
+{
+    show_locket(text, 0, accent_rgb, duration_sec);
 }
 
 void FacePlayer::set_clock(int hour24, int minute, bool show)
@@ -473,7 +480,8 @@ void FacePlayer::draw_task(void *arg)
         float toast_dur = 0.95F;
         bool toast_rb = false;
         bool badge_to_apply = false;
-        char badge_buf[10]{};
+        char badge_buf[16]{};
+        int badge_icon = 0;
         uint32_t badge_rgb = 0;
         float badge_dur = 3.2F;
         bool peek_to_apply = false;
@@ -511,6 +519,7 @@ void FacePlayer::draw_task(void *arg)
                 for (size_t i = 0; i < sizeof(badge_buf); ++i) {
                     badge_buf[i] = self->badge_text_[i];
                 }
+                badge_icon = self->badge_icon_;
                 badge_rgb = self->badge_rgb_;
                 badge_dur = self->badge_duration_;
                 self->badge_dirty_ = false;
@@ -544,7 +553,7 @@ void FacePlayer::draw_task(void *arg)
             face_toast(toast_rgb, toast_prog, toast_dur, toast_rb ? 1 : 0);
         }
         if (badge_to_apply) {
-            face_badge(badge_buf, badge_rgb, badge_dur);
+            face_badge_icon(badge_buf, badge_icon, badge_rgb, badge_dur);
         }
         if (peek_to_apply) {
             face_clock_peek(peek_dur);
