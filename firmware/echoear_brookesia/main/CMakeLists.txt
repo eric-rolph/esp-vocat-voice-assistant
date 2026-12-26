@@ -14,7 +14,7 @@ idf_component_register(
     INCLUDE_DIRS "."
     EMBED_TXTFILES ${EMBEDDED_FILES}
     REQUIRES esp_websocket_client mbedtls
-    PRIV_REQUIRES espressif__esp_board_manager espressif__esp-sr nvs_flash esp_wifi fatfs
+    PRIV_REQUIRES espressif__esp_board_manager espressif__esp-sr nvs_flash esp_wifi fatfs esp_http_client
 )
 
 # modules/echo_canceller.cpp chooses the full duplex echo canceller, disables AGC pumping, and tightens AFE VAD.

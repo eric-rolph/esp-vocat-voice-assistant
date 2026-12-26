@@ -465,9 +465,9 @@ inline int parse_ambient_mode(std::string_view input)
 inline const char *clock_mode_name(int mode)
 {
     switch (mode) {
-    case 0: return "bedside";
+    case 0: return "on_demand";
     case 1: return "always";
-    case 2: return "off";
+    case 2: return "bedside";
     default: return "unknown";
     }
 }
@@ -480,9 +480,11 @@ inline int parse_clock_mode(std::string_view input)
     while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) {
         input.remove_suffix(1);
     }
-    if (detail::iequals(input, "bedside") || detail::iequals(input, "sleep") ||
-        detail::iequals(input, "auto") || detail::iequals(input, "default") ||
-        detail::iequals(input, "night")) {
+    if (detail::iequals(input, "on_demand") || detail::iequals(input, "on-demand") ||
+        detail::iequals(input, "demand") || detail::iequals(input, "ask") ||
+        detail::iequals(input, "off") || detail::iequals(input, "hide") ||
+        detail::iequals(input, "hidden") || detail::iequals(input, "none") ||
+        detail::iequals(input, "never") || detail::iequals(input, "default")) {
         return 0;
     }
     if (detail::iequals(input, "always") || detail::iequals(input, "on") ||
@@ -490,12 +492,189 @@ inline int parse_clock_mode(std::string_view input)
         detail::iequals(input, "visible") || detail::iequals(input, "keep")) {
         return 1;
     }
-    if (detail::iequals(input, "off") || detail::iequals(input, "hide") ||
-        detail::iequals(input, "hidden") || detail::iequals(input, "none") ||
-        detail::iequals(input, "never")) {
+    if (detail::iequals(input, "bedside") || detail::iequals(input, "sleep") ||
+        detail::iequals(input, "auto") || detail::iequals(input, "night")) {
         return 2;
     }
     return -1;
+}
+
+inline int parse_locket_icon(std::string_view input)
+{
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) {
+        input.remove_prefix(1);
+    }
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) {
+        input.remove_suffix(1);
+    }
+    if (input.empty() || detail::iequals(input, "auto") || detail::iequals(input, "coat")) return 0;
+    if (detail::iequals(input, "sun") || detail::iequals(input, "sunny") || detail::iequals(input, "clear")) return 1;
+    if (detail::iequals(input, "moon") || detail::iequals(input, "night")) return 2;
+    if (detail::iequals(input, "cloud") || detail::iequals(input, "cloudy") || detail::iequals(input, "fog")) return 3;
+    if (detail::iequals(input, "drop") || detail::iequals(input, "rain") || detail::iequals(input, "humidity") || detail::iequals(input, "water")) return 4;
+    if (detail::iequals(input, "leaf") || detail::iequals(input, "aqi") || detail::iequals(input, "air")) return 5;
+    if (detail::iequals(input, "wind") || detail::iequals(input, "breeze") || detail::iequals(input, "smoke")) return 6;
+    if (detail::iequals(input, "cal") || detail::iequals(input, "calendar") || detail::iequals(input, "date") || detail::iequals(input, "day")) return 7;
+    if (detail::iequals(input, "temp") || detail::iequals(input, "temperature") || detail::iequals(input, "therm") || detail::iequals(input, "weather")) return 8;
+    if (detail::iequals(input, "bolt") || detail::iequals(input, "storm") || detail::iequals(input, "battery") || detail::iequals(input, "power")) return 9;
+    if (detail::iequals(input, "none") || detail::iequals(input, "blank")) return 10;
+    return 0;
+}
+
+inline uint32_t parse_locket_color(std::string_view input, uint32_t fallback = 0xFFD166u)
+{
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) {
+        input.remove_prefix(1);
+    }
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) {
+        input.remove_suffix(1);
+    }
+    if (input.empty()) return fallback;
+    if (input.front() == '#') input.remove_prefix(1);
+    if (input.size() == 6) {
+        uint32_t hex = 0;
+        bool ok = true;
+        for (char c : input) {
+            hex <<= 4;
+            if (c >= '0' && c <= '9') hex |= static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') hex |= static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') hex |= static_cast<uint32_t>(c - 'A' + 10);
+            else { ok = false; break; }
+        }
+        if (ok) return hex;
+    }
+    if (detail::iequals(input, "good") || detail::iequals(input, "green") || detail::iequals(input, "mint")) return 0x34D399u;
+    if (detail::iequals(input, "warn") || detail::iequals(input, "amber") || detail::iequals(input, "orange")) return 0xFB923Cu;
+    if (detail::iequals(input, "bad") || detail::iequals(input, "red") || detail::iequals(input, "hot")) return 0xFF5A5Fu;
+    if (detail::iequals(input, "cool") || detail::iequals(input, "blue") || detail::iequals(input, "cold")) return 0x60A5FAu;
+    if (detail::iequals(input, "cyan") || detail::iequals(input, "aqua") || detail::iequals(input, "ice")) return 0x38D9FFu;
+    if (detail::iequals(input, "purple") || detail::iequals(input, "violet")) return 0xC084FCu;
+    if (detail::iequals(input, "pink") || detail::iequals(input, "rose")) return 0xFF7EB6u;
+    if (detail::iequals(input, "gold") || detail::iequals(input, "yellow")) return 0xFFD166u;
+    if (detail::iequals(input, "white")) return 0xF8FAFCu;
+    return fallback;
+}
+
+inline uint32_t aqi_accent_color(int us_aqi)
+{
+    if (us_aqi <= 50) return 0x34D399u;   // Good (emerald)
+    if (us_aqi <= 100) return 0xFDE047u;  // Moderate (yellow)
+    if (us_aqi <= 150) return 0xFB923Cu;  // Sensitive (orange)
+    if (us_aqi <= 200) return 0xFF5A5Fu;  // Unhealthy (red)
+    return 0xC084FCu;                     // Very Unhealthy / Hazardous (purple)
+}
+
+inline const char *aqi_label(int us_aqi)
+{
+    if (us_aqi <= 50) return "Good";
+    if (us_aqi <= 100) return "Moderate";
+    if (us_aqi <= 150) return "Unhealthy for sensitive groups";
+    if (us_aqi <= 200) return "Unhealthy";
+    if (us_aqi <= 300) return "Very unhealthy";
+    return "Hazardous";
+}
+
+inline const char *wmo_weather_desc(int code)
+{
+    if (code == 0) return "clear";
+    if (code <= 2) return "partly cloudy";
+    if (code == 3) return "cloudy";
+    if (code == 45 || code == 48) return "foggy";
+    if (code >= 51 && code <= 57) return "drizzling";
+    if ((code >= 61 && code <= 67) || (code >= 80 && code <= 82)) return "rainy";
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) return "snowy";
+    if (code >= 95) return "stormy";
+    return "mild";
+}
+
+inline int wmo_weather_icon(int code, bool is_day = true)
+{
+    if (code == 0) return is_day ? 1 : 2;
+    if (code <= 3 || code == 45 || code == 48) return 3;
+    if (code >= 51 && code <= 67) return 4;
+    if (code >= 71 && code <= 77) return 3;
+    if (code >= 80 && code <= 82) return 4;
+    if (code >= 85 && code <= 86) return 3;
+    if (code >= 95) return 9;
+    return 8;
+}
+
+inline std::string format_temp_badge(int temp_f)
+{
+    return std::to_string(temp_f) + "\xC2\xB0" "F";
+}
+
+inline std::string format_aqi_badge(int us_aqi)
+{
+    if (us_aqi < 0) us_aqi = 0;
+    if (us_aqi > 999) us_aqi = 999;
+    return "AQI " + std::to_string(us_aqi);
+}
+
+inline std::string format_date_badge(int mon0_11, int mday)
+{
+    static constexpr const char *MONTHS[12] = {
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+        "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"
+    };
+    if (mon0_11 < 0) mon0_11 = 0;
+    if (mon0_11 > 11) mon0_11 = 11;
+    if (mday < 1) mday = 1;
+    if (mday > 31) mday = 31;
+    return std::string(MONTHS[mon0_11]) + " " + std::to_string(mday);
+}
+
+inline void default_city_for_tz(std::string_view tz_label, double &lat, double &lon, std::string &city)
+{
+    if (detail::icontains(tz_label, "Los_Angeles") || detail::icontains(tz_label, "Pacific")) {
+        lat = 34.0522; lon = -118.2437; city = "Los Angeles";
+    } else if (detail::icontains(tz_label, "Phoenix") || detail::icontains(tz_label, "Arizona")) {
+        lat = 33.4484; lon = -112.0740; city = "Phoenix";
+    } else if (detail::icontains(tz_label, "Chicago") || detail::icontains(tz_label, "Central")) {
+        lat = 41.8781; lon = -87.6298; city = "Chicago";
+    } else if (detail::icontains(tz_label, "New_York") || detail::icontains(tz_label, "Eastern")) {
+        lat = 40.7128; lon = -74.0060; city = "New York";
+    } else if (detail::icontains(tz_label, "Anchorage") || detail::icontains(tz_label, "Alaska")) {
+        lat = 61.2181; lon = -149.9003; city = "Anchorage";
+    } else if (detail::icontains(tz_label, "Honolulu") || detail::icontains(tz_label, "Hawaii")) {
+        lat = 21.3069; lon = -157.8583; city = "Honolulu";
+    } else if (detail::icontains(tz_label, "London")) {
+        lat = 51.5072; lon = -0.1276; city = "London";
+    } else if (detail::icontains(tz_label, "Paris")) {
+        lat = 48.8566; lon = 2.3522; city = "Paris";
+    } else if (detail::icontains(tz_label, "Berlin")) {
+        lat = 52.5200; lon = 13.4050; city = "Berlin";
+    } else if (detail::icontains(tz_label, "Tokyo")) {
+        lat = 35.6762; lon = 139.6503; city = "Tokyo";
+    } else if (detail::icontains(tz_label, "Sydney")) {
+        lat = -33.8688; lon = 151.2093; city = "Sydney";
+    } else if (detail::icontains(tz_label, "Shanghai")) {
+        lat = 31.2304; lon = 121.4737; city = "Shanghai";
+    } else if (detail::icontains(tz_label, "Kolkata")) {
+        lat = 22.5726; lon = 88.3639; city = "Kolkata";
+    } else {
+        lat = 39.7392; lon = -104.9903; city = "Denver";
+    }
+}
+
+inline std::string url_encode_simple(std::string_view input)
+{
+    static constexpr char HEX[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(input.size() * 2);
+    for (unsigned char c : input) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out += "%20";
+        } else {
+            out.push_back('%');
+            out.push_back(HEX[(c >> 4) & 0x0F]);
+            out.push_back(HEX[c & 0x0F]);
+        }
+    }
+    return out;
 }
 
 inline bool parse_level_or_delta(std::string_view val, int current, int min_val, int max_val, int &out)

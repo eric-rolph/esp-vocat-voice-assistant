@@ -677,6 +677,7 @@ void test_aaa_studio_visuals_and_helpers()
     static uint16_t sweep[FACE_W * 20];
     face_init(55);
     face_expression(FACE_ASLEEP);
+    face_clock_mode(2);  // opt-in bedside mode shows sleep clock
     face_clock(22, 45, 0);
     for (int i = 0; i < 30; ++i) face_step(1 / 30.0F);
     face_prepare();
@@ -828,13 +829,29 @@ void test_dnd_dice_and_artistic_timepiece()
     }
     assert(diff_px > 500);
 
-    // 6. Clock visibility modes: bedside (default hidden awake, visible asleep/peek), always, off.
-    assert(parse_clock_mode("bedside") == 0 && std::string(clock_mode_name(0)) == "bedside");
-    assert(parse_clock_mode("SLEEP") == 0 && parse_clock_mode("auto") == 0);
+    // 6. Clock visibility modes: on_demand (default hidden awake & asleep; peek still shows), always, bedside.
+    assert(parse_clock_mode("on_demand") == 0 && std::string(clock_mode_name(0)) == "on_demand");
+    assert(parse_clock_mode("off") == 0 && parse_clock_mode("hide") == 0 && parse_clock_mode("ask") == 0);
     assert(parse_clock_mode("always") == 1 && std::string(clock_mode_name(1)) == "always");
     assert(parse_clock_mode("show") == 1 && parse_clock_mode("on") == 1);
-    assert(parse_clock_mode("off") == 2 && std::string(clock_mode_name(2)) == "off");
-    assert(parse_clock_mode("hide") == 2 && parse_clock_mode("invalid") == -1);
+    assert(parse_clock_mode("bedside") == 2 && std::string(clock_mode_name(2)) == "bedside");
+    assert(parse_clock_mode("sleep") == 2 && parse_clock_mode("auto") == 2 && parse_clock_mode("invalid") == -1);
+
+    // On-demand locket helpers (icons, colors, AQI, WMO weather, badges, TZ default cities).
+    assert(parse_locket_icon("sun") == 1 && parse_locket_icon("moon") == 2 && parse_locket_icon("cloud") == 3);
+    assert(parse_locket_icon("drop") == 4 && parse_locket_icon("aqi") == 5 && parse_locket_icon("wind") == 6);
+    assert(parse_locket_icon("date") == 7 && parse_locket_icon("temp") == 8 && parse_locket_icon("battery") == 9);
+    assert(parse_locket_icon("none") == 10 && parse_locket_icon("coat") == 0);
+    assert(parse_locket_color("#12AB34") == 0x12AB34u && parse_locket_color("green") == 0x34D399u);
+    assert(aqi_accent_color(28) == 0x34D399u && aqi_accent_color(120) == 0xFB923Cu && aqi_accent_color(180) == 0xFF5A5Fu);
+    assert(wmo_weather_icon(0, true) == 1 && wmo_weather_icon(0, false) == 2 && wmo_weather_icon(63, true) == 4 && wmo_weather_icon(95, true) == 9);
+    assert(format_temp_badge(72) == "72\xC2\xB0" "F" && format_aqi_badge(28) == "AQI 28" && format_date_badge(11, 26) == "DEC 26");
+    assert(url_encode_simple("New York") == "New%20York");
+    {
+        double lat = 0, lon = 0; std::string city;
+        default_city_for_tz("America/Denver (Mountain)", lat, lon, city);
+        assert(city == "Denver");
+    }
 
     static uint16_t clean_fb[FACE_W * 80];
     static uint16_t mode_fb[FACE_W * 80];
@@ -855,19 +872,37 @@ void test_dnd_dice_and_artistic_timepiece()
     face_rows(260, 340, mode_fb);
     assert(mode_fb[40 * FACE_W + 180] != clean_fb[40 * FACE_W + 180]);
 
-    // Off mode hides collar clock even when asleep!
+    // On-demand (0) hides collar clock even when asleep; bedside (2) shows it when asleep!
     face_init(304);
     face_expression(FACE_ASLEEP);
     face_clock(22, 45, 1);
-    face_clock_mode(2);
+    face_clock_mode(0);
     for (int i = 0; i < 10; ++i) face_step(1 / 30.0F);
     face_prepare();
     face_rows(260, 340, clean_fb);
-    face_clock_mode(0);
+    face_clock_mode(2);
     for (int i = 0; i < 10; ++i) face_step(1 / 30.0F);
     face_prepare();
     face_rows(260, 340, mode_fb);
     assert(mode_fb[40 * FACE_W + 180] != clean_fb[40 * FACE_W + 180]);
+
+    // On-demand peek shows the time even in on_demand mode, and UTF-8 ° renders cleanly on locket!
+    face_init(305);
+    face_expression(FACE_ASLEEP);
+    face_clock(22, 45, 1);
+    face_clock_mode(0);
+    face_clock_peek(4.0F);
+    for (int i = 0; i < 10; ++i) face_step(1 / 30.0F);
+    face_prepare();
+    face_rows(260, 340, mode_fb);
+    assert(mode_fb[40 * FACE_W + 180] != clean_fb[40 * FACE_W + 180]);
+
+    for (int ico = 0; ico <= 10; ++ico) {
+        face_badge_icon("72\xC2\xB0" "F", ico, aqi_accent_color(ico * 25), 3.0F);
+        face_step(0.15F);
+        face_prepare();
+        face_rows(260, 340, mode_fb);
+    }
 
     // 7. Multi-die turbo 3D rendering (1, 2, 4, 8, 12, 20 simultaneous dice) under ASan+UBSan.
     const int counts[] = { 1, 2, 4, 8, 12, 20 };

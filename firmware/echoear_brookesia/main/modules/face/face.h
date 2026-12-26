@@ -55,8 +55,9 @@ void face_ambient(int mode);  // 0=normal, 1=breathing, 2=nightlight
 int face_get_ambient(void);
 #define FACE_MAX_DICE 20
 void face_badge(const char *text, uint32_t accent_rgb, float duration_sec);
+void face_badge_icon(const char *text, int icon, uint32_t accent_rgb, float duration_sec);  // icon: 0=coat, 1=sun, 2=moon, 3=cloud, 4=drop, 5=leaf, 6=wind, 7=cal, 8=temp, 9=bolt, 10=none
 void face_clock(int hour24, int minute, int show);
-void face_clock_mode(int mode);  // 0=bedside (default), 1=always, 2=off
+void face_clock_mode(int mode);  // 0=on_demand (default), 1=always, 2=bedside
 int face_get_clock_mode(void);
 void face_timer_detail(float progress, uint32_t remaining_sec, int urgent);
 void face_clock_peek(float duration_sec);

@@ -72,6 +72,7 @@ public:
     bool set_clock_mode(int mode);
     int clock_mode() const { return clock_mode_.load(); }
     void show_badge(std::string_view text, uint32_t accent_rgb, float duration_sec = 3.2F);
+    void show_locket(std::string_view text, int icon, uint32_t accent_rgb, float duration_sec = 6.0F);
     void set_clock(int hour24, int minute, bool show);
     void peek_clock(float duration_sec = 6.5F);
     void roll_dice_3d(int sides, int result, int secondary, int count, int flags, uint32_t seed);
@@ -117,7 +118,8 @@ private:
     float toast_duration_ = 0.95F;
     bool toast_rainbow_ = false;
     bool badge_dirty_ = false;
-    char badge_text_[10]{};
+    char badge_text_[16]{};
+    int badge_icon_ = 0;
     uint32_t badge_rgb_ = 0xFFD166;
     float badge_duration_ = 3.2F;
     bool clock_peek_dirty_ = false;

@@ -405,10 +405,11 @@ static struct {
     int prev_coat;
     float coat_blend;
     char badge[10];
+    uint8_t badge_icon;
     uint32_t badge_rgb;
     float badge_t, badge_dur;
     int clock_h, clock_m;
-    uint8_t clock_show, clock_mode;  // 0=bedside (default), 1=always, 2=off
+    uint8_t clock_show, clock_mode;  // 0=on_demand (default), 1=always, 2=bedside
     float clock_peek_t, clock_peek_dur;
     float collar_vis;
     float firefly_in, firefly_t, firefly_life;
@@ -547,25 +548,43 @@ int face_get_ambient(void)
 {
     return (int)S.ambient;
 }
-void face_badge(const char *text, uint32_t accent_rgb, float duration_sec)
+void face_badge_icon(const char *text, int icon, uint32_t accent_rgb, float duration_sec)
 {
     if (!text) {
         S.badge_t = 0.0f;
         S.badge[0] = '\0';
+        S.badge_icon = 0;
         return;
     }
     int n = 0;
-    while (text[n] && n < 8) {
-        char ch = text[n];
+    for (int i = 0; text[i] && n < 8; i++) {
+        unsigned char u = (unsigned char)text[i];
+        // Map UTF-8 degree sign (0xC2 0xB0) or Latin-1 0xB0 to superscript ring glyph '^'.
+        if (u == 0xC2u && (unsigned char)text[i + 1] == 0xB0u) {
+            S.badge[n++] = '^';
+            i++;
+            continue;
+        }
+        if (u == 0xB0u) {
+            S.badge[n++] = '^';
+            continue;
+        }
+        char ch = (char)u;
         if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
         const int ok = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
-                       ch == ':' || ch == '-' || ch == '+' || ch == '%' || ch == '!' || ch == ' ';
+                       ch == ':' || ch == '-' || ch == '+' || ch == '%' || ch == '!' ||
+                       ch == '^' || ch == ' ';
         S.badge[n++] = ok ? ch : ' ';
     }
     S.badge[n] = '\0';
+    S.badge_icon = (icon >= 0 && icon <= 10) ? (uint8_t)icon : 0u;
     S.badge_rgb = accent_rgb;
     S.badge_dur = max_(duration_sec, 0.2f);
     S.badge_t = n > 0 ? S.badge_dur : 0.0f;
+}
+void face_badge(const char *text, uint32_t accent_rgb, float duration_sec)
+{
+    face_badge_icon(text, 0, accent_rgb, duration_sec);
 }
 void face_clock(int hour24, int minute, int show)
 {
@@ -839,9 +858,9 @@ void face_step(float dt)
     if (S.coat_blend < 1.0f) {
         S.coat_blend = min_(1.0f, S.coat_blend + dt * (1.0f / 0.45f));
     }
-    // Smooth collar & hanging locket slide-in / slide-out visibility (default hidden when awake!).
+    // Smooth collar & hanging locket slide-in / slide-out visibility (default strictly on-demand!).
     const int clock_wanted = S.clock_show &&
-        (S.clock_peek_t > 0.001f || S.clock_mode == 1 || (S.clock_mode == 0 && S.expr == FACE_ASLEEP));
+        (S.clock_peek_t > 0.001f || S.clock_mode == 1 || (S.clock_mode == 2 && S.expr == FACE_ASLEEP));
     const int collar_wanted = (S.timer_prog > 0.001f && S.timer_rem_sec > 0U) ||
                               (S.badge_t > 0.001f && S.badge[0]) ||
                               clock_wanted;
@@ -1894,6 +1913,9 @@ static float FACE_NOINLINE sdf_char_dist(char ch, float x, float y)
         d = min_(d, sd_ellipse_stroke(x + 0.14f, y + 0.21f, 0.09f, 0.10f));
         d = min_(d, sd_ellipse_stroke(x - 0.14f, y - 0.21f, 0.09f, 0.10f));
         break;
+    case '^':  // Crisp superscript degree ring (°) for temperatures
+        d = sd_ellipse_stroke(x, y + 0.26f, 0.115f, 0.125f);
+        break;
     case 'A':
         d = min_(sd_seg(x, y, -0.24f, 0.37f, 0.0f, -0.37f),
                  min_(sd_seg(x, y, 0.0f, -0.37f, 0.24f, 0.37f),
@@ -2120,6 +2142,65 @@ static float FACE_NOINLINE tod_icon_alpha(int hour24, float ux, float uy)
     return coat_motif_alpha(1, ux, uy, 0.0f);  // Night: crescent moon + star
 }
 
+// Crisp engraved charm icon inside [-1, +1]^2 for on-demand locket info (weather/AQI/date/battery/etc.).
+static float FACE_NOINLINE locket_icon_alpha(int icon, float ux, float uy)
+{
+    if (icon == 1) return coat_motif_alpha(0, ux, uy, 0.0f);  // sun
+    if (icon == 2) return coat_motif_alpha(1, ux, uy, 0.0f);  // moon
+    if (icon == 5) return coat_motif_alpha(4, ux, uy, 0.0f);  // leaf / AQI good
+    float d = 1.0f;
+    switch (icon) {
+    case 3: {  // cloud
+        float c1 = sqrt_((ux + 0.34f) * (ux + 0.34f) + (uy - 0.10f) * (uy - 0.10f)) - 0.34f;
+        float c2 = sqrt_((ux + 0.02f) * (ux + 0.02f) + (uy + 0.14f) * (uy + 0.14f)) - 0.42f;
+        float c3 = sqrt_((ux - 0.36f) * (ux - 0.36f) + (uy - 0.12f) * (uy - 0.12f)) - 0.31f;
+        float base = max_(fabs_(ux) - 0.38f, fabs_(uy - 0.24f) - 0.20f);
+        d = min_(min_(c1, c2), min_(c3, base));
+        break;
+    }
+    case 4: {  // drop (rain / humidity)
+        float bulb = sqrt_(ux * ux + (uy - 0.22f) * (uy - 0.22f)) - 0.46f;
+        float top = sd_seg(ux, uy, 0.0f, -0.66f, 0.0f, 0.14f) - (0.04f + max_(0.0f, uy + 0.66f) * 0.46f);
+        d = min_(bulb, top);
+        break;
+    }
+    case 6: {  // wind / breeze / smoke
+        float w1 = sd_seg(ux, uy, -0.78f, -0.32f, 0.44f, -0.32f) - 0.08f;
+        float w2 = sd_seg(ux, uy, -0.62f, 0.04f, 0.76f, 0.04f) - 0.08f;
+        float w3 = sd_seg(ux, uy, -0.78f, 0.40f, 0.22f, 0.40f) - 0.08f;
+        float curl = sd_ellipse_stroke(ux - 0.46f, uy + 0.50f, 0.18f, 0.18f) - 0.07f;
+        d = min_(min_(w1, w2), min_(w3, curl));
+        break;
+    }
+    case 7: {  // calendar (date / day)
+        float box = max_(fabs_(ux) - 0.64f, fabs_(uy - 0.08f) - 0.60f);
+        float hole = max_(fabs_(ux) - 0.46f, fabs_(uy - 0.24f) - 0.30f);
+        float frame = max_(box, -hole);
+        float r1 = sd_seg(ux, uy, -0.32f, -0.74f, -0.32f, -0.44f) - 0.09f;
+        float r2 = sd_seg(ux, uy, 0.32f, -0.74f, 0.32f, -0.44f) - 0.09f;
+        float dot = sqrt_((ux + 0.16f) * (ux + 0.16f) + (uy - 0.24f) * (uy - 0.24f)) - 0.12f;
+        d = min_(min_(frame, dot), min_(r1, r2));
+        break;
+    }
+    case 8: {  // thermometer
+        float stem = sd_seg(ux, uy, 0.0f, -0.68f, 0.0f, 0.28f) - 0.20f;
+        float bulb = sqrt_(ux * ux + (uy - 0.42f) * (uy - 0.42f)) - 0.36f;
+        d = min_(stem, bulb);
+        break;
+    }
+    case 9: {  // lightning bolt (storm / battery)
+        float s1 = sd_seg(ux, uy, 0.14f, -0.74f, -0.34f, 0.04f) - 0.11f;
+        float s2 = sd_seg(ux, uy, -0.34f, 0.04f, 0.26f, 0.00f) - 0.10f;
+        float s3 = sd_seg(ux, uy, 0.26f, 0.00f, -0.18f, 0.74f) - 0.10f;
+        d = min_(min_(s1, s2), s3);
+        break;
+    }
+    default:
+        return 0.0f;
+    }
+    return clamp_(0.5f - d * 5.2f, 0.0f, 1.0f);
+}
+
 static inline void blend_px(uint32_t *dst, uint32_t col, int alpha)
 {
     if (alpha <= 0) return;
@@ -2165,7 +2246,7 @@ static inline uint16_t blend565_32(uint16_t dst, uint16_t src, uint32_t a32)
 typedef struct {
     uint8_t valid;
     int8_t mode, coat, tod_bucket;
-    uint8_t colon_q;
+    uint8_t colon_q, icon;
     uint32_t accent_a, accent_b;
     char txt[10];
     uint16_t rgb565[COLLAR_H][W];
@@ -2265,7 +2346,7 @@ static void FACE_NOINLINE prepare_cat_collar(void)
 {
     const coat_art_t *art = &coat_arts[(S.coat >= 0 && S.coat < FACE_COATS) ? S.coat : 0];
     const int clock_wanted = S.clock_show &&
-        (S.clock_peek_t > 0.001f || S.clock_mode == 1 || (S.clock_mode == 0 && S.expr == FACE_ASLEEP));
+        (S.clock_peek_t > 0.001f || S.clock_mode == 1 || (S.clock_mode == 2 && S.expr == FACE_ASLEEP));
 
     // 1. Precompute 14-dot bezel clock constellation ONLY when clock is actually visible!
     if (clock_wanted && S.timer_prog <= 0.001f && S.toast_t <= 0.001f && !S.connecting && S.expr != FACE_LISTENING) {
@@ -2390,11 +2471,13 @@ static void FACE_NOINLINE prepare_cat_collar(void)
         : (int8_t)0;
     const uint8_t colon_q = blink_colon ? (uint8_t)(((int)(S.t * 1.5f)) & 1) : 1u;
 
+    const uint8_t icon_key = (mode == 1) ? S.badge_icon : 0u;
     int same = collar_cache.valid &&
                collar_cache.mode == (int8_t)mode &&
                collar_cache.coat == (int8_t)S.coat &&
                collar_cache.tod_bucket == tod_bucket &&
                collar_cache.colon_q == colon_q &&
+               collar_cache.icon == icon_key &&
                collar_cache.accent_a == accent_a &&
                collar_cache.accent_b == accent_b;
     if (same) {
@@ -2408,6 +2491,7 @@ static void FACE_NOINLINE prepare_cat_collar(void)
     collar_cache.coat = (int8_t)S.coat;
     collar_cache.tod_bucket = tod_bucket;
     collar_cache.colon_q = colon_q;
+    collar_cache.icon = icon_key;
     collar_cache.accent_a = accent_a;
     collar_cache.accent_b = accent_b;
     for (int i = 0; i <= len; i++) collar_cache.txt[i] = txt[i];
@@ -2442,7 +2526,7 @@ static void FACE_NOINLINE prepare_cat_collar(void)
     const float char_h = (len <= 2 ? 29.0f : (len <= 5 ? 25.0f : 20.0f)) * sc;
     const float char_adv = char_h * 0.66f;
     float text_w = 0.0f;
-    for (int i = 0; i < len; i++) text_w += (txt[i] == ':' ? char_h * 0.34f : char_adv);
+    for (int i = 0; i < len; i++) text_w += (txt[i] == ':' ? char_h * 0.34f : (txt[i] == '^' ? char_h * 0.38f : char_adv));
     const float icon_sz = 16.0f * sc;
     const float side_pad = 14.0f * sc;
     const float icon_gap = 6.0f * sc;
@@ -2616,7 +2700,7 @@ static void FACE_NOINLINE prepare_cat_collar(void)
     {
         float cx_cur = tx_start;
         for (int ci = 0; ci < len && ci < 10; ci++) {
-            float cw = (txt[ci] == ':' ? char_h * 0.34f : char_adv);
+            float cw = (txt[ci] == ':' ? char_h * 0.34f : (txt[ci] == '^' ? char_h * 0.38f : char_adv));
             char_x0[ci] = cx_cur;
             char_w[ci] = cw;
             cx_cur += cw;
@@ -2685,12 +2769,17 @@ static void FACE_NOINLINE prepare_cat_collar(void)
                     float ly = tag_dy * icon_inv;
                     if (fabs_(px - left_ix) <= icon_box) {
                         float lx = (px - left_ix) * icon_inv;
-                        float ma = show_tod_icon ? tod_icon_alpha(S.clock_h, lx, ly) : coat_motif_alpha(motif, lx, ly, 0.0f);
+                        float ma = show_tod_icon ? tod_icon_alpha(S.clock_h, lx, ly)
+                                 : (icon_key == 10u) ? 0.0f
+                                 : (icon_key > 0u) ? locket_icon_alpha((int)icon_key, lx, ly)
+                                 : coat_motif_alpha(motif, lx, ly, 0.0f);
                         if (ma > 0.02f) collar_over_u8(&acc_rgb, &acc_a, rim_c, (int)(ma * 245.0f));
                     } else if (fabs_(px - right_ix) <= icon_box) {
-                        float rx_i = (px - right_ix) * icon_inv;
-                        float ma = coat_motif_alpha(motif, rx_i, ly, 0.0f);
-                        if (ma > 0.02f) collar_over_u8(&acc_rgb, &acc_a, art->glow, (int)(ma * 235.0f));
+                        if (icon_key != 10u) {
+                            float rx_i = (px - right_ix) * icon_inv;
+                            float ma = coat_motif_alpha(motif, rx_i, ly, 0.0f);
+                            if (ma > 0.02f) collar_over_u8(&acc_rgb, &acc_a, art->glow, (int)(ma * 235.0f));
+                        }
                     }
                 }
                 if (in_text_y && px >= tx_start - 2.0f * sc && px < tx_start + text_w + 2.0f * sc) {
