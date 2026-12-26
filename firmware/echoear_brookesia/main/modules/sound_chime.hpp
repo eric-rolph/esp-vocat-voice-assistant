@@ -203,4 +203,49 @@ inline std::vector<uint8_t> dice_chime(int pitch_percent = 100)
     return render_notes_pcm24k(NOTES, 4, pitch_percent);
 }
 
+// Hardware-seeded randomized clatter & landing chime for 3D polyhedral dice rolls.
+// Upgrades the landing phrase to a bright golden fanfare on Nat 20 or a playful descending sigh on Nat 1.
+inline std::vector<uint8_t> dice_tumble_chime(
+    int sides,
+    bool crit_high,
+    bool crit_low,
+    uint32_t seed,
+    int pitch_percent = 100
+)
+{
+    uint32_t s = seed | 1U;
+    auto next = [&s]() -> uint32_t {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return s;
+    };
+    // Subtle acoustic pitch shift: tiny coin/d4 clink higher, hefty d20/d100 resonate slightly lower.
+    const float size_mul = (sides <= 2) ? 1.28F : (sides <= 6) ? 1.08F : (sides <= 12) ? 0.96F : 0.88F;
+    static constexpr float WOOD_POOL[6] = {659.3F, 784.0F, 880.0F, 1046.5F, 1174.7F, 1318.5F};
+    Note notes[9];
+    size_t count = 0;
+    const size_t clacks = 4U + static_cast<size_t>(next() % 2U);  // 4 or 5 random bounces
+    for (size_t i = 0; i < clacks; ++i) {
+        const float base = WOOD_POOL[next() % 6U] * size_mul;
+        const float jitter = 0.94F + 0.12F * static_cast<float>(next() & 255U) / 255.0F;
+        const uint32_t dur = 28U + (next() % 26U);  // 28..53 ms
+        const float amp = 0.13F + 0.06F * static_cast<float>(i) / static_cast<float>(clacks);
+        notes[count++] = Note{base * jitter, dur, amp};
+    }
+    if (crit_high) {
+        notes[count++] = Note{1046.5F, 55U, 0.22F};  // C6
+        notes[count++] = Note{1318.5F, 55U, 0.24F};  // E6
+        notes[count++] = Note{1568.0F, 65U, 0.26F};  // G6
+        notes[count++] = Note{2093.0F, 130U, 0.28F}; // C7 starburst
+    } else if (crit_low) {
+        notes[count++] = Note{587.3F, 70U, 0.18F};   // D5
+        notes[count++] = Note{493.9F, 85U, 0.17F};   // B4
+        notes[count++] = Note{392.0F, 140U, 0.16F};  // G4 sigh
+    } else {
+        notes[count++] = Note{1568.0F * size_mul, 80U, 0.22F};
+    }
+    return render_notes_pcm24k(notes, count, pitch_percent);
+}
+
 } // namespace esp_brookesia::agent::sound_chime

@@ -621,6 +621,412 @@ inline std::string format_roll_badge(std::string_view roll_msg)
     return num.empty() ? std::string("ROLL") : num;
 }
 
+struct DiceRollResult {
+    std::string message;
+    std::string badge;
+    int count = 1;
+    int sides = 6;
+    int modifier = 0;
+    int total = 0;
+    int primary_die = 0;
+    int secondary_die = 0;
+    bool show_two_dice = false;
+    bool is_coin = false;
+    bool is_percentile = false;
+    bool is_crit_high = false;
+    bool is_crit_low = false;
+    std::vector<int> rolls;
+    std::vector<bool> kept;
+};
+
+template <typename RngFn>
+inline uint32_t uniform_roll_u32(uint32_t sides, RngFn &&next_u32)
+{
+    if (sides <= 1U) {
+        return 1U;
+    }
+    const uint64_t limit = (0x100000000ULL / static_cast<uint64_t>(sides)) * static_cast<uint64_t>(sides);
+    uint32_t r = 0;
+    do {
+        r = static_cast<uint32_t>(next_u32());
+    } while (static_cast<uint64_t>(r) >= limit);
+    return 1U + (r % sides);
+}
+
+template <typename RngFn>
+inline bool roll_dnd_dice(std::string_view raw_spec, RngFn &&next_u32, DiceRollResult &out)
+{
+    out = DiceRollResult{};
+    auto trim = [](std::string_view sv) {
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+        return sv;
+    };
+    std::string_view spec = trim(raw_spec);
+    if (spec.empty()) {
+        spec = "d6";
+    }
+
+    std::string s;
+    s.reserve(spec.size());
+    for (char ch : spec) {
+        s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+
+    // Coin flip
+    if (s == "coin" || s == "flip") {
+        const uint32_t v = uniform_roll_u32(2U, next_u32);
+        out.count = 1;
+        out.sides = 2;
+        out.is_coin = true;
+        out.primary_die = static_cast<int>(v);
+        out.total = static_cast<int>(v);
+        out.rolls.push_back(static_cast<int>(v));
+        out.kept.push_back(true);
+        out.badge = (v == 1U) ? "HEADS" : "TAILS";
+        out.message = (v == 1U) ? "flipped coin: heads" : "flipped coin: tails";
+        return true;
+    }
+
+    // Numeric range lo-hi (only when starting with digit or sign and containing '-' with no 'd')
+    if (s.find('d') == std::string::npos && s.find('%') == std::string::npos &&
+        s != "stat" && s != "ability" && s != "ability score" && s != "percentile") {
+        const size_t dash = s.find('-', (s[0] == '-') ? 1 : 0);
+        if (dash != std::string::npos && dash > 0 && dash + 1 < s.size()) {
+            std::string lo_buf(trim(std::string_view(s).substr(0, dash)));
+            std::string hi_buf(trim(std::string_view(s).substr(dash + 1)));
+            char *e1 = nullptr;
+            char *e2 = nullptr;
+            const long lo = std::strtol(lo_buf.c_str(), &e1, 10);
+            const long hi = std::strtol(hi_buf.c_str(), &e2, 10);
+            if (e1 != lo_buf.c_str() && *e1 == '\0' && e2 != hi_buf.c_str() && *e2 == '\0') {
+                if (lo < hi && (hi - lo) <= 100000L) {
+                    const uint32_t span = static_cast<uint32_t>(hi - lo + 1L);
+                    const long result = lo + static_cast<long>(uniform_roll_u32(span, next_u32) - 1U);
+                    out.count = 1;
+                    out.sides = 0;
+                    out.total = static_cast<int>(result);
+                    out.primary_die = out.total;
+                    out.rolls.push_back(out.total);
+                    out.kept.push_back(true);
+                    out.message = "picked " + std::to_string(lo) + "-" + std::to_string(hi) + ": " + std::to_string(result);
+                    out.badge = std::to_string(result);
+                    if (out.badge.size() > 8) out.badge.resize(8);
+                    return true;
+                }
+                out.message = "Range must be lo-hi with lo < hi and span <= 100000.";
+                return false;
+            }
+        }
+        if (s == "die" || s == "dice") {
+            s = "d6";
+        }
+    }
+
+    // Aliases
+    if (s == "stat" || s == "ability" || s == "ability score") {
+        s = "4d6dl1";
+    } else if (s == "percentile") {
+        s = "d100";
+    }
+
+    // Strip optional trailing advantage / disadvantage / phrase modifiers
+    bool adv = false;
+    bool dis = false;
+    int keep_mode = 0;  // 0=all, 1=kh, 2=kl, 3=dh, 4=dl
+    int keep_n = 0;
+
+    auto strip_suffix = [&](std::string_view suf) -> bool {
+        if (s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0) {
+            s.resize(s.size() - suf.size());
+            s = std::string(trim(s));
+            return true;
+        }
+        return false;
+    };
+
+    if (strip_suffix(" with advantage") || strip_suffix(" advantage") || strip_suffix(" adv")) {
+        adv = true;
+    } else if (strip_suffix(" with disadvantage") || strip_suffix(" disadvantage") || strip_suffix(" dis")) {
+        dis = true;
+    }
+    if (strip_suffix(" drop lowest")) {
+        keep_mode = 4;
+        keep_n = 1;
+    } else if (strip_suffix(" drop highest")) {
+        keep_mode = 3;
+        keep_n = 1;
+    } else if (strip_suffix(" keep highest")) {
+        keep_mode = 1;
+        keep_n = 1;
+    } else if (strip_suffix(" keep lowest")) {
+        keep_mode = 2;
+        keep_n = 1;
+    }
+
+    // Remove internal spaces so "2d20 + 5" and "4d6 dl1" parse uniformly
+    std::string c;
+    c.reserve(s.size());
+    for (char ch : s) {
+        if (!std::isspace(static_cast<unsigned char>(ch))) {
+            c.push_back(ch);
+        }
+    }
+
+    size_t pos = 0;
+    int count = 1;
+    if (pos < c.size() && std::isdigit(static_cast<unsigned char>(c[pos]))) {
+        char *ep = nullptr;
+        const long n_l = std::strtol(c.c_str() + pos, &ep, 10);
+        if (ep == c.c_str() + pos) {
+            out.message = "Unrecognized dice spec.";
+            return false;
+        }
+        count = static_cast<int>(n_l);
+        pos = static_cast<size_t>(ep - c.c_str());
+    }
+    if (pos >= c.size() || c[pos] != 'd') {
+        out.message = "Unrecognized roll spec. Try 'coin', 'd6', 'd20', 'd%', '4d6dl1', 'd20+5 adv', or '1-100'.";
+        return false;
+    }
+    pos++;
+
+    int sides = 0;
+    bool percent_syntax = false;
+    if (pos < c.size() && c[pos] == '%') {
+        sides = 100;
+        percent_syntax = true;
+        pos++;
+    } else {
+        if (pos >= c.size() || !std::isdigit(static_cast<unsigned char>(c[pos]))) {
+            out.message = "Missing die sides. Try 'd6', 'd20', or 'd%'.";
+            return false;
+        }
+        char *ep = nullptr;
+        const long s_l = std::strtol(c.c_str() + pos, &ep, 10);
+        if (ep == c.c_str() + pos) {
+            out.message = "Invalid die sides.";
+            return false;
+        }
+        if (s_l < 2 || s_l > 1000) {
+            out.message = "Die size must be between d2 and d1000.";
+            return false;
+        }
+        sides = static_cast<int>(s_l);
+        pos = static_cast<size_t>(ep - c.c_str());
+    }
+
+    if (count < 1 || count > 100) {
+        out.message = "Dice count must be between 1 and 100.";
+        return false;
+    }
+
+    // Parse optional keep/drop and +M/-M modifier in either order
+    int modifier = 0;
+    bool parsed_mod = false;
+    while (pos < c.size()) {
+        if ((c[pos] == 'k' || c[pos] == 'd') && pos + 1 < c.size() && (c[pos + 1] == 'h' || c[pos + 1] == 'l')) {
+            const char k0 = c[pos];
+            const char k1 = c[pos + 1];
+            pos += 2;
+            int kn = 1;
+            if (pos < c.size() && std::isdigit(static_cast<unsigned char>(c[pos]))) {
+                char *ep = nullptr;
+                const long kn_l = std::strtol(c.c_str() + pos, &ep, 10);
+                if (ep == c.c_str() + pos || kn_l <= 0) {
+                    out.message = "Keep/drop count must be at least 1.";
+                    return false;
+                }
+                kn = static_cast<int>(kn_l);
+                pos = static_cast<size_t>(ep - c.c_str());
+            }
+            if (k0 == 'k' && k1 == 'h') keep_mode = 1;
+            else if (k0 == 'k' && k1 == 'l') keep_mode = 2;
+            else if (k0 == 'd' && k1 == 'h') keep_mode = 3;
+            else keep_mode = 4;
+            keep_n = kn;
+        } else if ((c[pos] == '+' || c[pos] == '-') && !parsed_mod) {
+            const int sign = (c[pos] == '-') ? -1 : 1;
+            pos++;
+            if (pos >= c.size() || !std::isdigit(static_cast<unsigned char>(c[pos]))) {
+                out.message = "Invalid modifier value.";
+                return false;
+            }
+            char *ep = nullptr;
+            const long m_l = std::strtol(c.c_str() + pos, &ep, 10);
+            if (ep == c.c_str() + pos || m_l > 10000L) {
+                out.message = "Modifier must be between -10000 and +10000.";
+                return false;
+            }
+            modifier = sign * static_cast<int>(m_l);
+            parsed_mod = true;
+            pos = static_cast<size_t>(ep - c.c_str());
+        } else {
+            out.message = "Unrecognized trailing syntax in dice spec.";
+            return false;
+        }
+    }
+
+    if ((adv || dis) && keep_mode == 0) {
+        if (count == 1) {
+            count = 2;
+        }
+        keep_mode = adv ? 1 : 2;
+        keep_n = 1;
+    }
+
+    if (keep_mode == 1 || keep_mode == 2) {
+        if (keep_n < 1 || keep_n > count) {
+            out.message = "Keep count must be between 1 and the number of dice.";
+            return false;
+        }
+    } else if (keep_mode == 3 || keep_mode == 4) {
+        if (keep_n < 1 || keep_n >= count) {
+            out.message = "Drop count must leave at least 1 die.";
+            return false;
+        }
+    }
+
+    out.count = count;
+    out.sides = sides;
+    out.modifier = modifier;
+    out.is_percentile = (count == 1 && (percent_syntax || sides == 100));
+    out.rolls.reserve(static_cast<size_t>(count));
+    out.kept.assign(static_cast<size_t>(count), true);
+
+    for (int i = 0; i < count; ++i) {
+        out.rolls.push_back(static_cast<int>(uniform_roll_u32(static_cast<uint32_t>(sides), next_u32)));
+    }
+
+    if (keep_mode != 0) {
+        std::vector<int> idx(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) idx[static_cast<size_t>(i)] = i;
+        std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) {
+            return out.rolls[static_cast<size_t>(a)] < out.rolls[static_cast<size_t>(b)];
+        });
+        if (keep_mode == 1) {  // keep highest keep_n
+            for (int i = 0; i < count - keep_n; ++i) out.kept[static_cast<size_t>(idx[static_cast<size_t>(i)])] = false;
+        } else if (keep_mode == 2) {  // keep lowest keep_n
+            for (int i = keep_n; i < count; ++i) out.kept[static_cast<size_t>(idx[static_cast<size_t>(i)])] = false;
+        } else if (keep_mode == 3) {  // drop highest keep_n
+            for (int i = count - keep_n; i < count; ++i) out.kept[static_cast<size_t>(idx[static_cast<size_t>(i)])] = false;
+        } else if (keep_mode == 4) {  // drop lowest keep_n
+            for (int i = 0; i < keep_n; ++i) out.kept[static_cast<size_t>(idx[static_cast<size_t>(i)])] = false;
+        }
+    }
+
+    int sum = 0;
+    int kept_count = 0;
+    int single_kept_val = 0;
+    int min_r = out.rolls[0];
+    int max_r = out.rolls[0];
+    int max_kept = -1;
+    int first_kept_idx = 0;
+    bool found_kept = false;
+    for (int i = 0; i < count; ++i) {
+        const int rv = out.rolls[static_cast<size_t>(i)];
+        if (rv < min_r) min_r = rv;
+        if (rv > max_r) max_r = rv;
+        if (out.kept[static_cast<size_t>(i)]) {
+            sum += rv;
+            kept_count++;
+            single_kept_val = rv;
+            if (!found_kept) {
+                first_kept_idx = i;
+                found_kept = true;
+            }
+            if (rv > max_kept) max_kept = rv;
+        }
+    }
+    out.total = sum + modifier;
+
+    if (out.is_percentile) {
+        const int v = out.rolls[0];
+        const int tens = (v == 100) ? 0 : (v / 10) * 10;
+        const int ones = v % 10;
+        out.show_two_dice = true;
+        out.primary_die = tens;
+        out.secondary_die = ones;
+        out.is_crit_high = (v == 100);
+        out.is_crit_low = (v == 1);
+    } else if (count == 2) {
+        out.show_two_dice = true;
+        out.primary_die = out.rolls[static_cast<size_t>(first_kept_idx)];
+        out.secondary_die = out.rolls[static_cast<size_t>(1 - first_kept_idx)];
+    } else {
+        out.show_two_dice = false;
+        out.primary_die = (max_kept >= 0) ? max_kept : out.rolls[0];
+    }
+
+    if (sides == 20 && kept_count == 1) {
+        if (single_kept_val == 20) out.is_crit_high = true;
+        else if (single_kept_val == 1) out.is_crit_low = true;
+    }
+
+    // Build compact display badge (<= 8 chars)
+    if (out.is_crit_high && sides == 20 && modifier == 0) {
+        out.badge = "NAT 20!";
+    } else if (out.is_crit_low && sides == 20 && modifier == 0) {
+        out.badge = "NAT 1!";
+    } else if (out.is_percentile && modifier == 0) {
+        out.badge = "D%: " + std::to_string(out.total);
+        if (out.badge.size() > 8) out.badge = std::to_string(out.total);
+    } else {
+        std::string head = (count > 1 ? std::to_string(count) : std::string()) + "D" + std::to_string(sides);
+        if (percent_syntax && count == 1) head = "D%";
+        std::string candidate = head + ": " + std::to_string(out.total);
+        if (candidate.size() <= 8) {
+            out.badge = candidate;
+        } else {
+            out.badge = std::to_string(out.total);
+            if (out.badge.size() > 8) out.badge.resize(8);
+        }
+    }
+
+    // Build descriptive voice/log message
+    std::string label = (count == 1 && !percent_syntax)
+        ? ("d" + std::to_string(sides))
+        : (std::to_string(count) + "d" + std::to_string(sides));
+    if (out.is_percentile && percent_syntax) label = "d%";
+    if (keep_mode == 1) label += "kh" + std::to_string(keep_n);
+    else if (keep_mode == 2) label += "kl" + std::to_string(keep_n);
+    else if (keep_mode == 3) label += "dh" + std::to_string(keep_n);
+    else if (keep_mode == 4) label += "dl" + std::to_string(keep_n);
+    if (modifier > 0) label += "+" + std::to_string(modifier);
+    else if (modifier < 0) label += std::to_string(modifier);
+
+    if (out.is_percentile) {
+        const int v = out.rolls[0];
+        const int tens = (v == 100) ? 0 : (v / 10) * 10;
+        const int ones = v % 10;
+        std::string tens_s = (tens == 0) ? "00" : std::to_string(tens);
+        out.message = "rolled " + label + ": " + std::to_string(out.total) +
+                      " (tens " + tens_s + " + ones " + std::to_string(ones) +
+                      (modifier != 0 ? (modifier > 0 ? " +" + std::to_string(modifier) : " " + std::to_string(modifier)) : std::string()) +
+                      ")";
+    } else if (count == 1) {
+        out.message = "rolled " + label + ": " + std::to_string(out.total);
+        if (modifier != 0) {
+            out.message += " (die " + std::to_string(out.rolls[0]) + ")";
+        }
+    } else if (count <= 12) {
+        out.message = "rolled " + label + ": " + std::to_string(out.total) + " [";
+        for (int i = 0; i < count; ++i) {
+            if (i > 0) out.message += ", ";
+            const std::string rs = std::to_string(out.rolls[static_cast<size_t>(i)]);
+            if (out.kept[static_cast<size_t>(i)]) out.message += rs;
+            else out.message += "(" + rs + ")";
+        }
+        out.message += "]";
+    } else {
+        out.message = "rolled " + label + ": total " + std::to_string(out.total) +
+                      " (min " + std::to_string(min_r) + ", max " + std::to_string(max_r) + ")";
+    }
+    if (out.is_crit_high && sides == 20) out.message += " (NATURAL 20!)";
+    else if (out.is_crit_low && sides == 20) out.message += " (CRITICAL FAIL!)";
+    return true;
+}
+
 inline std::string format_clock_12h(int hour24, int minute)
 {
     const int h24 = std::clamp(hour24, 0, 23);
