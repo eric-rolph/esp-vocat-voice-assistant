@@ -80,6 +80,7 @@ public:
                         int total_count, int flags, uint32_t seed);
     void boop();
     void set_laser(int x, int y, bool active);
+    void clear_laser();
     void trigger_laser_auto(float duration_sec = 5.5F);
     void toss_treat(int kind);
     bool set_accessory(int mode);
@@ -166,6 +167,8 @@ private:
     bool is_touched_ = false;
     int touch_x_ = 0;
     int touch_y_ = 0;
+    int touch_start_x_ = 0;
+    int touch_start_y_ = 0;
     float lean_ = 0;
 
     std::atomic<int> next_band_{0};
