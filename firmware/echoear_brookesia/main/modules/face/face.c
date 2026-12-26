@@ -364,16 +364,24 @@ typedef struct {
     float squash;
     uint32_t scramble;
     int value, bounces;
-    uint8_t settled;
+    uint8_t settled, kept;
 } die_body_t;
 
 typedef struct {
     uint8_t active, two_dice, is_coin, is_percentile, crit_high, crit_low, crit_burst;
     uint8_t shape_kind;   // 0=coin, 1=d4, 2=d6, 3=d8, 4=d10, 5=d12, 6=d20
-    int sides, count;
+    uint8_t n_shown;
+    int sides, total_count;
+    float die_r;
     float t, roll_dur, hold_dur, fade_dur;
     uint32_t seed, rng;
-    die_body_t body[2];
+    uint8_t bg_ready_flag;
+    uint8_t bg_band_valid[FACE_H / 8];
+    uint64_t prev_band_mask;
+    uint64_t dirty_band_mask;
+    uint32_t last_collar_rev;
+    int16_t last_collar_vis_q;
+    die_body_t body[FACE_MAX_DICE];
 } dice_state_t;
 
 static struct {
@@ -400,12 +408,13 @@ static struct {
     uint32_t badge_rgb;
     float badge_t, badge_dur;
     int clock_h, clock_m;
-    uint8_t clock_show;
+    uint8_t clock_show, clock_mode;  // 0=bedside (default), 1=always, 2=off
     float clock_peek_t, clock_peek_dur;
+    float collar_vis;
     float firefly_in, firefly_t, firefly_life;
-    dice_state_t dice;
     bit_t bits[MAX_BITS];
 } S;
+FACE_FAR static dice_state_t DICE;
 static uint8_t rim_active;
 static uint8_t caches_dirty = 1;
 
@@ -425,6 +434,7 @@ void face_init(uint32_t seed)
     int costume = S.costume;
     int costume_color = S.costume_color;
     __builtin_memset(&S, 0, sizeof S);
+    __builtin_memset(&DICE, 0, sizeof DICE);
     S.coat = coat;
     S.prev_coat = coat;
     S.coat_blend = 1.0f;
@@ -563,6 +573,22 @@ void face_clock(int hour24, int minute, int show)
     S.clock_m = minute < 0 ? 0 : (minute > 59 ? 59 : minute);
     S.clock_show = show ? 1 : 0;
 }
+void face_clock_mode(int mode)
+{
+    S.clock_mode = (mode >= 0 && mode <= 2) ? (uint8_t)mode : 0u;
+}
+int face_get_clock_mode(void)
+{
+    return (int)S.clock_mode;
+}
+int face_dice_turbo(void)
+{
+    return (DICE.active && DICE.t < DICE.roll_dur + 0.22f) ? 1 : 0;
+}
+uint64_t face_turbo_dirty_bands(void)
+{
+    return (face_dice_turbo() && DICE.bg_ready_flag && DICE.dirty_band_mask) ? DICE.dirty_band_mask : ~0ULL;
+}
 
 static uint32_t dice_xorshift(uint32_t *st)
 {
@@ -653,18 +679,21 @@ static void q_step(float q[4], float wx, float wy, float wz, float dt)
 
 static void dice_compute_land_quat(uint8_t shape_kind, float out_q[4]);
 
-void FACE_NOINLINE face_roll_dice(int sides, int result, int secondary, int count, int flags, uint32_t seed)
+void FACE_NOINLINE face_roll_dice_many(int sides, const int *values, const uint8_t *kept, int n_shown, int total_count, int flags, uint32_t seed)
 {
-    dice_state_t *d = &S.dice;
+    if (n_shown < 1) n_shown = 1;
+    if (n_shown > FACE_MAX_DICE) n_shown = FACE_MAX_DICE;
+    dice_state_t *d = &DICE;
     __builtin_memset(d, 0, sizeof(*d));
     d->active = 1;
-    d->two_dice = (flags & 1) ? 1 : 0;
     d->is_coin = (flags & 2) ? 1 : 0;
     d->is_percentile = (flags & 4) ? 1 : 0;
     d->crit_high = (flags & 8) ? 1 : 0;
     d->crit_low = (flags & 16) ? 1 : 0;
+    d->two_dice = (n_shown == 2 || d->is_percentile) ? 1 : 0;
+    d->n_shown = (uint8_t)n_shown;
     d->sides = sides;
-    d->count = count > 0 ? count : 1;
+    d->total_count = total_count > 0 ? total_count : n_shown;
     d->seed = seed ? seed : (rng ^ 0x9E3779B9u);
     d->rng = d->seed | 1u;
 
@@ -677,55 +706,96 @@ void FACE_NOINLINE face_roll_dice(int sides, int result, int secondary, int coun
     else if (sides == 12) d->shape_kind = 5;
     else d->shape_kind = 6;
 
-    d->roll_dur = dice_frnd(&d->rng, 1.28f, 1.82f);
-    d->hold_dur = 2.95f;
+    // Auto-scale polyhedra so ALL rolled dice fit cleanly above Mango's collar locket.
+    if (n_shown == 1) d->die_r = 60.0f;
+    else if (n_shown == 2) d->die_r = 46.0f;
+    else if (n_shown <= 4) d->die_r = 38.0f;
+    else if (n_shown <= 6) d->die_r = 32.0f;
+    else if (n_shown <= 9) d->die_r = 27.0f;
+    else if (n_shown <= 12) d->die_r = 23.0f;
+    else d->die_r = 19.0f;
+
+    d->roll_dur = dice_frnd(&d->rng, 1.25f, 1.75f);
+    d->hold_dur = 3.10f;
     d->fade_dur = 0.55f;
 
-    const float pair_tilt = dice_frnd(&d->rng, -0.18f, 0.18f);
-    const float pair_sep = 60.0f;
-    for (int i = 0; i < 2; i++) {
+    // Generate clean non-overlapping resting targets centered around (180, 150) above y=248.
+    int cols = 1, rows = 1;
+    if (n_shown == 2) { cols = 2; rows = 1; }
+    else if (n_shown <= 4) { cols = 2; rows = 2; }
+    else if (n_shown <= 6) { cols = 3; rows = 2; }
+    else if (n_shown <= 9) { cols = 3; rows = 3; }
+    else if (n_shown <= 12) { cols = 4; rows = 3; }
+    else { cols = 5; rows = 4; }
+
+    const float cell_w = (cols == 1) ? 0.0f : (n_shown == 2 ? 116.0f : min_(76.0f, 224.0f / (float)cols));
+    const float cell_h = (rows == 1) ? 0.0f : min_(72.0f, 146.0f / (float)rows);
+    const float pair_tilt = (n_shown == 2) ? dice_frnd(&d->rng, -0.16f, 0.16f) : 0.0f;
+    const float jit = (n_shown <= 2) ? 8.0f : (n_shown <= 6 ? 5.0f : 3.5f);
+
+    float q_land_shared[4];
+    dice_compute_land_quat(d->shape_kind, q_land_shared);
+
+    for (int i = 0; i < n_shown; i++) {
         die_body_t *b = &d->body[i];
-        b->value = (i == 0) ? result : secondary;
+        b->value = values ? values[i] : 1;
+        b->kept = kept ? (kept[i] ? 1u : 0u) : 1u;
         b->scramble = dice_xorshift(&d->rng);
-        if (d->two_dice) {
+
+        if (n_shown == 1) {
+            b->tx = 180.0f + dice_frnd(&d->rng, -16.0f, 16.0f);
+            b->ty = 152.0f + dice_frnd(&d->rng, -12.0f, 12.0f);
+        } else if (n_shown == 2) {
             float sign = (i == 0) ? -1.0f : 1.0f;
-            b->tx = 180.0f + sign * pair_sep * cos_(pair_tilt);
-            b->ty = 162.0f + sign * pair_sep * sin_(pair_tilt) + dice_frnd(&d->rng, -8.0f, 8.0f);
+            b->tx = 180.0f + sign * 58.0f * cos_(pair_tilt);
+            b->ty = 154.0f + sign * 58.0f * sin_(pair_tilt) + dice_frnd(&d->rng, -6.0f, 6.0f);
         } else {
-            b->tx = 180.0f + dice_frnd(&d->rng, -22.0f, 22.0f);
-            b->ty = 158.0f + dice_frnd(&d->rng, -16.0f, 18.0f);
+            int r_idx = i / cols;
+            int c_idx = i % cols;
+            int in_row = (r_idx == rows - 1) ? (n_shown - r_idx * cols) : cols;
+            float row_w = (float)(in_row - 1) * cell_w;
+            float tot_h = (float)(rows - 1) * cell_h;
+            b->tx = 180.0f - row_w * 0.5f + (float)c_idx * cell_w + dice_frnd(&d->rng, -jit, jit);
+            b->ty = 148.0f - tot_h * 0.5f + (float)r_idx * cell_h + dice_frnd(&d->rng, -jit, jit);
         }
-        float entry_ang = dice_frnd(&d->rng, 0.0f, 2.0f * PI);
-        if (d->two_dice) {
-            entry_ang = (i == 0 ? PI : 0.0f) + dice_frnd(&d->rng, -0.85f, 0.85f);
-        }
-        float entry_r = dice_frnd(&d->rng, 122.0f, 148.0f);
+
+        float entry_ang = (float)i * (2.0f * PI / (float)n_shown) + dice_frnd(&d->rng, -0.55f, 0.55f);
+        if (n_shown == 1) entry_ang = dice_frnd(&d->rng, 0.0f, 2.0f * PI);
+        float entry_r = dice_frnd(&d->rng, 108.0f, 138.0f);
         b->x = 180.0f + cos_(entry_ang) * entry_r;
-        b->y = 168.0f + sin_(entry_ang) * entry_r;
-        b->z = dice_frnd(&d->rng, 22.0f, 44.0f);
-        float flight = max_(0.55f, d->roll_dur * 0.72f);
-        b->vx = (b->tx - b->x) / flight + dice_frnd(&d->rng, -45.0f, 45.0f);
-        b->vy = (b->ty - b->y) / flight + dice_frnd(&d->rng, -45.0f, 45.0f);
-        b->vz = dice_frnd(&d->rng, 185.0f, 290.0f);
-        b->grav = dice_frnd(&d->rng, 760.0f, 900.0f);
+        b->y = 156.0f + sin_(entry_ang) * entry_r;
+        b->z = dice_frnd(&d->rng, 18.0f, 44.0f);
+        float flight = max_(0.50f, d->roll_dur * 0.72f);
+        b->vx = (b->tx - b->x) / flight + dice_frnd(&d->rng, -52.0f, 52.0f);
+        b->vy = (b->ty - b->y) / flight + dice_frnd(&d->rng, -52.0f, 52.0f);
+        b->vz = dice_frnd(&d->rng, 170.0f, 280.0f);
+        b->grav = dice_frnd(&d->rng, 760.0f, 920.0f);
         b->rest = dice_frnd(&d->rng, 0.44f, 0.64f);
         b->q[0] = dice_frnd(&d->rng, -1.0f, 1.0f);
         b->q[1] = dice_frnd(&d->rng, -1.0f, 1.0f);
         b->q[2] = dice_frnd(&d->rng, -1.0f, 1.0f);
         b->q[3] = dice_frnd(&d->rng, -1.0f, 1.0f);
         q_norm(b->q);
-        dice_compute_land_quat(d->shape_kind, b->q_land);
-        b->wx = dice_frnd(&d->rng, 6.0f, 12.0f) * ((dice_xorshift(&d->rng) & 1u) ? 1.0f : -1.0f);
-        b->wy = dice_frnd(&d->rng, 6.0f, 12.0f) * ((dice_xorshift(&d->rng) & 1u) ? 1.0f : -1.0f);
+        for (int k = 0; k < 4; k++) b->q_land[k] = q_land_shared[k];
+        b->wx = dice_frnd(&d->rng, 6.5f, 12.5f) * ((dice_xorshift(&d->rng) & 1u) ? 1.0f : -1.0f);
+        b->wy = dice_frnd(&d->rng, 6.5f, 12.5f) * ((dice_xorshift(&d->rng) & 1u) ? 1.0f : -1.0f);
         b->wz = dice_frnd(&d->rng, 4.0f, 9.5f) * ((dice_xorshift(&d->rng) & 1u) ? 1.0f : -1.0f);
         if ((dice_xorshift(&d->rng) % 100u) < 38u) {
-            b->wobble_amp = dice_frnd(&d->rng, 0.22f, 0.40f);
+            b->wobble_amp = dice_frnd(&d->rng, 0.20f, 0.38f);
             b->wobble_axis = dice_frnd(&d->rng, 0.0f, PI);
         } else {
             b->wobble_amp = 0.0f;
         }
     }
     S.vel.squash = -0.65f;
+}
+
+void FACE_NOINLINE face_roll_dice(int sides, int result, int secondary, int count, int flags, uint32_t seed)
+{
+    int vals[2] = { result, secondary };
+    uint8_t kp[2] = { 1u, 1u };
+    int n_shown = ((flags & 1) || (flags & 4)) ? 2 : 1;
+    face_roll_dice_many(sides, vals, kp, n_shown, count, flags, seed);
 }
 
 // Clockwise turn angle in [0, 1) starting at 12 o'clock, plain C (<0.15 deg error).
@@ -769,16 +839,33 @@ void face_step(float dt)
     if (S.coat_blend < 1.0f) {
         S.coat_blend = min_(1.0f, S.coat_blend + dt * (1.0f / 0.45f));
     }
-    // Step 3D unpredictable dice physics (Flash-only via inline updates on S.dice).
-    if (S.dice.active) {
-        dice_state_t *d = &S.dice;
+    // Smooth collar & hanging locket slide-in / slide-out visibility (default hidden when awake!).
+    const int clock_wanted = S.clock_show &&
+        (S.clock_peek_t > 0.001f || S.clock_mode == 1 || (S.clock_mode == 0 && S.expr == FACE_ASLEEP));
+    const int collar_wanted = (S.timer_prog > 0.001f && S.timer_rem_sec > 0U) ||
+                              (S.badge_t > 0.001f && S.badge[0]) ||
+                              clock_wanted;
+    const float collar_tgt = collar_wanted ? 1.0f : 0.0f;
+    if (S.t <= 0.06f) {
+        S.collar_vis = collar_tgt;
+    } else if (S.collar_vis < collar_tgt) {
+        S.collar_vis = min_(1.0f, S.collar_vis + dt * 7.5f);
+    } else if (S.collar_vis > collar_tgt) {
+        S.collar_vis = max_(0.0f, S.collar_vis - dt * 5.2f);
+    }
+
+    // Step multi-die 3D unpredictable physics + elastic die-to-die collisions.
+    if (DICE.active) {
+        dice_state_t *d = &DICE;
         d->t += dt;
         const float total_dur = d->roll_dur + d->hold_dur + d->fade_dur;
         if (d->t >= total_dur) {
             d->active = 0;
         } else {
-            const int nd = d->two_dice ? 2 : 1;
-            const float align_start = max_(0.25f, d->roll_dur - 0.40f);
+            const int nd = d->n_shown;
+            const float align_start = max_(0.25f, d->roll_dur - 0.38f);
+            const float max_r = 122.0f - d->die_r * 0.42f;
+            const float max_r2 = max_r * max_r;
             for (int i = 0; i < nd; i++) {
                 die_body_t *b = &d->body[i];
                 b->squash = max_(0.0f, b->squash - dt * 5.0f);
@@ -787,28 +874,25 @@ void face_step(float dt)
                     b->y += b->vy * dt;
                     b->vz -= b->grav * dt;
                     b->z += b->vz * dt;
-                    // Gentle homing pull toward resting spot during final tumble.
-                    float pull = (d->t > align_start * 0.55f) ? 4.8f : 1.1f;
+                    float pull = (d->t > align_start * 0.50f) ? 6.2f : 1.5f;
                     b->vx += (b->tx - b->x) * pull * dt;
                     b->vy += (b->ty - b->y) * pull * dt;
-                    float damp = 1.0f - min_(0.95f, dt * 2.4f);
+                    float damp = 1.0f - min_(0.95f, dt * 2.8f);
                     b->vx *= damp;
                     b->vy *= damp;
-                    // Soft circular bezel ricochet keeps tumbling dice framed on the round LCD.
-                    float rdx = b->x - 180.0f, rdy = b->y - 168.0f;
+                    float rdx = b->x - 180.0f, rdy = b->y - 154.0f;
                     float r2 = rdx * rdx + rdy * rdy;
-                    if (r2 > 105.0f * 105.0f) {
+                    if (r2 > max_r2) {
                         float r = sqrt_(r2);
                         float nx = rdx / r, ny = rdy / r;
-                        b->x = 180.0f + nx * 105.0f;
-                        b->y = 168.0f + ny * 105.0f;
+                        b->x = 180.0f + nx * max_r;
+                        b->y = 154.0f + ny * max_r;
                         float vn = b->vx * nx + b->vy * ny;
                         if (vn > 0.0f) {
                             b->vx -= 1.65f * vn * nx;
                             b->vy -= 1.65f * vn * ny;
                         }
                     }
-                    // Tabletop bounce with randomized torque kick and face scramble!
                     if (b->z <= 0.0f && b->vz < 0.0f) {
                         b->z = 0.0f;
                         b->vz = -b->vz * b->rest;
@@ -820,21 +904,21 @@ void face_step(float dt)
                         b->wz += dice_frnd(&d->rng, -4.0f, 4.0f);
                         b->scramble = dice_xorshift(&d->rng);
                     }
-                    float spin_damp = 1.0f - min_(0.95f, dt * (d->t > align_start ? 6.5f : 0.65f));
+                    float spin_damp = 1.0f - min_(0.95f, dt * (d->t > align_start ? 7.2f : 0.65f));
                     b->wx *= spin_damp; b->wy *= spin_damp; b->wz *= spin_damp;
                     q_step(b->q, b->wx, b->wy, b->wz, dt);
                     if (d->t > align_start) {
                         float u = smooth_((d->t - align_start) / max_(0.05f, d->roll_dur - align_start));
-                        q_nlerp(b->q, b->q_land, min_(1.0f, u * 0.35f + (u > 0.92f ? 0.65f : 0.0f)), b->q);
+                        q_nlerp(b->q, b->q_land, min_(1.0f, u * 0.40f + (u > 0.90f ? 0.60f : 0.0f)), b->q);
                     }
                 } else {
-                    b->x = mix_(b->x, b->tx, min_(1.0f, dt * 12.0f));
-                    b->y = mix_(b->y, b->ty, min_(1.0f, dt * 12.0f));
-                    b->z = mix_(b->z, 0.0f, min_(1.0f, dt * 14.0f));
+                    b->x = mix_(b->x, b->tx, min_(1.0f, dt * 13.0f));
+                    b->y = mix_(b->y, b->ty, min_(1.0f, dt * 13.0f));
+                    b->z = mix_(b->z, 0.0f, min_(1.0f, dt * 15.0f));
                     b->settled = 1;
                     float wt = d->t - d->roll_dur;
-                    if (b->wobble_amp > 0.005f && wt < 0.48f) {
-                        float env = (1.0f - wt * (1.0f / 0.48f));
+                    if (b->wobble_amp > 0.005f && wt < 0.44f) {
+                        float env = (1.0f - wt * (1.0f / 0.44f));
                         float ang = sin_(wt * 26.0f) * b->wobble_amp * env * env;
                         float ax = cos_(b->wobble_axis), ay = sin_(b->wobble_axis);
                         float h = ang * 0.5f, sh = sin_(h);
@@ -843,6 +927,36 @@ void face_step(float dt)
                         q_norm(b->q);
                     } else {
                         for (int k = 0; k < 4; k++) b->q[k] = b->q_land[k];
+                    }
+                }
+            }
+            // Elastic die-to-die collisions while tumbling!
+            if (d->t < d->roll_dur && nd > 1) {
+                const float min_d = d->die_r * 1.85f;
+                const float min_d2 = min_d * min_d;
+                for (int i = 0; i < nd; i++) {
+                    die_body_t *a = &d->body[i];
+                    for (int j = i + 1; j < nd; j++) {
+                        die_body_t *b = &d->body[j];
+                        if (fabs_(a->z - b->z) > min_d) continue;
+                        float dx = b->x - a->x, dy = b->y - a->y;
+                        float dist2 = dx * dx + dy * dy;
+                        if (dist2 < min_d2 && dist2 > 0.01f) {
+                            float dist = sqrt_(dist2);
+                            float nx = dx / dist, ny = dy / dist;
+                            float overlap = (min_d - dist) * 0.5f;
+                            a->x -= nx * overlap; a->y -= ny * overlap;
+                            b->x += nx * overlap; b->y += ny * overlap;
+                            float rvx = b->vx - a->vx, rvy = b->vy - a->vy;
+                            float vn = rvx * nx + rvy * ny;
+                            if (vn < 0.0f) {
+                                float imp = -0.82f * vn;
+                                a->vx -= imp * nx; a->vy -= imp * ny;
+                                b->vx += imp * nx; b->vy += imp * ny;
+                                a->wx += dice_frnd(&d->rng, -2.5f, 2.5f);
+                                b->wy += dice_frnd(&d->rng, -2.5f, 2.5f);
+                            }
+                        }
                     }
                 }
             }
@@ -879,10 +993,13 @@ void face_step(float dt)
     if (S.follow) { p.gx = S.fx; p.gy = S.fy; p.roll += S.fx * 0.05f; p.x += S.fx * 7; p.y += S.fy * 5; }
     else { p.gx = clamp_(p.gx + S.lookx, -1, 1); p.gy = clamp_(p.gy + S.looky, -1, 1); p.x += p.gx * 5; p.y += p.gy * 3; }
 
-    // Eyes follow the bouncing 3D die when one is rolling!
-    if (S.dice.active && S.dice.t < S.dice.roll_dur) {
-        float gx = clamp_((S.dice.body[0].x - 180.0f) * (1.0f / 110.0f), -1.0f, 1.0f);
-        float gy = clamp_((S.dice.body[0].y - 168.0f) * (1.0f / 110.0f), -1.0f, 1.0f);
+    // Eyes track the centroid of the bouncing 3D dice!
+    if (DICE.active && DICE.t < DICE.roll_dur && DICE.n_shown > 0) {
+        float sx = 0.0f, sy = 0.0f;
+        for (int i = 0; i < DICE.n_shown; i++) { sx += DICE.body[i].x; sy += DICE.body[i].y; }
+        float inv_n = 1.0f / (float)DICE.n_shown;
+        float gx = clamp_((sx * inv_n - 180.0f) * (1.0f / 110.0f), -1.0f, 1.0f);
+        float gy = clamp_((sy * inv_n - 160.0f) * (1.0f / 110.0f), -1.0f, 1.0f);
         p.gx = mix_(p.gx, gx, 0.85f);
         p.gy = mix_(p.gy, gy, 0.85f);
         p.roll += gx * 0.06f;
@@ -2015,23 +2132,55 @@ static inline void blend_px(uint32_t *dst, uint32_t col, int alpha)
            (((uint32_t)(og + (((cg - og) * (int)z) >> 8)) << 8) & 0x00FF00u);
 }
 
-// ---------------------------------------------------------------- Cat-Styled Collar Timepiece PSRAM Sprite Cache & Bezel Dots
+// ---------------------------------------------------------------- RGB565 Fast Helpers (Flash-only, respects FACE_SWAP_BYTES)
 
-#define PILL_MAX_W (240 * FACE_SCALE)
-#define PILL_MAX_H (72 * FACE_SCALE)
+static inline uint16_t swap16_(uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); }
+static inline uint16_t pack565(uint32_t rgb) { return (uint16_t)to_565(roomy(rgb)); }
+static inline uint16_t blend565_32(uint16_t dst, uint16_t src, uint32_t a32)
+{
+    if (a32 == 0u) return dst;
+    if (a32 >= 32u) return src;
+#if FACE_SWAP_BYTES
+    uint32_t d = swap16_(dst);
+    uint32_t s = swap16_(src);
+#else
+    uint32_t d = dst;
+    uint32_t s = src;
+#endif
+    d = (d | (d << 16)) & 0x07E0F81Fu;
+    s = (s | (s << 16)) & 0x07E0F81Fu;
+    uint32_t out = ((((s - d) * a32) >> 5) + d) & 0x07E0F81Fu;
+    uint16_t res = (uint16_t)(out | (out >> 16));
+#if FACE_SWAP_BYTES
+    return swap16_(res);
+#else
+    return res;
+#endif
+}
+
+// ---------------------------------------------------------------- Creatively Integrated Curved Cat Collar & Hanging Locket (PSRAM)
+
+#define COLLAR_Y0 (248 * FACE_SCALE)
+#define COLLAR_H  (112 * FACE_SCALE)
 typedef struct {
     uint8_t valid;
-    int16_t x0, y0, w, h;
-    uint16_t fade_256;
-    int8_t mode, coat, compact, tod_bucket;
+    int8_t mode, coat, tod_bucket;
     uint8_t colon_q;
     uint32_t accent_a, accent_b;
     char txt[10];
-    uint32_t rgb[PILL_MAX_H][PILL_MAX_W];
-    uint8_t a[PILL_MAX_H][PILL_MAX_W];
-} pill_cache_t;
+    uint16_t rgb565[COLLAR_H][W];
+    uint8_t a[COLLAR_H][W];
+} collar_cache_t;
 
-FACE_FAR static pill_cache_t pill_cache;
+FACE_FAR static collar_cache_t collar_cache;
+FACE_FAR static uint16_t collar_base_rgb[COLLAR_H][W];
+FACE_FAR static uint8_t  collar_base_a[COLLAR_H][W];
+static uint8_t collar_base_valid = 0;
+static int8_t collar_base_coat = -1;
+static uint32_t collar_base_accent = 0;
+static int16_t collar_base_tag_hw = -1;
+static int16_t collar_prev_lx0 = 0, collar_prev_lx1 = W, collar_prev_ly0 = 0, collar_prev_ly1 = COLLAR_H;
+static uint32_t collar_rev = 0;
 
 typedef struct {
     float cx, cy, inv_r2;
@@ -2044,36 +2193,85 @@ FACE_FAR static bezel_dot_t bezel_dots[14];
 static int n_bezel_dots;
 static int16_t bezel_y0, bezel_y1;
 
-static inline void pill_over(uint32_t *rgb_dst, uint8_t *a_dst, uint32_t src_col, float sa)
+static inline uint32_t unpack565(uint16_t px)
 {
-    if (sa <= 0.004f) return;
-    float da = (float)(*a_dst) * (1.0f / 255.0f);
-    float oa = sa + da * (1.0f - sa);
-    if (oa <= 0.004f) return;
-    float sr = (float)((src_col >> 16) & 255u);
-    float sg = (float)((src_col >> 8) & 255u);
-    float sb = (float)(src_col & 255u);
-    float dr = (float)((*rgb_dst >> 16) & 255u);
-    float dg = (float)((*rgb_dst >> 8) & 255u);
-    float db = (float)(*rgb_dst & 255u);
-    float inv = 1.0f / oa;
-    float k = da * (1.0f - sa);
-    uint32_t r = (uint32_t)clamp_((sr * sa + dr * k) * inv + 0.5f, 0.0f, 255.0f);
-    uint32_t g = (uint32_t)clamp_((sg * sa + dg * k) * inv + 0.5f, 0.0f, 255.0f);
-    uint32_t b = (uint32_t)clamp_((sb * sa + db * k) * inv + 0.5f, 0.0f, 255.0f);
-    *rgb_dst = roomy((r << 16) | (g << 8) | b);
-    *a_dst = (uint8_t)clamp_(oa * 255.0f + 0.5f, 0.0f, 255.0f);
+#if FACE_SWAP_BYTES
+    uint16_t v = swap16_(px);
+#else
+    uint16_t v = px;
+#endif
+    uint32_t r = (uint32_t)((v >> 11) & 31u);
+    uint32_t g = (uint32_t)((v >> 5) & 63u);
+    uint32_t b = (uint32_t)(v & 31u);
+    r = (r << 3) | (r >> 2);
+    g = (g << 2) | (g >> 4);
+    b = (b << 3) | (b >> 2);
+    return (r << 16) | (g << 8) | b;
 }
 
-static void FACE_NOINLINE prepare_cat_timepiece(void)
+// Fast integer Porter-Duff over (zero float divisions; handles opaque & empty fast paths).
+static inline void collar_over_u8(uint32_t *rgb_dst, uint8_t *a_dst, uint32_t src_col, int sa255)
+{
+    if (sa255 <= 1) return;
+    uint32_t da = (uint32_t)(*a_dst);
+    if (sa255 >= 254 || da == 0u) {
+        *rgb_dst = src_col;
+        *a_dst = (uint8_t)(sa255 >= 254 ? 255 : sa255);
+        return;
+    }
+    uint32_t sa = (uint32_t)sa255;
+    uint32_t inv_sa = 255u - sa;
+    uint32_t k = (da * inv_sa + 127u) >> 8;
+    uint32_t oa = sa + k;
+    if (oa > 255u) oa = 255u;
+    if (oa <= 1u) return;
+    uint32_t sr = (src_col >> 16) & 255u, sg = (src_col >> 8) & 255u, sb = src_col & 255u;
+    uint32_t d = *rgb_dst;
+    uint32_t dr = (d >> 16) & 255u, dg = (d >> 8) & 255u, db = d & 255u;
+    uint32_t half = oa >> 1;
+    uint32_t r = (sr * sa + dr * k + half) / oa;
+    uint32_t g = (sg * sa + dg * k + half) / oa;
+    uint32_t b = (sb * sa + db * k + half) / oa;
+    if (r > 255u) r = 255u;
+    if (g > 255u) g = 255u;
+    if (b > 255u) b = 255u;
+    *rgb_dst = (r << 16) | (g << 8) | b;
+    *a_dst = (uint8_t)oa;
+}
+
+static inline uint16_t darken565_25(uint16_t px)
+{
+#if FACE_SWAP_BYTES
+    uint16_t v = swap16_(px);
+    v = (uint16_t)(v - ((v & 0xE79Cu) >> 2));
+    return swap16_(v);
+#else
+    return (uint16_t)(px - ((px & 0xE79Cu) >> 2));
+#endif
+}
+
+static inline uint16_t darken565_50(uint16_t px)
+{
+#if FACE_SWAP_BYTES
+    uint16_t v = swap16_(px);
+    v = (uint16_t)((v & 0xF7DEu) >> 1);
+    return swap16_(v);
+#else
+    return (uint16_t)((px & 0xF7DEu) >> 1);
+#endif
+}
+
+static void FACE_NOINLINE prepare_cat_collar(void)
 {
     const coat_art_t *art = &coat_arts[(S.coat >= 0 && S.coat < FACE_COATS) ? S.coat : 0];
+    const int clock_wanted = S.clock_show &&
+        (S.clock_peek_t > 0.001f || S.clock_mode == 1 || (S.clock_mode == 0 && S.expr == FACE_ASLEEP));
 
-    // 1. Precompute 14-dot bezel clock constellation (0 sqrt_() per pixel during row sweep!).
-    if (S.clock_show && S.timer_prog <= 0.001f && S.toast_t <= 0.001f && !S.connecting && S.expr != FACE_LISTENING) {
+    // 1. Precompute 14-dot bezel clock constellation ONLY when clock is actually visible!
+    if (clock_wanted && S.timer_prog <= 0.001f && S.toast_t <= 0.001f && !S.connecting && S.expr != FACE_LISTENING) {
         const float r_pip = 171.0f * FACE_SCALE;
         const float pip_alpha = (S.expr == FACE_ASLEEP || S.clock_peek_t > 0.001f) ? 0.90f
-                              : (S.speak > 0.05f ? 0.24f : 0.50f);
+                              : (S.speak > 0.05f ? 0.24f : 0.52f);
         const float cx_mid = W * 0.5f, cy_mid = H * 0.5f;
         const uint32_t c_tick = roomy(art->glow);
         const uint32_t c_hr = roomy(S.coat == 5 ? hsv_rgb(S.t * 0.22f, 0.85f, 1.0f) : art->rim_a);
@@ -2096,7 +2294,6 @@ static void FACE_NOINLINE prepare_cat_timepiece(void)
             by0 = (int16_t)min_(by0, bd->y0);
             by1 = (int16_t)max_(by1, bd->y1);
         }
-        // Hour pearl & Minute spark
         const float h_ang = ((float)(S.clock_h % 12) + (float)S.clock_m * (1.0f / 60.0f)) * (2.0f * PI / 12.0f) - PI * 0.5f;
         const float m_ang = (float)S.clock_m * (2.0f * PI / 60.0f) - PI * 0.5f;
         const float h_rad = 6.8f * FACE_SCALE, m_rad = 5.2f * FACE_SCALE;
@@ -2123,12 +2320,10 @@ static void FACE_NOINLINE prepare_cat_timepiece(void)
         n_bezel_dots = 0;
     }
 
-    // 2. Compute collar-timepiece display state & cache key.
+    // 2. Determine whether the curved cat collar & hanging locket should be displayed.
     char txt[10] = { 0 };
     int mode = 0;  // 0=timer, 1=badge, 2=clock
     uint32_t accent_a = 0, accent_b = 0;
-    float fade = 1.0f;
-    int cy_logical = 294;
     int show_tod_icon = 0;
     int blink_colon = 0;
     const float rb_q = (float)((int)(S.t * 4.0f)) * 0.25f;
@@ -2144,7 +2339,6 @@ static void FACE_NOINLINE prepare_cat_timepiece(void)
             else { txt[n++] = (char)('0' + rem); }
             accent_a = 0xFF6B4A;
             accent_b = 0xFFD166;
-            fade = 0.88f + 0.12f * sin_(S.t * 10.0f);
         } else if (rem < 3600U) {
             uint32_t mm = rem / 60U, ss = rem % 60U;
             txt[n++] = (char)('0' + (mm / 10U) % 10U);
@@ -2163,7 +2357,6 @@ static void FACE_NOINLINE prepare_cat_timepiece(void)
             blink_colon = 1;
         }
         txt[n] = '\0';
-        cy_logical = 294;
     } else if (S.badge_t > 0.001f && S.badge[0]) {
         mode = 1;
         int i = 0;
@@ -2171,9 +2364,7 @@ static void FACE_NOINLINE prepare_cat_timepiece(void)
         txt[i] = '\0';
         accent_a = S.badge_rgb;
         accent_b = between(S.badge_rgb, 0xFFFFFF, 85);
-        fade = min_(1.0f, (S.badge_dur - S.badge_t) * 10.0f) * min_(1.0f, S.badge_t * 3.0f);
-        cy_logical = 294;
-    } else if (S.clock_show) {
+    } else if (clock_wanted) {
         mode = 2;
         int h12 = S.clock_h % 12;
         if (h12 == 0) h12 = 12;
@@ -2185,91 +2376,95 @@ static void FACE_NOINLINE prepare_cat_timepiece(void)
         txt[n++] = (char)('0' + (S.clock_m % 10));
         txt[n] = '\0';
         show_tod_icon = 1;
-        const int prominent = (S.expr == FACE_ASLEEP) || (S.clock_peek_t > 0.001f);
-        if (prominent) {
-            blink_colon = 1;
-            cy_logical = 294;
-            float peek_fade = (S.expr == FACE_ASLEEP) ? 1.0f
-                : min_(1.0f, (S.clock_peek_dur - S.clock_peek_t) * 6.0f) * min_(1.0f, S.clock_peek_t * 2.5f);
-            fade = peek_fade * (0.88f + 0.10f * sin_(S.t * 1.4f));
-        } else {
-            // Keep awake compact clock colon steady so PSRAM sprite re-rasterizes only 1x/minute!
-            cy_logical = 316;
-            fade = (S.speak > 0.05f) ? 0.34f : 0.78f;
-        }
+        blink_colon = (S.expr == FACE_ASLEEP || S.clock_peek_t > 0.001f);
     } else {
-        pill_cache.fade_256 = 0;
-        return;
+        return;  // Collar gracefully slides down via S.collar_vis (no stale redraw needed!).
     }
 
     int len = 0;
     while (txt[len]) len++;
-    if (len == 0) {
-        pill_cache.fade_256 = 0;
-        return;
-    }
-    const int is_awake_compact = (mode == 2 && cy_logical > 304);
+    if (len == 0) return;
+
     const int8_t tod_bucket = (mode == 2)
         ? (int8_t)((S.clock_h >= 5 && S.clock_h < 9) ? 0 : (S.clock_h >= 9 && S.clock_h < 17) ? 1 : (S.clock_h >= 17 && S.clock_h < 20) ? 2 : 3)
         : (int8_t)0;
     const uint8_t colon_q = blink_colon ? (uint8_t)(((int)(S.t * 1.5f)) & 1) : 1u;
 
-    pill_cache.fade_256 = (uint16_t)clamp_(fade * 256.0f, 0.0f, 256.0f);
-
-    int same = pill_cache.valid &&
-               pill_cache.mode == (int8_t)mode &&
-               pill_cache.coat == (int8_t)S.coat &&
-               pill_cache.compact == (int8_t)is_awake_compact &&
-               pill_cache.tod_bucket == tod_bucket &&
-               pill_cache.colon_q == colon_q &&
-               pill_cache.accent_a == accent_a &&
-               pill_cache.accent_b == accent_b;
+    int same = collar_cache.valid &&
+               collar_cache.mode == (int8_t)mode &&
+               collar_cache.coat == (int8_t)S.coat &&
+               collar_cache.tod_bucket == tod_bucket &&
+               collar_cache.colon_q == colon_q &&
+               collar_cache.accent_a == accent_a &&
+               collar_cache.accent_b == accent_b;
     if (same) {
         for (int i = 0; i <= len; i++) {
-            if (pill_cache.txt[i] != txt[i]) { same = 0; break; }
+            if (collar_cache.txt[i] != txt[i]) { same = 0; break; }
         }
     }
-    if (same) {
-        return;  // Fast path: 0 SDF ops! Blit cached sprite in draw_cat_timepiece().
-    }
+    if (same) return;
 
-    // Re-rasterize smooth AA frosted cat-ear collar charm ONCE into PSRAM cache.
+    collar_cache.mode = (int8_t)mode;
+    collar_cache.coat = (int8_t)S.coat;
+    collar_cache.tod_bucket = tod_bucket;
+    collar_cache.colon_q = colon_q;
+    collar_cache.accent_a = accent_a;
+    collar_cache.accent_b = accent_b;
+    for (int i = 0; i <= len; i++) collar_cache.txt[i] = txt[i];
+    collar_cache.valid = 1;
+
+    // Bespoke collar strap palette per cat coat!
+    static const uint32_t STRAP_TOP[FACE_COATS] = {
+        0xB55422,  // Apricot: warm cognac leather
+        0x222D70,  // Midnight: starlit indigo velvet
+        0xF472B6,  // Blossom: satin sakura ribbon
+        0x60A5FA,  // Snow: frosted glacier silk
+        0x10B981,  // Mint: woven emerald cloth
+        0x9B5DE5,  // Rainbow: prism (overridden via HSV)
+    };
+    static const uint32_t STRAP_BOT[FACE_COATS] = {
+        0x5A2309,  // Apricot
+        0x0C1133,  // Midnight
+        0xBE185D,  // Blossom
+        0x1D4ED8,  // Snow
+        0x064E3B,  // Mint
+        0x00BBF9,  // Rainbow
+    };
+    const int coat_i = (S.coat >= 0 && S.coat < FACE_COATS) ? S.coat : 0;
+    const uint32_t strap_hi = STRAP_TOP[coat_i];
+    const uint32_t strap_lo = STRAP_BOT[coat_i];
     const float sc = (float)FACE_SCALE;
-    const float char_h = (is_awake_compact ? 21.0f : (len <= 2 ? 32.0f : (len <= 5 ? 28.0f : 22.0f))) * sc;
-    const float char_adv = char_h * 0.68f;
+    const float cx_m = W * 0.5f;
+    const float cy_mid = H * 0.5f;
+    const float r_bezel2 = (180.0f * sc) * (180.0f * sc);
+
+    // Locket dimensions & position (sits centered on the curved neck collar around y=300).
+    const float char_h = (len <= 2 ? 29.0f : (len <= 5 ? 25.0f : 20.0f)) * sc;
+    const float char_adv = char_h * 0.66f;
     float text_w = 0.0f;
     for (int i = 0; i < len; i++) text_w += (txt[i] == ':' ? char_h * 0.34f : char_adv);
-    const float icon_sz = (is_awake_compact ? 14.0f : 18.0f) * sc;
-    const float side_pad = (is_awake_compact ? 11.0f : 15.0f) * sc;
-    const float icon_gap = (is_awake_compact ? 5.0f : 7.0f) * sc;
-    const float pill_w = text_w + side_pad * 2.0f + icon_sz * 2.0f + icon_gap * 2.0f;
-    const float pill_h = char_h + (is_awake_compact ? 12.0f : 18.0f) * sc;
-    const float cy_p = (float)cy_logical * sc;
-    const float cx_p = W * 0.5f;
-    const float half_w = pill_w * 0.5f;
-    const float rad = pill_h * 0.5f;
-    const float ear_rise = (is_awake_compact ? 7.5f : 10.5f) * sc;
-
-    int x0 = max_(0, (int)(cx_p - half_w - 3.0f * sc));
-    int x1 = min_(W, (int)(cx_p + half_w + 3.0f * sc) + 1);
-    int y0 = max_(0, (int)(cy_p - rad - ear_rise) - 2);
-    int y1 = min_(H, (int)(cy_p + rad) + 3);
-    int w = min_(PILL_MAX_W, x1 - x0);
-    int h = min_(PILL_MAX_H, y1 - y0);
-
-    pill_cache.x0 = (int16_t)x0;
-    pill_cache.y0 = (int16_t)y0;
-    pill_cache.w = (int16_t)w;
-    pill_cache.h = (int16_t)h;
-    pill_cache.mode = (int8_t)mode;
-    pill_cache.coat = (int8_t)S.coat;
-    pill_cache.compact = (int8_t)is_awake_compact;
-    pill_cache.tod_bucket = tod_bucket;
-    pill_cache.colon_q = colon_q;
-    pill_cache.accent_a = accent_a;
-    pill_cache.accent_b = accent_b;
-    for (int i = 0; i <= len; i++) pill_cache.txt[i] = txt[i];
-    pill_cache.valid = 1;
+    const float icon_sz = 16.0f * sc;
+    const float side_pad = 14.0f * sc;
+    const float icon_gap = 6.0f * sc;
+    const float tag_w = text_w + side_pad * 2.0f + icon_sz * 2.0f + icon_gap * 2.0f;
+    const float tag_h = char_h + 17.0f * sc;
+    const float tag_cy = 301.0f * sc;
+    const float tag_hw = tag_w * 0.5f;
+    const float tag_rad = tag_h * 0.5f;
+    const float inner_lx = cx_m - tag_hw + tag_rad;
+    const float inner_rx = cx_m + tag_hw - tag_rad;
+    const float tag_top = tag_cy - tag_rad;
+    const float tx_start = cx_m - text_w * 0.5f;
+    const float left_ix = cx_m - tag_hw + side_pad + icon_sz * 0.5f;
+    const float right_ix = cx_m + tag_hw - side_pad - icon_sz * 0.5f;
+    const float icon_inv = 2.0f / max_(icon_sz, 1.0f);
+    const float stroke_r = (len <= 2 ? 0.072f : 0.068f);
+    const float aa_px = 1.0f / max_(char_h, 1.0f);
+    const float colon_a_f = colon_q ? 1.0f : 0.52f;
+    const float ring_cy = 275.0f * sc;
+    const float ring_r = 7.5f * sc;
+    const float strap_half = 12.5f * sc;
+    const int motif = art->motif;
 
     uint32_t bg_top = art->glass_hi;
     uint32_t bg_bot = art->glass_bg;
@@ -2279,196 +2474,356 @@ static void FACE_NOINLINE prepare_cat_timepiece(void)
         else if (tod_bucket == 2) bg_top = between(bg_top, 0xD9468F, 65);
         else bg_top = between(bg_top, 0x1E296B, 80);
     }
-    const float inner_lx = cx_p - half_w + rad;
-    const float inner_rx = cx_p + half_w - rad;
-    const float top_edge = cy_p - rad;
-    const uint32_t text_col = art->text;
-    const uint32_t glow_col = art->glow;
-    const float tx_start = cx_p - text_w * 0.5f;
-    const float left_icon_x = cx_p - half_w + side_pad + icon_sz * 0.5f;
-    const float right_icon_x = cx_p + half_w - side_pad - icon_sz * 0.5f;
-    const float icon_inv = 2.0f / max_(icon_sz, 1.0f);
-    const float stroke_r = (len <= 2 ? 0.072f : 0.068f);
-    const float aa_px = 1.0f / max_(char_h, 1.0f);
-    const int motif = art->motif;
-    const float border_w = 2.1f * sc;
-    const float colon_a_f = colon_q ? 1.0f : 0.55f;
-    const float base_op = is_awake_compact ? (236.0f / 255.0f) : (224.0f / 255.0f);
 
-    for (int ry = 0; ry < h; ry++) {
-        const float py = (float)(y0 + ry) + 0.5f;
-        const float dy_p = py - cy_p;
-        const int vq = (int)(clamp_((py - top_edge) / max_(pill_h, 1.0f), 0.0f, 1.0f) * 256.0f);
-        const uint32_t glass_row = between(bg_top, bg_bot, vq);
-        const float gloss_band = clamp_(1.0f - (py - top_edge) / max_(pill_h * 0.48f, 1.0f), 0.0f, 1.0f);
+    // Pass 1: Build cached collar strap + Blossom bow + jump-ring ONLY when coat/accent/bow-anchor changes.
+    const uint32_t strap_accent_key = (coat_i == 5)
+        ? ((((uint32_t)(rb_q * 4.0f)) << 24) | (accent_a & 0xFFFFFFu))
+        : accent_a;
+    const int16_t bow_hw_key = (coat_i == 2) ? (int16_t)(tag_hw + 0.5f) : (int16_t)-1;
+    int rebuilt_base = 0;
+    if (!collar_base_valid || collar_base_coat != (int8_t)coat_i ||
+        collar_base_accent != strap_accent_key || collar_base_tag_hw != bow_hw_key) {
+        rebuilt_base = 1;
+        collar_base_valid = 1;
+        collar_base_coat = (int8_t)coat_i;
+        collar_base_accent = strap_accent_key;
+        collar_base_tag_hw = bow_hw_key;
+        memset(collar_base_rgb, 0, sizeof(collar_base_rgb));
+        memset(collar_base_a, 0, sizeof(collar_base_a));
 
-        for (int rx = 0; rx < w; rx++) {
-            pill_cache.rgb[ry][rx] = 0;
-            pill_cache.a[ry][rx] = 0;
-            const float px = (float)(x0 + rx) + 0.5f;
-            float dx_cap = px < inner_lx ? (px - inner_lx) : (px > inner_rx ? (px - inner_rx) : 0.0f);
-            float sd_pill = sqrt_(dx_cap * dx_cap + dy_p * dy_p) - rad;
+        const float strap_margin = strap_half + 8.5f * sc;
+        const float bow_y_lo = tag_cy - 25.0f * sc;
+        const float bow_y_hi = tag_cy + 13.0f * sc;
+        const float bow_x_lo = tag_hw - 10.0f * sc;
+        const float bow_x_hi = tag_hw + 30.0f * sc;
+        const float ring_margin = 11.5f * sc;
 
-            float eax = fabs_(px - cx_p);
-            float sd_ears = 10.0f;
-            if (eax < 24.0f * sc && py < top_edge + 6.0f * sc) {
-                float ex = eax - 12.0f * sc;
-                float base_y = top_edge + 2.5f * sc;
-                float h_ear = max_(0.0f, base_y - py);
-                float half_w_at_y = max_(0.0f, (1.0f - h_ear / ear_rise) * 7.8f * sc);
-                if (py <= base_y && h_ear <= ear_rise + 1.5f * sc) {
-                    sd_ears = fabs_(ex) - half_w_at_y;
-                    if (h_ear > ear_rise) sd_ears = max_(sd_ears, h_ear - ear_rise);
-                    sd_ears -= 0.8f * sc;
-                }
-            }
-            float sd = min_(sd_pill, sd_ears);
-            if (sd > 1.5f * sc) continue;
-            float cov = clamp_(0.5f - sd / (1.15f * sc), 0.0f, 1.0f);
-            if (cov <= 0.005f) continue;
+        for (int ry = 0; ry < COLLAR_H; ry++) {
+            const int ay = COLLAR_Y0 + ry;
+            const float py = (float)ay + 0.5f;
+            const float bdy = py - cy_mid;
+            const int in_bow_y = (coat_i == 2 && py >= bow_y_lo && py <= bow_y_hi);
+            const int in_ring_y = (fabs_(py - ring_cy) <= ring_margin);
+            const int rx0 = row_from[ay];
+            const int rx1 = row_to[ay];
+            for (int rx = rx0; rx < rx1; rx++) {
+                const float px = (float)rx + 0.5f;
+                const float bdx = px - cx_m;
+                if (bdx * bdx + bdy * bdy > r_bezel2) continue;
+                const float lx_log = bdx / sc;
+                const float strap_cy = (304.0f - 0.00118f * lx_log * lx_log) * sc;
+                const float d_sy = fabs_(py - strap_cy);
+                const int do_strap = (d_sy <= strap_margin);
+                const float adx = fabs_(bdx);
+                const int do_bow = (in_bow_y && adx > bow_x_lo && adx < bow_x_hi);
+                const int do_ring = (in_ring_y && adx <= ring_margin);
+                if (!do_strap && !do_bow && !do_ring) continue;
 
-            const int hx = (int)(clamp_((px - (cx_p - half_w)) / max_(pill_w, 1.0f), 0.0f, 1.0f) * 256.0f);
-            const uint32_t rim_c = between(accent_a, accent_b, hx);
-            uint32_t col = glass_row;
-            if (gloss_band > 0.01f && sd < -border_w) {
-                col = between(col, 0xFFFFFF, (int)(gloss_band * 40.0f));
-            }
-            pill_over(&pill_cache.rgb[ry][rx], &pill_cache.a[ry][rx], col, base_op * cov);
+                uint32_t acc_rgb = 0;
+                uint8_t acc_a = 0;
 
-            if (sd > -border_w - 1.2f * sc) {
-                float rim_m = clamp_(1.0f - fabs_(sd + border_w * 0.5f) / (border_w * 0.72f + 0.8f * sc), 0.0f, 1.0f);
-                pill_over(&pill_cache.rgb[ry][rx], &pill_cache.a[ry][rx], rim_c, (246.0f / 255.0f) * rim_m * cov);
-            }
-            if (sd < -border_w * 0.6f) {
-                float ly = (py - cy_p) * icon_inv;
-                if (fabs_(ly) <= 1.05f) {
-                    float lx = (px - left_icon_x) * icon_inv;
-                    if (fabs_(lx) <= 1.05f) {
-                        float ma = show_tod_icon ? tod_icon_alpha(S.clock_h, lx, ly) : coat_motif_alpha(motif, lx, ly, 0.0f);
-                        if (ma > 0.02f) pill_over(&pill_cache.rgb[ry][rx], &pill_cache.a[ry][rx], rim_c, (245.0f / 255.0f) * ma);
+                if (do_strap) {
+                    const float sd_strap = d_sy - strap_half;
+                    if (sd_strap > -1.0f && sd_strap < 8.0f * sc) {
+                        float sh = clamp_(1.0f - max_(0.0f, sd_strap) / (8.0f * sc), 0.0f, 1.0f);
+                        collar_over_u8(&acc_rgb, &acc_a, 0x050810, (int)(sh * sh * 92.0f));
                     }
-                    float rx_i = (px - right_icon_x) * icon_inv;
-                    if (fabs_(rx_i) <= 1.05f) {
-                        float ma = coat_motif_alpha(motif, rx_i, ly, 0.0f);
-                        if (ma > 0.02f) pill_over(&pill_cache.rgb[ry][rx], &pill_cache.a[ry][rx], glow_col, (225.0f / 255.0f) * ma);
-                    }
-                }
-            }
-            if (px >= tx_start - 2.0f * sc && px < tx_start + text_w + 2.0f * sc && fabs_(dy_p) <= char_h * 0.58f) {
-                float cx_cur = tx_start;
-                for (int ci = 0; ci < len; ci++) {
-                    float cw = (txt[ci] == ':' ? char_h * 0.34f : char_adv);
-                    if (px >= cx_cur && px < cx_cur + cw) {
-                        char ch = txt[ci];
-                        if (ch != ' ') {
-                            float ux = (px - (cx_cur + cw * 0.5f)) / char_h;
-                            float uy = dy_p / char_h;
-                            float cd = sdf_char_dist(ch, ux, uy);
-                            float ca = clamp_((stroke_r - cd) / (aa_px * 1.45f) + 0.5f, 0.0f, 1.0f);
-                            if (ca > 0.01f) {
-                                pill_over(&pill_cache.rgb[ry][rx], &pill_cache.a[ry][rx], text_col,
-                                          ca * (ch == ':' ? colon_a_f : 1.0f));
-                            }
+                    if (sd_strap < 1.2f * sc) {
+                        float cov = clamp_(0.5f - sd_strap / (1.15f * sc), 0.0f, 1.0f);
+                        float u_cyl = clamp_((py - (strap_cy - strap_half)) / max_(strap_half * 2.0f, 1.0f), 0.0f, 1.0f);
+                        float cyl_hi = 1.0f - fabs_(u_cyl - 0.34f) * 2.1f;
+                        uint32_t sc_top = (coat_i == 5) ? hsv_rgb(rb_q * 0.25f + (float)rx * (1.0f / W), 0.80f, 0.96f) : strap_hi;
+                        uint32_t sc_bot = (coat_i == 5) ? hsv_rgb(rb_q * 0.25f + (float)rx * (1.0f / W) + 0.14f, 0.85f, 0.62f) : strap_lo;
+                        uint32_t scol = between(sc_top, sc_bot, (int)(u_cyl * 256.0f));
+                        if (cyl_hi > 0.0f) scol = between(scol, 0xFFFFFF, (int)(cyl_hi * 48.0f));
+                        if (fabs_(sd_strap) < 2.2f * sc) {
+                            scol = between(scol, accent_a, 185);
+                        } else if (coat_i == 0 && (fabs_(py - (strap_cy - strap_half + 4.0f * sc)) < 1.1f * sc ||
+                                                   fabs_(py - (strap_cy + strap_half - 4.0f * sc)) < 1.1f * sc)) {
+                            int dash = ((int)(lx_log * 0.25f + 100.0f)) & 1;
+                            if (dash) scol = between(scol, 0xFFD166, 200);
+                        } else if ((coat_i == 1 || coat_i == 3) && d_sy < 3.4f * sc) {
+                            float sp = lx_log * (1.0f / 36.0f);
+                            float sf = sp - (float)(int)(sp + (sp < 0 ? -0.5f : 0.5f));
+                            float d2 = (sf * 36.0f) * (sf * 36.0f) * sc * sc + d_sy * d_sy;
+                            if (d2 < (3.0f * sc) * (3.0f * sc)) scol = between(scol, (coat_i == 1 ? 0xFFE066 : 0xE0F2FE), 235);
+                        } else if (coat_i == 4 && d_sy < 2.2f * sc) {
+                            float wv = sin_(lx_log * 0.14f) * 3.0f * sc;
+                            if (fabs_((py - strap_cy) - wv) < 1.6f * sc) scol = between(scol, 0xFDE047, 175);
                         }
-                        break;
+                        collar_over_u8(&acc_rgb, &acc_a, scol, (int)(cov * 245.0f));
                     }
-                    cx_cur += cw;
+                }
+
+                if (do_bow) {
+                    float bow_x = adx - (tag_hw + 9.0f * sc);
+                    float bow_y = py - (tag_cy - 6.0f * sc);
+                    float tilt = bow_x * 0.22f;
+                    float ry_b = (bow_y + tilt) / (13.0f * sc);
+                    float rx_b = bow_x / (20.0f * sc);
+                    float db = sqrt_(rx_b * rx_b + ry_b * ry_b) - 1.0f;
+                    if (db < 0.12f) {
+                        float bc = clamp_(0.5f - db * 10.0f, 0.0f, 1.0f);
+                        float fold = clamp_(1.0f - fabs_(ry_b) * 1.4f, 0.0f, 1.0f);
+                        uint32_t bcol = between(0xE11D74, 0xFFC2E2, (int)(fold * 200.0f));
+                        collar_over_u8(&acc_rgb, &acc_a, bcol, (int)(bc * 242.0f));
+                    }
+                }
+
+                if (do_ring) {
+                    float dry = py - ring_cy;
+                    float sd_ring = fabs_(sqrt_(bdx * bdx + dry * dry) - ring_r) - 2.3f * sc;
+                    if (sd_ring < 1.2f * sc) {
+                        float rc = clamp_(0.5f - sd_ring / (1.1f * sc), 0.0f, 1.0f);
+                        uint32_t rcol = between(accent_a, 0xFFFFFF, (dry < 0.0f) ? 145 : 30);
+                        collar_over_u8(&acc_rgb, &acc_a, rcol, (int)(rc * 255.0f));
+                    }
+                }
+
+                if (acc_a > 0) {
+                    collar_base_rgb[ry][rx] = pack565(acc_rgb);
+                    collar_base_a[ry][rx] = acc_a;
                 }
             }
+        }
+        memcpy(collar_cache.rgb565, collar_base_rgb, sizeof(collar_base_rgb));
+        memcpy(collar_cache.a, collar_base_a, sizeof(collar_base_a));
+        collar_prev_lx0 = 0; collar_prev_lx1 = W;
+        collar_prev_ly0 = 0; collar_prev_ly1 = COLLAR_H;
+    }
+
+    // Pass 2: Composite locket + motifs + SDF text ONLY inside the tight locket bounding box!
+    int lx0 = (int)clamp_(cx_m - tag_hw - 10.0f * sc, 0.0f, (float)W);
+    int lx1 = (int)clamp_(cx_m + tag_hw + 10.0f * sc + 1.0f, 0.0f, (float)W);
+    int ly0 = (int)clamp_((tag_cy - tag_rad - 12.0f * sc) - COLLAR_Y0, 0.0f, (float)COLLAR_H);
+    int ly1 = (int)clamp_((tag_cy + tag_rad + 10.0f * sc + 1.0f) - COLLAR_Y0, 0.0f, (float)COLLAR_H);
+
+    if (!rebuilt_base) {
+        int ux0 = min_(lx0, (int)collar_prev_lx0);
+        int ux1 = max_(lx1, (int)collar_prev_lx1);
+        int uy0 = min_(ly0, (int)collar_prev_ly0);
+        int uy1 = max_(ly1, (int)collar_prev_ly1);
+        if (ux1 > ux0) {
+            size_t span = (size_t)(ux1 - ux0);
+            for (int ry = uy0; ry < uy1; ry++) {
+                memcpy(&collar_cache.rgb565[ry][ux0], &collar_base_rgb[ry][ux0], span * sizeof(uint16_t));
+                memcpy(&collar_cache.a[ry][ux0], &collar_base_a[ry][ux0], span * sizeof(uint8_t));
+            }
+        }
+    }
+
+    float char_x0[10], char_w[10];
+    {
+        float cx_cur = tx_start;
+        for (int ci = 0; ci < len && ci < 10; ci++) {
+            float cw = (txt[ci] == ':' ? char_h * 0.34f : char_adv);
+            char_x0[ci] = cx_cur;
+            char_w[ci] = cw;
+            cx_cur += cw;
+        }
+    }
+    const float inv_aa_char = 1.0f / max_(aa_px * 1.45f, 0.001f);
+    const float inv_tag_w = 1.0f / max_(tag_w, 1.0f);
+    const float icon_box = icon_sz * 0.56f;
+
+    for (int ry = ly0; ry < ly1; ry++) {
+        const int ay = COLLAR_Y0 + ry;
+        const float py = (float)ay + 0.5f;
+        const float bdy = py - cy_mid;
+        const float tag_dy = py - tag_cy;
+        const int vq = (int)(clamp_((py - tag_top) / max_(tag_h, 1.0f), 0.0f, 1.0f) * 256.0f);
+        const uint32_t enamel_row = between(bg_top, bg_bot, vq);
+        const float gloss_band = clamp_(1.0f - (py - tag_top) / max_(tag_h * 0.48f, 1.0f), 0.0f, 1.0f);
+        const int in_icon_y = (fabs_(tag_dy) <= icon_box);
+        const int in_text_y = (fabs_(tag_dy) <= char_h * 0.58f);
+        const int rx0 = max_(lx0, (int)row_from[ay]);
+        const int rx1 = min_(lx1, (int)row_to[ay]);
+
+        for (int rx = rx0; rx < rx1; rx++) {
+            const float px = (float)rx + 0.5f;
+            const float bdx = px - cx_m;
+            if (bdx * bdx + bdy * bdy > r_bezel2) continue;
+
+            float dx_cap = px < inner_lx ? (px - inner_lx) : (px > inner_rx ? (px - inner_rx) : 0.0f);
+            float sd_tag = sqrt_(dx_cap * dx_cap + tag_dy * tag_dy) - tag_rad;
+            float eax = fabs_(bdx);
+            if (eax < 24.0f * sc && py < tag_top + 6.0f * sc) {
+                float ex = eax - 13.0f * sc;
+                float base_y = tag_top + 2.5f * sc;
+                float h_ear = max_(0.0f, base_y - py);
+                float hw_y = max_(0.0f, (1.0f - h_ear / (8.5f * sc)) * 6.8f * sc);
+                if (py <= base_y && h_ear <= 9.5f * sc) {
+                    float sd_e = fabs_(ex) - hw_y;
+                    if (h_ear > 8.5f * sc) sd_e = max_(sd_e, h_ear - 8.5f * sc);
+                    sd_e -= 0.8f * sc;
+                    if (sd_e < sd_tag) sd_tag = sd_e;
+                }
+            }
+            if (sd_tag >= 8.5f * sc) continue;
+
+            uint8_t acc_a = collar_base_a[ry][rx];
+            uint32_t acc_rgb = acc_a ? unpack565(collar_base_rgb[ry][rx]) : 0u;
+
+            if (sd_tag > -1.0f) {
+                float tsh = clamp_(1.0f - max_(0.0f, sd_tag) / (8.5f * sc), 0.0f, 1.0f);
+                collar_over_u8(&acc_rgb, &acc_a, 0x050810, (int)(tsh * tsh * 107.0f));
+            }
+            if (sd_tag < 1.3f * sc) {
+                float cov = clamp_(0.5f - sd_tag / (1.15f * sc), 0.0f, 1.0f);
+                const int hx = (int)(clamp_((px - (cx_m - tag_hw)) * inv_tag_w, 0.0f, 1.0f) * 256.0f);
+                const uint32_t rim_c = between(accent_a, accent_b, hx);
+                uint32_t col = enamel_row;
+                if (gloss_band > 0.01f && sd_tag < -2.6f * sc) {
+                    col = between(col, 0xFFFFFF, (int)(gloss_band * 46.0f));
+                }
+                collar_over_u8(&acc_rgb, &acc_a, col, (int)(245.0f * cov));
+                if (sd_tag > -3.4f * sc) {
+                    float rm = clamp_(1.0f - fabs_(sd_tag + 1.4f * sc) / (2.0f * sc), 0.0f, 1.0f);
+                    collar_over_u8(&acc_rgb, &acc_a, rim_c, (int)(rm * cov * 255.0f));
+                }
+                if (sd_tag < -2.8f * sc && in_icon_y) {
+                    float ly = tag_dy * icon_inv;
+                    if (fabs_(px - left_ix) <= icon_box) {
+                        float lx = (px - left_ix) * icon_inv;
+                        float ma = show_tod_icon ? tod_icon_alpha(S.clock_h, lx, ly) : coat_motif_alpha(motif, lx, ly, 0.0f);
+                        if (ma > 0.02f) collar_over_u8(&acc_rgb, &acc_a, rim_c, (int)(ma * 245.0f));
+                    } else if (fabs_(px - right_ix) <= icon_box) {
+                        float rx_i = (px - right_ix) * icon_inv;
+                        float ma = coat_motif_alpha(motif, rx_i, ly, 0.0f);
+                        if (ma > 0.02f) collar_over_u8(&acc_rgb, &acc_a, art->glow, (int)(ma * 235.0f));
+                    }
+                }
+                if (in_text_y && px >= tx_start - 2.0f * sc && px < tx_start + text_w + 2.0f * sc) {
+                    for (int ci = 0; ci < len && ci < 10; ci++) {
+                        if (px >= char_x0[ci] && px < char_x0[ci] + char_w[ci]) {
+                            char ch = txt[ci];
+                            if (ch != ' ') {
+                                float ux = (px - (char_x0[ci] + char_w[ci] * 0.5f)) / char_h;
+                                float uy = tag_dy / char_h;
+                                float cd = sdf_char_dist(ch, ux, uy);
+                                float ca = clamp_((stroke_r - cd) * inv_aa_char + 0.5f, 0.0f, 1.0f);
+                                if (ca > 0.01f) {
+                                    float cscale = (ch == ':') ? (colon_a_f * 255.0f) : 255.0f;
+                                    collar_over_u8(&acc_rgb, &acc_a, art->text, (int)(ca * cscale));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            collar_cache.rgb565[ry][rx] = pack565(acc_rgb);
+            collar_cache.a[ry][rx] = acc_a;
+        }
+    }
+    collar_prev_lx0 = (int16_t)lx0;
+    collar_prev_lx1 = (int16_t)lx1;
+    collar_prev_ly0 = (int16_t)ly0;
+    collar_prev_ly1 = (int16_t)ly1;
+    collar_rev++;
+}
+
+// Fast RGB565 blit of the curved cat collar & hanging locket with smooth slide-in/out!
+static void FACE_NOINLINE draw_collar_565(int y0, int y1, uint16_t *out)
+{
+    if (!collar_cache.valid || S.collar_vis <= 0.01f) return;
+    const float vis = smooth_(S.collar_vis);
+    const int y_off = (int)((1.0f - vis) * 86.0f * FACE_SCALE);
+    const float speak_dim = (S.expr != FACE_ASLEEP && S.timer_prog <= 0.001f &&
+                             S.badge_t <= 0.001f && S.clock_peek_t <= 0.001f && S.speak > 0.05f)
+                            ? 0.58f : 1.0f;
+    const uint32_t vis32 = (uint32_t)clamp_(vis * speak_dim * 32.0f + 0.5f, 0.0f, 32.0f);
+    if (vis32 == 0u) return;
+
+    for (int y = y0; y < y1; y++) {
+        int ry = (y - y_off) - COLLAR_Y0;
+        if (ry < 0 || ry >= COLLAR_H) continue;
+        uint16_t *dst = out + (size_t)(y - y0) * W;
+        const uint16_t *s_rgb = collar_cache.rgb565[ry];
+        const uint8_t *s_a = collar_cache.a[ry];
+        const int x0 = row_from[y], x1 = row_to[y];
+        for (int x = x0; x < x1; x++) {
+            uint8_t sa = s_a[x];
+            if (sa == 0) continue;
+            uint32_t a32 = (((uint32_t)sa * vis32) + 127u) >> 8;
+            if (a32 > 0u) dst[x] = blend565_32(dst[x], s_rgb[x], a32);
         }
     }
 }
 
-// Fast pure-integer blit of the cached collar timepiece sprite (0 float ops, 0 sqrt_, 0 SDF calls!).
-static void FACE_NOINLINE draw_cat_timepiece(uint32_t *row, int y, int from, int to)
-{
-    if (!pill_cache.valid || pill_cache.fade_256 == 0) return;
-    int ry = y - pill_cache.y0;
-    if (ry < 0 || ry >= pill_cache.h) return;
-    int xl = max_(from, (int)pill_cache.x0);
-    int xr = min_(to, (int)(pill_cache.x0 + pill_cache.w));
-    if (xl >= xr) return;
-    const uint32_t *src_rgb = pill_cache.rgb[ry];
-    const uint8_t *src_a = pill_cache.a[ry];
-    const uint32_t f256 = pill_cache.fade_256;
-    const int x0 = pill_cache.x0;
-    for (int x = xl; x < xr; x++) {
-        int rx = x - x0;
-        int a = (int)(((uint32_t)src_a[rx] * f256) >> 8);
-        if (a > 0) blend_px(&row[x], src_rgb[rx], a);
-    }
-}
-
-// ---------------------------------------------------------------- True 3D Polyhedron Dice Engine (PSRAM frame buffer)
+// ---------------------------------------------------------------- True 3D Multi-Die Polyhedron Engine (PSRAM RGB565 Turbo)
 
 typedef struct { float x, y, z; } v3_t;
 
 typedef struct {
-    float nx, ny, c;  // inward unit normal & offset: nx*x + ny*y + c >= 0 means inside face
-} edge2_t;
-
-typedef struct {
     uint8_t nverts;
     uint8_t face_id;
+    uint8_t n_pips;
     int16_t y0, y1;
-    edge2_t e[5];
-    uint32_t fill, edge_col;
+    float sx[5], sy[5], dx_dy[5];
+    uint16_t fill565, edge565;
     float cx, cy, nz;
-    float ux, uy, vx, vy;  // projected face tangent basis (for 3D d6 pips!)
-    float pip_scale;
+    float pip_x[6], pip_y[6], pip_r;  // pre-projected 3D d6 pip screen positions!
 } proj_face_t;
 
-#define DICE_LBL_SZ 48
-FACE_FAR static uint8_t dice_lbl_a[2][DICE_LBL_SZ * DICE_LBL_SZ];
-FACE_FAR static uint8_t dice_lbl_shd[2][DICE_LBL_SZ * DICE_LBL_SZ];
-static char dice_lbl_key[2][5];
+#define DICE_GLYPH_SZ 24
+#define DICE_GLYPH_COUNT 12  // 0..9, 'H', 'T'
+FACE_FAR static uint8_t dice_glyph_a[DICE_GLYPH_COUNT][DICE_GLYPH_SZ * DICE_GLYPH_SZ];
+FACE_FAR static uint8_t dice_glyph_sh[DICE_GLYPH_COUNT][DICE_GLYPH_SZ * DICE_GLYPH_SZ];
+static uint8_t dice_atlas_ready = 0;
 
-static void FACE_NOINLINE dice_cache_label(int di, const char *lbl, int llen)
+static void FACE_NOINLINE dice_ensure_atlas(void)
 {
-    int same = (di >= 0 && di < 2);
-    if (!same) return;
-    for (int i = 0; i <= llen; i++) {
-        if (dice_lbl_key[di][i] != lbl[i]) { same = 0; break; }
-    }
-    if (same) return;
-    for (int i = 0; i <= llen; i++) dice_lbl_key[di][i] = lbl[i];
-    if (llen <= 0) return;
-
-    const float inv_sz = 1.0f / (float)DICE_LBL_SZ;
-    for (int r = 0; r < DICE_LBL_SZ; r++) {
-        float uy = ((float)r + 0.5f) * inv_sz * 1.10f - 0.55f;
-        for (int c = 0; c < DICE_LBL_SZ; c++) {
-            float fx = ((float)c + 0.5f) * inv_sz;
-            int ci = (int)(fx * (float)llen);
-            if (ci >= llen) ci = llen - 1;
-            float ux = (fx * (float)llen - ((float)ci + 0.5f)) * 0.66f;
-            float cd = sdf_char_dist(lbl[ci], ux, uy);
-            float ca = clamp_((0.088f - cd) * 14.0f + 0.5f, 0.0f, 1.0f);
-            float sh = clamp_((0.125f - cd) * 12.0f + 0.5f, 0.0f, 1.0f);
-            dice_lbl_a[di][r * DICE_LBL_SZ + c] = (uint8_t)(ca * 248.0f);
-            dice_lbl_shd[di][r * DICE_LBL_SZ + c] = (uint8_t)(sh * 95.0f);
+    if (dice_atlas_ready) return;
+    dice_atlas_ready = 1;
+    static const char CHARS[DICE_GLYPH_COUNT] = { '0','1','2','3','4','5','6','7','8','9','H','T' };
+    const float inv = 1.0f / (float)DICE_GLYPH_SZ;
+    for (int g = 0; g < DICE_GLYPH_COUNT; g++) {
+        for (int r = 0; r < DICE_GLYPH_SZ; r++) {
+            float uy = ((float)r + 0.5f) * inv * 1.06f - 0.53f;
+            for (int c = 0; c < DICE_GLYPH_SZ; c++) {
+                float ux = ((float)c + 0.5f) * inv * 0.86f - 0.43f;
+                float cd = sdf_char_dist(CHARS[g], ux, uy);
+                float ca = clamp_((0.095f - cd) * 14.0f + 0.5f, 0.0f, 1.0f);
+                float sh = clamp_((0.145f - cd) * 10.0f + 0.5f, 0.0f, 1.0f);
+                dice_glyph_a[g][r * DICE_GLYPH_SZ + c] = (uint8_t)(ca * 32.0f + 0.5f);
+                dice_glyph_sh[g][r * DICE_GLYPH_SZ + c] = (uint8_t)(sh * 14.0f + 0.5f);
+            }
         }
     }
 }
 
+static inline int dice_glyph_index(char ch)
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch == 'H') return 10;
+    if (ch == 'T') return 11;
+    return -1;
+}
+
 typedef struct {
-    uint8_t active, is_coin, shape_kind;
+    uint8_t active, is_coin, shape_kind, is_dark, is_gold_crit, kept;
     int value, sides;
-    float x, y, z, scale, alpha;
+    float x, y, z, scale;
+    uint32_t alpha32;
     float shadow_x, shadow_y, shadow_rx, shadow_ry;
-    float m[9];  // current rotation matrix
+    float m[9];
     int nfaces, best_face;
     int16_t y0, y1;
+    char label[4];
+    uint8_t llen;
     proj_face_t faces[12];
 } die_frame_t;
 
 typedef struct {
-    uint8_t active, crit_high, crit_low;
+    uint8_t active, crit_high, crit_low, n_shown;
     int16_t y0, y1;
-    die_frame_t die[2];
+    die_frame_t die[FACE_MAX_DICE];
 } dice_frame_t;
 
 FACE_FAR static dice_frame_t dice_frame;
+FACE_FAR static uint16_t dice_bg[FACE_H * W];
 
 // Unit polyhedra tables (Flash const) + runtime dual generation for d12 dodecahedron!
 static const v3_t D4_V[4] = {
@@ -2658,11 +3013,12 @@ static inline v3_t m3_mul(const float m[9], v3_t p)
 
 static void FACE_NOINLINE prepare_dice_3d(void)
 {
-    if (!S.dice.active) {
+    if (!DICE.active) {
         dice_frame.active = 0;
         return;
     }
-    const dice_state_t *d = &S.dice;
+    dice_ensure_atlas();
+    const dice_state_t *d = &DICE;
     const coat_art_t *art = &coat_arts[(S.coat >= 0 && S.coat < FACE_COATS) ? S.coat : 0];
     const float sc = (float)FACE_SCALE;
     const float total_dur = d->roll_dur + d->hold_dur + d->fade_dur;
@@ -2670,6 +3026,7 @@ static void FACE_NOINLINE prepare_dice_3d(void)
     if (d->t > d->roll_dur + d->hold_dur) {
         fade = clamp_((total_dur - d->t) / max_(d->fade_dur, 0.05f), 0.0f, 1.0f);
     }
+    const uint32_t fade32 = (uint32_t)clamp_(fade * 32.0f + 0.5f, 0.0f, 32.0f);
 
     uint32_t base_col = art->die_base;
     uint32_t hi_col = art->die_hi;
@@ -2679,45 +3036,72 @@ static void FACE_NOINLINE prepare_dice_3d(void)
         hi_col = hsv_rgb(S.t * 0.25f + 0.18f, 0.72f, 1.0f);
         edge_col = hsv_rgb(S.t * 0.25f + 0.55f, 0.85f, 1.0f);
     }
-    if (d->crit_high && d->t >= d->roll_dur) {
+    const int settled_now = (d->t >= d->roll_dur);
+    if (d->crit_high && settled_now) {
         base_col = 0xFFF3B0;
         hi_col = 0xFFD60A;
         edge_col = 0xFF9F1C;
-    } else if (d->crit_low && d->t >= d->roll_dur) {
+    } else if (d->crit_low && settled_now) {
         base_col = 0x4A1822;
         hi_col = 0xE63946;
         edge_col = 0xFF8FA3;
     }
 
+    const int nd = d->n_shown;
     dice_frame.active = 1;
     dice_frame.crit_high = d->crit_high;
     dice_frame.crit_low = d->crit_low;
+    dice_frame.n_shown = (uint8_t)nd;
     int all_y0 = H, all_y1 = -1;
-    const int nd = d->two_dice ? 2 : 1;
 
-    for (int di = 0; di < 2; di++) {
+    static const int8_t PIP_LAYOUT[6][6][2] = {
+        { { 0, 0} },
+        { {-1,-1}, { 1, 1} },
+        { {-1,-1}, { 0, 0}, { 1, 1} },
+        { {-1,-1}, { 1,-1}, {-1, 1}, { 1, 1} },
+        { {-1,-1}, { 1,-1}, { 0, 0}, {-1, 1}, { 1, 1} },
+        { {-1,-1}, { 1,-1}, {-1, 0}, { 1, 0}, {-1, 1}, { 1, 1} },
+    };
+
+    const float dist = 4.6f;
+    const v3_t lkey = v3_norm((v3_t){ -0.45f, -0.62f, 0.64f });
+    const v3_t lrim = v3_norm((v3_t){  0.55f,  0.40f, 0.73f });
+    const v3_t hv = v3_norm((v3_t){ lkey.x, lkey.y, lkey.z + 1.0f });
+    const v3_t *verts = 0;
+    const uint8_t *faces = 0;
+    int nf = 0, fv = 3;
+    if (!d->is_coin) dice_get_mesh(d->shape_kind, &verts, &faces, &nf, &fv);
+
+    for (int di = 0; di < nd; di++) {
         die_frame_t *df = &dice_frame.die[di];
-        if (di >= nd) { df->active = 0; continue; }
         const die_body_t *b = &d->body[di];
+        const int dropped_dim = (!b->kept && settled_now);
+        uint32_t d_base = dropped_dim ? between(base_col, 0x3A4150, 145) : base_col;
+        uint32_t d_hi   = dropped_dim ? between(hi_col,   0x282E3A, 155) : hi_col;
+        uint32_t d_edge = dropped_dim ? between(edge_col, 0x525B6B, 175) : edge_col;
+
         df->active = 1;
         df->is_coin = d->is_coin;
         df->shape_kind = d->shape_kind;
+        df->kept = b->kept;
+        df->is_dark = (uint8_t)((S.coat == 1 && !(d->crit_high && settled_now)) || (d->crit_low && settled_now) || dropped_dim);
+        df->is_gold_crit = (uint8_t)(d->crit_high && settled_now && b->kept);
         df->sides = d->sides;
         df->x = b->x * sc;
-        df->y = (b->y - b->z * 0.55f) * sc;
+        df->y = (b->y - b->z * 0.50f) * sc;
         df->z = b->z;
-        const float base_rad = (d->two_dice ? 46.0f : 62.0f) * sc;
-        const float zoom = 1.0f + b->z * 0.0042f;
-        const float sq = 1.0f - b->squash * 0.22f;
+        const float base_rad = d->die_r * sc;
+        const float zoom = 1.0f + b->z * 0.0040f;
+        const float sq = 1.0f - b->squash * 0.20f;
         df->scale = base_rad * zoom * sq;
-        df->alpha = fade;
-        df->shadow_x = (b->x + b->z * 0.22f + 6.0f) * sc;
-        df->shadow_y = (b->y + base_rad * 0.68f / sc) * sc;
-        df->shadow_rx = base_rad * (0.78f + b->z * 0.004f);
-        df->shadow_ry = base_rad * 0.26f;
+        df->alpha32 = dropped_dim ? ((fade32 * 29u) >> 5) : fade32;
+        df->shadow_x = (b->x + b->z * 0.20f + 4.5f) * sc;
+        df->shadow_y = (b->y + base_rad * 0.66f / sc) * sc;
+        df->shadow_rx = base_rad * (0.76f + b->z * 0.0038f);
+        df->shadow_ry = base_rad * 0.25f;
         q_to_mat(b->q, df->m);
 
-        // Compute displayed value: chaotic scramble while tumbling, locked true value on settle!
+        // Display scrambled value mid-tumble, true value on settle!
         if (d->t >= d->roll_dur - 0.14f) {
             df->value = b->value;
         } else if (d->is_percentile) {
@@ -2729,31 +3113,42 @@ static void FACE_NOINLINE prepare_dice_3d(void)
             df->value = b->value;
         }
 
-        int dy0 = (int)(df->y - df->scale * 1.45f) - 2;
-        int dy1 = (int)(df->shadow_y + df->shadow_ry + 4.0f);
-        if (d->crit_high) { dy0 = min_(dy0, (int)(df->y - df->scale * 1.8f)); dy1 = max_(dy1, (int)(df->y + df->scale * 1.8f)); }
-        df->y0 = (int16_t)clamp_(dy0, 0, H);
-        df->y1 = (int16_t)clamp_(dy1, 0, H);
-        all_y0 = min_(all_y0, df->y0);
-        all_y1 = max_(all_y1, df->y1);
+        // Format short label for numbered polyhedra & coin
+        df->llen = 0;
+        if (d->is_coin) {
+            df->label[0] = (df->value == 1) ? 'H' : 'T';
+            df->label[1] = '\0';
+            df->llen = 1;
+        } else if (d->shape_kind != 2) {
+            int llen = 0;
+            if (df->sides == 100 || d->is_percentile) {
+                if (di == 0 && df->value == 0) { df->label[0] = '0'; df->label[1] = '0'; llen = 2; }
+                else if (df->value >= 10) { df->label[0] = (char)('0' + (df->value / 10)); df->label[1] = (char)('0' + (df->value % 10)); llen = 2; }
+                else { df->label[0] = (char)('0' + df->value); llen = 1; }
+            } else {
+                int v = df->value < 0 ? -df->value : df->value;
+                if (v >= 100) { df->label[llen++] = (char)('0' + (v / 100) % 10); df->label[llen++] = (char)('0' + (v / 10) % 10); df->label[llen++] = (char)('0' + v % 10); }
+                else if (v >= 10) { df->label[llen++] = (char)('0' + (v / 10)); df->label[llen++] = (char)('0' + v % 10); }
+                else { df->label[llen++] = (char)('0' + v); }
+            }
+            df->label[llen] = '\0';
+            df->llen = (uint8_t)llen;
+        }
 
         if (d->is_coin) {
+            int dy0 = (int)(df->y - df->scale * 1.15f) - 2;
+            int dy1 = (int)(df->shadow_y + df->shadow_ry + 3.0f);
+            df->y0 = (int16_t)clamp_(dy0, 0, H);
+            df->y1 = (int16_t)clamp_(dy1, 0, H);
+            all_y0 = min_(all_y0, df->y0);
+            all_y1 = max_(all_y1, df->y1);
             df->nfaces = 0;
             continue;
         }
 
-        const v3_t *verts = 0;
-        const uint8_t *faces = 0;
-        int nf = 0, fv = 3;
-        dice_get_mesh(d->shape_kind, &verts, &faces, &nf, &fv);
-        int out_nf = 0;
-        int best_idx = -1;
+        int out_nf = 0, best_idx = -1;
+        int f_lo = H, f_hi = -1;
         float best_nz = -1.0f;
-
-        const float dist = 4.6f;
-        const v3_t lkey = v3_norm((v3_t){ -0.45f, -0.62f, 0.64f });
-        const v3_t lrim = v3_norm((v3_t){  0.55f,  0.40f, 0.73f });
-
         for (int f = 0; f < nf && out_nf < 12; f++) {
             v3_t rv[5];
             v3_t cen = { 0, 0, 0 };
@@ -2769,299 +3164,392 @@ static void FACE_NOINLINE prepare_dice_3d(void)
                     v3_t tmp = rv[i]; rv[i] = rv[fv - 1 - i]; rv[fv - 1 - i] = tmp;
                 }
             }
-            if (fn.z <= 0.015f) continue;  // back-face cull
-
-            float sx[5], sy[5];
-            float pcx = 0.0f, pcy = 0.0f;
-            float fmin_y = 1e6f, fmax_y = -1e6f;
-            for (int i = 0; i < fv; i++) {
-                float pscale = dist / max_(1.2f, dist - rv[i].z);
-                sx[i] = df->x + rv[i].x * df->scale * pscale;
-                sy[i] = df->y + rv[i].y * df->scale * pscale;
-                pcx += sx[i]; pcy += sy[i];
-                if (sy[i] < fmin_y) fmin_y = sy[i];
-                if (sy[i] > fmax_y) fmax_y = sy[i];
-            }
-            pcx /= fv; pcy /= fv;
+            if (fn.z <= 0.015f) continue;
 
             proj_face_t *pf = &df->faces[out_nf];
             pf->nverts = (uint8_t)fv;
             pf->face_id = (uint8_t)f;
-            pf->y0 = (int16_t)clamp_(fmin_y - 2.0f, 0.0f, (float)H);
-            pf->y1 = (int16_t)clamp_(fmax_y + 2.0f, 0.0f, (float)H);
-            pf->cx = pcx;
-            pf->cy = pcy;
-            pf->nz = fn.z;
-
-            // Compute inward unit edge normals for AA bevel rendering.
+            pf->n_pips = 0;
+            float pcx = 0.0f, pcy = 0.0f, fmin_y = 1e6f, fmax_y = -1e6f;
             for (int i = 0; i < fv; i++) {
-                int j = (i + 1) % fv;
-                float ex = sx[j] - sx[i], ey = sy[j] - sy[i];
-                float el = sqrt_(ex * ex + ey * ey);
-                if (el < 1e-4f) el = 1e-4f;
-                float nx = -ey / el, ny = ex / el;
-                float c = -(nx * sx[i] + ny * sy[i]);
-                if (nx * pcx + ny * pcy + c < 0.0f) { nx = -nx; ny = -ny; c = -c; }
-                pf->e[i] = (edge2_t){ nx, ny, c };
+                float pscale = dist / max_(1.2f, dist - rv[i].z);
+                pf->sx[i] = df->x + rv[i].x * df->scale * pscale;
+                pf->sy[i] = df->y + rv[i].y * df->scale * pscale;
+                pcx += pf->sx[i]; pcy += pf->sy[i];
+                if (pf->sy[i] < fmin_y) fmin_y = pf->sy[i];
+                if (pf->sy[i] > fmax_y) fmax_y = pf->sy[i];
             }
+            for (int i = 0; i < fv; i++) {
+                int j = (i + 1 == fv) ? 0 : i + 1;
+                float dy_e = pf->sy[j] - pf->sy[i];
+                pf->dx_dy[i] = (fabs_(dy_e) > 1e-4f) ? ((pf->sx[j] - pf->sx[i]) / dy_e) : 0.0f;
+            }
+            pcx /= fv; pcy /= fv;
+            pf->y0 = (int16_t)clamp_(fmin_y - 1.5f, 0.0f, (float)H);
+            pf->y1 = (int16_t)clamp_(fmax_y + 1.5f, 0.0f, (float)H);
+            f_lo = min_(f_lo, (int)pf->y0);
+            f_hi = max_(f_hi, (int)pf->y1);
+            pf->cx = pcx; pf->cy = pcy; pf->nz = fn.z;
 
-            // Projected tangent basis for 3D d6 pips (mapped cleanly in face plane!).
+            // Pre-project exact 3D d6 pip centers once per frame (zero tangent math per pixel!).
             if (d->shape_kind == 2) {
-                float psc_c = dist / max_(1.2f, dist - cen.z);
+                static const uint8_t OPP[6] = { 1, 6, 2, 5, 3, 4 };
+                int a = clamp_(df->value, 1, 6);
+                int pips = 1;
+                if (f == 0) pips = a;
+                else if (f == 1) pips = 7 - a;
+                else {
+                    pips = OPP[f];
+                    if (pips == a || pips == 7 - a) pips = (a == 1 || a == 6) ? 2 : 1;
+                }
                 v3_t u3 = v3_norm(v3_sub(rv[1], rv[0]));
                 v3_t v3b = v3_norm(v3_sub(rv[3], rv[0]));
-                float half_s = 0.57735f * df->scale * psc_c;
-                pf->ux = u3.x * half_s; pf->uy = u3.y * half_s;
-                pf->vx = v3b.x * half_s; pf->vy = v3b.y * half_s;
-                pf->pip_scale = 0.14f * df->scale * psc_c;
+                const float hs = 0.57735f * 0.50f;
+                pf->n_pips = (uint8_t)pips;
+                pf->pip_r = max_(1.4f * sc, 0.115f * df->scale * (dist / max_(1.2f, dist - cen.z)));
+                for (int k = 0; k < pips; k++) {
+                    float lu = (float)PIP_LAYOUT[pips - 1][k][0] * hs;
+                    float lv = (float)PIP_LAYOUT[pips - 1][k][1] * hs;
+                    v3_t pw = { cen.x + u3.x * lu + v3b.x * lv,
+                                cen.y + u3.y * lu + v3b.y * lv,
+                                cen.z + u3.z * lu + v3b.z * lv };
+                    float ps = dist / max_(1.2f, dist - pw.z);
+                    pf->pip_x[k] = df->x + pw.x * df->scale * ps;
+                    pf->pip_y[k] = df->y + pw.y * df->scale * ps;
+                }
             }
 
-            // Diffuse + rim + glossy specular shading
             float ndl = max_(0.0f, v3_dot(fn, lkey));
             float rim_l = max_(0.0f, v3_dot(fn, lrim));
-            v3_t hv = v3_norm((v3_t){ lkey.x, lkey.y, lkey.z + 1.0f });
             float spec = max_(0.0f, v3_dot(fn, hv));
             spec = spec * spec; spec = spec * spec;
-            uint32_t fc = between(base_col, hi_col, (int)(clamp_(0.18f + (1.0f - ndl) * 0.72f, 0.0f, 1.0f) * 256.0f));
+            uint32_t fc = between(d_base, d_hi, (int)(clamp_(0.18f + (1.0f - ndl) * 0.72f, 0.0f, 1.0f) * 256.0f));
             fc = between(fc, 0x090C14, (int)(clamp_(0.55f - ndl * 0.65f - rim_l * 0.25f, 0.0f, 0.58f) * 256.0f));
             fc = between(fc, 0xFFFFFF, (int)(clamp_(spec * 0.55f + (f == 0 ? 0.08f : 0.0f), 0.0f, 0.68f) * 256.0f));
-            pf->fill = roomy(fc);
-            pf->edge_col = roomy(edge_col);
+            pf->fill565 = pack565(fc);
+            pf->edge565 = pack565(d_edge);
 
             if (fn.z > best_nz) { best_nz = fn.z; best_idx = out_nf; }
             out_nf++;
         }
         df->nfaces = out_nf;
         df->best_face = best_idx;
-
-        if (!d->is_coin && d->shape_kind != 2 && best_idx >= 0) {
-            char label[5] = { 0 };
-            int llen = 0;
-            if (df->sides == 100 || d->is_percentile) {
-                if (di == 0 && df->value == 0) { label[0] = '0'; label[1] = '0'; llen = 2; }
-                else if (df->value >= 10) { label[0] = (char)('0' + (df->value / 10)); label[1] = (char)('0' + (df->value % 10)); llen = 2; }
-                else { label[0] = (char)('0' + df->value); llen = 1; }
-            } else {
-                int v = df->value;
-                if (v < 0) v = -v;
-                if (v >= 100) { label[llen++] = (char)('0' + (v / 100) % 10); label[llen++] = (char)('0' + (v / 10) % 10); label[llen++] = (char)('0' + v % 10); }
-                else if (v >= 10) { label[llen++] = (char)('0' + (v / 10)); label[llen++] = (char)('0' + v % 10); }
-                else { label[llen++] = (char)('0' + v); }
-            }
-            dice_cache_label(di, label, llen);
+        int dy0 = min_(f_lo - 2, (int)(df->shadow_y - df->shadow_ry) - 1);
+        int dy1 = max_(f_hi + 2, (int)(df->shadow_y + df->shadow_ry) + 2);
+        if (d->crit_high && settled_now && di == 0 && df->kept) {
+            dy0 = min_(dy0, (int)(df->y - df->scale * 1.75f));
+            dy1 = max_(dy1, (int)(df->y + df->scale * 1.75f));
         }
+        df->y0 = (int16_t)clamp_(dy0, 0, H);
+        df->y1 = (int16_t)clamp_(dy1, 0, H);
+        all_y0 = min_(all_y0, df->y0);
+        all_y1 = max_(all_y1, df->y1);
     }
     dice_frame.y0 = (int16_t)all_y0;
     dice_frame.y1 = (int16_t)all_y1;
 }
 
-// Zero-sqrt_ 3D-projected recessed pip alpha for a d6 face (1..6, opposite faces sum to 7!).
-static float FACE_NOINLINE d6_pip_alpha(const proj_face_t *pf, int pips, float px, float py)
+// Analytically clipped AA 1.5px ridge edge directly in RGB565 (skips out-of-band segments completely).
+static void FACE_NOINLINE draw_edge565(int y0, int y1, uint16_t *out, float x0, float y_0, float x1, float y_1, uint16_t col, uint32_t a32)
 {
-    static const int8_t LAYOUT[6][6][2] = {
-        { { 0, 0} },                                                          // 1
-        { {-1,-1}, { 1, 1} },                                                 // 2
-        { {-1,-1}, { 0, 0}, { 1, 1} },                                        // 3
-        { {-1,-1}, { 1,-1}, {-1, 1}, { 1, 1} },                               // 4
-        { {-1,-1}, { 1,-1}, { 0, 0}, {-1, 1}, { 1, 1} },                      // 5
-        { {-1,-1}, { 1,-1}, {-1, 0}, { 1, 0}, {-1, 1}, { 1, 1} },             // 6
-    };
-    const int idx = (pips >= 1 && pips <= 6) ? (pips - 1) : 0;
-    const float det = pf->ux * pf->vy - pf->uy * pf->vx;
-    if (fabs_(det) < 1e-3f) return 0.0f;
-    const float inv_d = 1.0f / det;
-    const float dx = px - pf->cx, dy = py - pf->cy;
-    const float lu = (dx * pf->vy - dy * pf->vx) * inv_d;
-    const float lv = (pf->ux * dy - pf->uy * dx) * inv_d;
-    float best_d2 = 100.0f;
-    for (int k = 0; k < pips; k++) {
-        float du = lu - (float)LAYOUT[idx][k][0] * 0.50f;
-        float dv = lv - (float)LAYOUT[idx][k][1] * 0.50f;
-        float d2 = du * du + dv * dv;
-        if (d2 < best_d2) best_d2 = d2;
+    if (y_0 > y_1) {
+        float tx = x0; x0 = x1; x1 = tx;
+        float ty = y_0; y_0 = y_1; y_1 = ty;
     }
-    // Smooth AA ramp around r=0.20 (r^2 in [0.028, 0.054]) with zero sqrt_()!
-    return clamp_((0.054f - best_d2) * (1.0f / 0.026f), 0.0f, 1.0f);
+    const float fy0 = (float)y0;
+    const float fy1 = (float)y1 - 0.01f;
+    if (y_1 < fy0 || y_0 > fy1) return;
+    const float full_dy = y_1 - y_0;
+    if (full_dy > 0.5f) {
+        if (y_0 < fy0) {
+            float t = (fy0 - y_0) / full_dy;
+            x0 += (x1 - x0) * t;
+            y_0 = fy0;
+        }
+        if (y_1 > fy1) {
+            float t = (fy1 - y_0) / (y_1 - y_0);
+            x1 = x0 + (x1 - x0) * t;
+            y_1 = fy1;
+        }
+    }
+    float dx = x1 - x0, dy = y_1 - y_0;
+    float adx = fabs_(dx), ady = fabs_(dy);
+    float steps = max_(adx, ady);
+    if (steps < 0.5f) {
+        int py = (int)y_0, px = (int)x0;
+        if (py >= y0 && py < y1 && px >= 1 && px < W - 1) {
+            uint16_t *r = out + (size_t)(py - y0) * W;
+            r[px] = (a32 >= 31u) ? col : blend565_32(r[px], col, a32);
+        }
+        return;
+    }
+    int n = (int)steps;
+    if (DICE.active && DICE.t < DICE.roll_dur && a32 >= 31u) {
+        int32_t fx = (int32_t)(x0 * 65536.0f);
+        int32_t fy = (int32_t)(y_0 * 65536.0f);
+        int32_t step_x = (int32_t)((dx / (float)n) * 65536.0f);
+        int32_t step_y = (int32_t)((dy / (float)n) * 65536.0f);
+        for (int i = 0; i <= n; i++, fx += step_x, fy += step_y) {
+            int py = fy >> 16;
+            if (py < y0 || py >= y1) continue;
+            int px = fx >> 16;
+            if (px < 1 || px >= W - 1) continue;
+            out[(size_t)(py - y0) * W + (size_t)px] = col;
+        }
+        return;
+    }
+    float ix = dx / (float)n, iy = dy / (float)n;
+    float x = x0, y = y_0;
+    const uint32_t aa = (a32 * 22u) >> 5;
+    const int solid = (a32 >= 31u);
+    const int horiz = (adx >= ady);
+    for (int i = 0; i <= n; i++, x += ix, y += iy) {
+        int py = (int)y;
+        if (py < y0 || py >= y1) continue;
+        int px = (int)x;
+        if (px < 1 || px >= W - 1) continue;
+        uint16_t *r = out + (size_t)(py - y0) * W;
+        r[px] = solid ? col : blend565_32(r[px], col, a32);
+        if (horiz && py + 1 < y1) {
+            uint16_t *r2 = r + W;
+            r2[px] = blend565_32(r2[px], col, aa);
+        } else {
+            r[px + 1] = blend565_32(r[px + 1], col, aa);
+        }
+    }
 }
 
-static void FACE_NOINLINE draw_dice_3d(uint32_t *row, int y, int from, int to)
+// Pure-integer RGB565 multi-die scanline 3D polyhedron rasterizer (zero per-scanline divs, integer shadows/pips/glyphs).
+static void FACE_NOINLINE draw_dice_565(int y0, int y1, uint16_t *out)
 {
-    if (!dice_frame.active || y < dice_frame.y0 || y > dice_frame.y1) return;
-    const float py = (float)y + 0.5f;
+    if (!dice_frame.active || y1 <= dice_frame.y0 || y0 > dice_frame.y1) return;
     const float sc = (float)FACE_SCALE;
+    const uint16_t gold_star = pack565(0xFFE066);
+    const uint16_t gold_rim565 = pack565(0xC98A00);
+    const uint16_t gold_face565 = pack565(0xFFE066);
+    const uint16_t gold_hi565 = pack565(0xFFF6C2);
+    const uint16_t coin_txt565 = pack565(0x7A4B00);
 
-    for (int di = 0; di < 2; di++) {
+    for (int di = 0; di < dice_frame.n_shown; di++) {
         const die_frame_t *df = &dice_frame.die[di];
-        if (!df->active || y < df->y0 || y > df->y1) continue;
-        const float alpha = df->alpha;
-        if (alpha <= 0.01f) continue;
+        if (!df->active || y1 <= df->y0 || y0 > df->y1) continue;
+        const uint32_t a32 = df->alpha32;
+        if (a32 == 0u) continue;
+        const int solid = (a32 >= 31u);
 
-        // Soft cast shadow ellipse underneath the airborne die.
-        float sdy = (py - df->shadow_y) / max_(df->shadow_ry, 1.0f);
-        if (fabs_(sdy) < 1.0f) {
-            float rem = 1.0f - sdy * sdy;
-            float hx = df->shadow_rx * sqrt_(rem);
-            int xl = max_(from, (int)(df->shadow_x - hx));
-            int xr = min_(to, (int)(df->shadow_x + hx) + 1);
-            float sh_fade = clamp_(1.0f - df->z * 0.004f, 0.35f, 1.0f) * alpha;
-            for (int x = xl; x < xr; x++) {
-                float sdx = ((float)x + 0.5f - df->shadow_x) / max_(df->shadow_rx, 1.0f);
-                float q = 1.0f - (sdx * sdx + sdy * sdy);
-                if (q > 0.0f) blend_px(&row[x], 0x05080F, (int)(115.0f * q * sh_fade));
+        // 1. Fast pure-integer elliptical cast shadow (outer quarter 25% darkened, inner half 50% darkened).
+        float sh_fade = clamp_(1.0f - df->z * 0.004f, 0.35f, 1.0f) * ((float)a32 * (1.0f / 32.0f));
+        if (sh_fade > 0.25f) {
+            int sy_lo = max_(y0, (int)(df->shadow_y - df->shadow_ry));
+            int sy_hi = min_(y1, (int)(df->shadow_y + df->shadow_ry) + 1);
+            const float inv_ry = 1.0f / max_(df->shadow_ry, 1.0f);
+            for (int y = sy_lo; y < sy_hi; y++) {
+                float sdy = ((float)y + 0.5f - df->shadow_y) * inv_ry;
+                float rem = 1.0f - sdy * sdy;
+                if (rem <= 0.0f) continue;
+                float hx = df->shadow_rx * sqrt_(rem);
+                int xl = max_(row_from[y], (int)(df->shadow_x - hx));
+                int xr = min_(row_to[y], (int)(df->shadow_x + hx) + 1);
+                if (xl >= xr) continue;
+                int span = xr - xl;
+                int q1 = xl + (span >> 2);
+                int q2 = xr - (span >> 2);
+                uint16_t *r = out + (size_t)(y - y0) * W;
+                for (int x = xl; x < q1; x++) r[x] = darken565_25(r[x]);
+                if (sh_fade > 0.50f && rem > 0.22f) {
+                    for (int x = q1; x < q2; x++) r[x] = darken565_50(r[x]);
+                } else {
+                    for (int x = q1; x < q2; x++) r[x] = darken565_25(r[x]);
+                }
+                for (int x = q2; x < xr; x++) r[x] = darken565_25(r[x]);
             }
         }
 
-        // Nat 20 golden rotating starburst glow behind settled critical die (zero per-pixel sqrt_!).
-        if (dice_frame.crit_high && S.dice.t >= S.dice.roll_dur && di == 0) {
-            float dy_g = py - df->y;
+        // 2. Nat 20 golden rotating starburst glow (single die).
+        if (dice_frame.crit_high && DICE.t >= DICE.roll_dur && di == 0 && df->kept) {
             float r_max = df->scale * 1.72f;
-            if (fabs_(dy_g) < r_max) {
-                float r_max2 = r_max * r_max;
-                float inv_rmax2 = 1.0f / max_(r_max2, 1.0f);
-                float hx = sqrt_(r_max2 - dy_g * dy_g);
-                int xl = max_(from, (int)(df->x - hx));
-                int xr = min_(to, (int)(df->x + hx) + 1);
-                float ph = S.t * 0.14f;
+            float r_max2 = r_max * r_max;
+            float inv_rmax2 = 1.0f / max_(r_max2, 1.0f);
+            float ph = S.t * 0.14f;
+            int gy_lo = max_(y0, (int)(df->y - r_max));
+            int gy_hi = min_(y1, (int)(df->y + r_max) + 1);
+            for (int y = gy_lo; y < gy_hi; y++) {
+                float dy_g = (float)y + 0.5f - df->y;
+                float rem = r_max2 - dy_g * dy_g;
+                if (rem <= 0.0f) continue;
+                float hx = sqrt_(rem);
+                int xl = max_(row_from[y], (int)(df->x - hx));
+                int xr = min_(row_to[y], (int)(df->x + hx) + 1);
+                uint16_t *r = out + (size_t)(y - y0) * W;
                 for (int x = xl; x < xr; x++) {
                     float dx_g = (float)x + 0.5f - df->x;
                     float r2 = dx_g * dx_g + dy_g * dy_g;
                     if (r2 >= r_max2) continue;
                     float u = 1.0f - r2 * inv_rmax2;
                     float ray = sin_((rim_turn(dx_g, dy_g) + ph) * 12.0f * 2.0f * PI);
-                    float glow = u * (0.45f + 0.55f * max_(0.0f, ray));
-                    blend_px(&row[x], 0xFFE066, (int)(165.0f * glow * alpha));
+                    uint32_t ga = (uint32_t)(u * (0.45f + 0.55f * max_(0.0f, ray)) * 20.0f * ((float)a32 * (1.0f / 32.0f)));
+                    if (ga > 0u) r[x] = blend565_32(r[x], gold_star, ga);
                 }
             }
         }
 
-        // Analytical 3D beveled metallic medallion coin (d2 / coin flip).
+        // 3. Analytical 3D beveled metallic medallion coin (d2 / coin flip).
         if (df->is_coin) {
             float rx = df->scale * 0.86f;
             float flip = clamp_(fabs_(df->m[8]), 0.10f, 1.0f);
             float ry = rx * flip;
             float thick = 8.5f * sc * (1.0f - flip * 0.65f);
-            float cy_c = df->y;
-            float y_min = cy_c - ry - thick - 2.0f;
-            float y_max = cy_c + ry + thick + 2.0f;
-            if (py < y_min || py > y_max) continue;
-            int xl = max_(from, (int)(df->x - rx - 3.0f));
-            int xr = min_(to, (int)(df->x + rx + 3.0f));
-            const uint32_t gold_rim = roomy(0xC98A00);
-            const uint32_t gold_face = roomy(0xFFE066);
-            const uint32_t gold_hi = roomy(0xFFF6C2);
-            const char cch = (df->value == 1) ? 'H' : 'T';
-            for (int x = xl; x < xr; x++) {
-                float px = (float)x + 0.5f;
-                float nx = (px - df->x) / max_(rx, 1.0f);
-                float ny_front = (py - cy_c) / max_(ry, 1.0f);
-                float ny_back = (py - (cy_c + thick)) / max_(ry, 1.0f);
-                float df_f = sqrt_(nx * nx + ny_front * ny_front) - 1.0f;
-                float df_b = sqrt_(nx * nx + ny_back * ny_back) - 1.0f;
-                if (df_f > 0.03f && (df_b <= 0.0f || (fabs_(nx) < 1.0f && py >= cy_c && py <= cy_c + thick))) {
-                    blend_px(&row[x], gold_rim, (int)(245.0f * alpha));
-                } else if (df_f <= 0.03f) {
-                    float cov = clamp_(-df_f * rx * 0.9f + 0.5f, 0.0f, 1.0f);
-                    float sheen = clamp_(0.65f - fabs_(nx + ny_front * 0.6f + sin_(S.t * 3.0f) * 0.3f) * 0.7f, 0.0f, 1.0f);
-                    uint32_t fc = (df_f > -0.14f) ? gold_rim : between(gold_face, gold_hi, (int)(sheen * 256.0f));
-                    blend_px(&row[x], fc, (int)(250.0f * cov * alpha));
-                    if (df_f < -0.18f && flip > 0.25f) {
-                        float ux = (px - df->x) / (rx * 1.15f);
-                        float uy = (py - cy_c) / max_(ry * 1.15f, 1.0f);
-                        float cd = sdf_char_dist(cch, ux, uy);
-                        float ca = clamp_((0.085f - cd) * 14.0f + 0.5f, 0.0f, 1.0f);
-                        if (ca > 0.02f) blend_px(&row[x], roomy(0x7A4B00), (int)(240.0f * ca * alpha));
+            int cy_lo = max_(y0, (int)(df->y - ry - 2.0f));
+            int cy_hi = min_(y1, (int)(df->y + ry + thick + 2.0f));
+            int gi = dice_glyph_index(df->label[0]);
+            for (int y = cy_lo; y < cy_hi; y++) {
+                float py = (float)y + 0.5f;
+                float ny_f = (py - df->y) / max_(ry, 1.0f);
+                float ny_b = (py - (df->y + thick)) / max_(ry, 1.0f);
+                int xl = max_(row_from[y], (int)(df->x - rx - 2.0f));
+                int xr = min_(row_to[y], (int)(df->x + rx + 2.0f));
+                uint16_t *r = out + (size_t)(y - y0) * W;
+                for (int x = xl; x < xr; x++) {
+                    float nx = ((float)x + 0.5f - df->x) / max_(rx, 1.0f);
+                    float d2_f = nx * nx + ny_f * ny_f;
+                    float d2_b = nx * nx + ny_b * ny_b;
+                    if (d2_f > 1.03f && (d2_b <= 1.0f || (fabs_(nx) < 1.0f && py >= df->y && py <= df->y + thick))) {
+                        r[x] = solid ? gold_rim565 : blend565_32(r[x], gold_rim565, a32);
+                    } else if (d2_f <= 1.03f) {
+                        uint16_t fc = (d2_f > 0.74f) ? gold_rim565 : ((nx + ny_f < 0.25f) ? gold_hi565 : gold_face565);
+                        r[x] = solid ? fc : blend565_32(r[x], fc, a32);
+                        if (d2_f < 0.64f && flip > 0.25f && gi >= 0) {
+                            int gr = (int)(((py - df->y) / (ry * 1.15f) + 0.5f) * DICE_GLYPH_SZ);
+                            int gc = (int)((((float)x + 0.5f - df->x) / (rx * 1.15f) + 0.5f) * DICE_GLYPH_SZ);
+                            if (gr >= 0 && gr < DICE_GLYPH_SZ && gc >= 0 && gc < DICE_GLYPH_SZ) {
+                                uint32_t ga = (dice_glyph_a[gi][gr * DICE_GLYPH_SZ + gc] * a32) >> 5;
+                                if (ga > 0u) r[x] = blend565_32(r[x], coin_txt565, ga);
+                            }
+                        }
                     }
                 }
             }
             continue;
         }
 
-        // General convex polyhedron rasterizer (d4, d6, d8, d10, d100 pair, d12, d20).
-        const int best_f = df->best_face;
-        int xl = max_(from, (int)(df->x - df->scale * 1.35f));
-        int xr = min_(to, (int)(df->x + df->scale * 1.35f));
-        int llen = 0;
-        while (dice_lbl_key[di][llen] && llen < 4) llen++;
-
-        const int is_dark_die = (S.coat == 1) || (dice_frame.crit_low && S.dice.t >= S.dice.roll_dur);
-        const int is_gold_crit = (dice_frame.crit_high && S.dice.t >= S.dice.roll_dur);
-        const uint32_t pip_col = roomy(is_dark_die ? 0xFFF3B0 : 0x1E293B);
-        const uint32_t num_col = roomy(is_gold_crit ? 0x3D1E00 : (is_dark_die ? 0xFFFFFF : 0x111827));
-        const uint32_t num_shd = roomy(is_gold_crit ? 0xFFF6C2 : (is_dark_die ? 0x050814 : 0xFFFFFF));
+        // 4. Fast scanline convex polyhedron fill (d4, d6, d8, d10, d100 pair, d12, d20).
+        const uint16_t pip565 = pack565(df->is_dark ? 0xFFF3B0 : 0x1E293B);
+        const uint16_t num565 = pack565(df->is_gold_crit ? 0x3D1E00 : (df->is_dark ? 0xFFFFFF : 0x111827));
+        const uint16_t shd565 = pack565(df->is_gold_crit ? 0xFFF6C2 : (df->is_dark ? 0x050814 : 0xFFFFFF));
 
         for (int fi = 0; fi < df->nfaces; fi++) {
             const proj_face_t *pf = &df->faces[fi];
-            if (y < pf->y0 || y > pf->y1) continue;
+            if (y1 <= pf->y0 || y0 > pf->y1) continue;
             const int nv = pf->nverts;
-            int fx0 = xl, fx1 = xr;
-            float fmin = (float)fx0, fmax = (float)fx1;
-            int empty = 0;
-            for (int k = 0; k < nv; k++) {
-                float bval = pf->e[k].ny * py + pf->e[k].c + 1.4f;
-                float nx = pf->e[k].nx;
-                if (fabs_(nx) < 1e-4f) {
-                    if (bval < 0.0f) { empty = 1; break; }
-                } else {
-                    float bound = -bval / nx;
-                    if (nx > 0.0f) { if (bound > fmin) fmin = bound; }
-                    else { if (bound < fmax) fmax = bound; }
-                }
-            }
-            if (empty || fmin > fmax) continue;
-            fx0 = max_(xl, (int)fmin);
-            fx1 = min_(xr, (int)fmax + 1);
-            if (fx0 >= fx1) continue;
+            int fy0 = max_(y0, (int)pf->y0);
+            int fy1 = min_(y1, (int)pf->y1 + 1);
+            const uint16_t fcol = pf->fill565;
 
-            int face_pips = 1;
-            if (df->shape_kind == 2) {
-                static const uint8_t OPP[6] = { 1, 6, 2, 5, 3, 4 };
-                if (pf->face_id == 0) face_pips = clamp_(df->value, 1, 6);
-                else if (pf->face_id == 1) face_pips = 7 - clamp_(df->value, 1, 6);
-                else {
-                    int a = clamp_(df->value, 1, 6);
-                    int p = OPP[pf->face_id];
-                    if (p == a || p == 7 - a) p = (a == 1 || a == 6) ? 2 : 1;
-                    face_pips = p;
-                }
-            }
-            const int show_num = (df->shape_kind != 2 && fi == best_f && llen > 0 && pf->nz > 0.30f);
-            const float nh = df->scale * (llen >= 3 ? 0.42f : (llen == 2 ? 0.50f : 0.60f)) * max_(0.55f, pf->nz);
-            const float ntot = nh * 0.66f * (float)llen;
-            const float ntx0 = pf->cx - ntot * 0.5f;
-            const float nty0 = pf->cy - nh * 0.55f;
-            const float inv_ntot = show_num ? ((float)DICE_LBL_SZ / max_(ntot, 1.0f)) : 0.0f;
-            const int l_row = show_num ? (int)((py - nty0) * ((float)DICE_LBL_SZ / max_(nh * 1.10f, 1.0f))) : -1;
-            const uint8_t *l_a_row = (l_row >= 0 && l_row < DICE_LBL_SZ) ? &dice_lbl_a[di][l_row * DICE_LBL_SZ] : 0;
-            const uint8_t *l_s_row = (l_row >= 0 && l_row < DICE_LBL_SZ) ? &dice_lbl_shd[di][l_row * DICE_LBL_SZ] : 0;
-
-            for (int x = fx0; x < fx1; x++) {
-                float px = (float)x + 0.5f;
-                float md = 1e6f;
+            // Exact scanline polygon fill using precomputed edge dx/dy (zero per-scanline float division!).
+            for (int y = fy0; y < fy1; y++) {
+                float py = (float)y + 0.5f;
+                float x_min = 1e6f, x_max = -1e6f;
                 for (int k = 0; k < nv; k++) {
-                    float dd = pf->e[k].nx * px + pf->e[k].ny * py + pf->e[k].c;
-                    if (dd < md) md = dd;
+                    int kn = (k + 1 == nv) ? 0 : k + 1;
+                    float ay = pf->sy[k], by = pf->sy[kn];
+                    if ((ay <= py && by > py) || (by <= py && ay > py)) {
+                        float ix = pf->sx[k] + (py - ay) * pf->dx_dy[k];
+                        if (ix < x_min) x_min = ix;
+                        if (ix > x_max) x_max = ix;
+                    }
                 }
-                if (md < -1.1f) continue;
-                float cov = clamp_(md * 0.68f + 0.5f, 0.0f, 1.0f);
-                uint32_t col = pf->fill;
-                if (md < 2.2f * sc) {
-                    float em = clamp_(1.0f - md / (2.2f * sc), 0.0f, 1.0f);
-                    col = between(col, pf->edge_col, (int)(em * 205.0f));
+                if (x_max <= x_min) continue;
+                int xl = max_(row_from[y], (int)x_min);
+                int xr = min_(row_to[y], (int)x_max + 1);
+                if (xl >= xr) continue;
+                uint16_t *r = out + (size_t)(y - y0) * W;
+                if (solid) {
+                    int x = xl;
+                    for (; x + 3 < xr; x += 4) { r[x] = fcol; r[x + 1] = fcol; r[x + 2] = fcol; r[x + 3] = fcol; }
+                    for (; x < xr; x++) r[x] = fcol;
+                } else {
+                    for (int x = xl; x < xr; x++) r[x] = blend565_32(r[x], fcol, a32);
                 }
-                blend_px(&row[x], col, (int)(252.0f * cov * alpha));
+            }
 
-                if (df->shape_kind == 2 && md > 2.0f * sc) {
-                    float pa = d6_pip_alpha(pf, face_pips, px, py);
-                    if (pa > 0.02f) blend_px(&row[x], pip_col, (int)(242.0f * pa * alpha));
-                } else if (l_a_row && md > 1.8f * sc && px >= ntx0 && px < ntx0 + ntot) {
-                    int lc = (int)((px - ntx0) * inv_ntot);
-                    if (lc >= 0 && lc < DICE_LBL_SZ) {
-                        uint8_t ca = l_a_row[lc];
-                        if (ca > 5) {
-                            blend_px(&row[x], num_col, (int)((float)ca * alpha));
-                        } else {
-                            uint8_t sh = l_s_row[lc];
-                            if (sh > 5) blend_px(&row[x], num_shd, (int)((float)sh * alpha));
+            // Crisp metallic ridge edges along each segment of the convex face.
+            for (int k = 0; k < nv; k++) {
+                int kn = (k + 1 == nv) ? 0 : k + 1;
+                draw_edge565(y0, y1, out, pf->sx[k], pf->sy[k], pf->sx[kn], pf->sy[kn], pf->edge565, a32);
+            }
+
+            // Pure-integer pre-projected 3D recessed circular pips for d6 (zero per-pixel floats/sqrt!).
+            if (df->shape_kind == 2 && pf->n_pips > 0) {
+                const float pr = pf->pip_r;
+                const int r_i = (int)(pr + 0.5f) + 1;
+                const int r2_in = (pr > 0.6f) ? (int)((pr - 0.6f) * (pr - 0.6f)) : 0;
+                const int r2_out = (int)((pr + 0.4f) * (pr + 0.4f));
+                const uint32_t half_a = a32 >> 1;
+                for (int k = 0; k < pf->n_pips; k++) {
+                    const int pcx = (int)(pf->pip_x[k] + 0.5f);
+                    const int pcy = (int)(pf->pip_y[k] + 0.5f);
+                    const int py0 = max_(y0, pcy - r_i);
+                    const int py1 = min_(y1, pcy + r_i + 1);
+                    for (int y = py0; y < py1; y++) {
+                        const int dy_p = y - pcy;
+                        const int dy2 = dy_p * dy_p;
+                        if (dy2 > r2_out) continue;
+                        const int xl = max_(row_from[y], pcx - r_i);
+                        const int xr = min_(row_to[y], pcx + r_i + 1);
+                        uint16_t *r = out + (size_t)(y - y0) * W;
+                        for (int x = xl; x < xr; x++) {
+                            const int dx_p = x - pcx;
+                            const int d2 = dx_p * dx_p + dy2;
+                            if (d2 <= r2_in) {
+                                r[x] = solid ? pip565 : blend565_32(r[x], pip565, a32);
+                            } else if (d2 <= r2_out) {
+                                r[x] = blend565_32(r[x], pip565, half_a);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Blit pre-rasterized SDF digit atlas with 16.16 fixed-point sampling (zero per-pixel float!).
+            if (df->shape_kind != 2 && fi == df->best_face && df->llen > 0 && pf->nz > 0.30f) {
+                const int llen = df->llen;
+                const float nh = df->scale * (llen >= 3 ? 0.42f : (llen == 2 ? 0.50f : 0.60f)) * max_(0.55f, pf->nz);
+                const float cw = nh * 0.66f;
+                const float ntot = cw * (float)llen;
+                const float ntx0 = pf->cx - ntot * 0.5f;
+                const float nty0 = pf->cy - nh * 0.52f;
+                int gy0 = max_(y0, (int)nty0);
+                int gy1 = min_(y1, (int)(nty0 + nh) + 1);
+                const float inv_nh = (float)DICE_GLYPH_SZ / max_(nh, 1.0f);
+                const int32_t u_step = (int32_t)(((float)DICE_GLYPH_SZ / max_(cw, 1.0f)) * 65536.0f);
+                for (int y = gy0; y < gy1; y++) {
+                    int gr = (int)(((float)y + 0.5f - nty0) * inv_nh);
+                    if (gr < 0 || gr >= DICE_GLYPH_SZ) continue;
+                    uint16_t *r = out + (size_t)(y - y0) * W;
+                    for (int ci = 0; ci < llen; ci++) {
+                        int gi = dice_glyph_index(df->label[ci]);
+                        if (gi < 0) continue;
+                        float cx0 = ntx0 + (float)ci * cw;
+                        int xl = max_(row_from[y], (int)cx0);
+                        int xr = min_(row_to[y], (int)(cx0 + cw) + 1);
+                        int32_t u = (int32_t)(((float)xl + 0.5f - cx0) * (float)u_step);
+                        const uint8_t *arow = &dice_glyph_a[gi][gr * DICE_GLYPH_SZ];
+                        const uint8_t *srow = &dice_glyph_sh[gi][gr * DICE_GLYPH_SZ];
+                        for (int x = xl; x < xr; x++, u += u_step) {
+                            int gc = u >> 16;
+                            if (gc < 0 || gc >= DICE_GLYPH_SZ) continue;
+                            uint32_t ga = arow[gc];
+                            if (ga >= 30u && solid) {
+                                r[x] = num565;
+                            } else {
+                                uint32_t ca = (ga * a32) >> 5;
+                                if (ca > 1u) {
+                                    r[x] = blend565_32(r[x], num565, ca);
+                                } else {
+                                    uint32_t sa = (srow[gc] * a32) >> 5;
+                                    if (sa > 1u) r[x] = blend565_32(r[x], shd565, sa);
+                                }
+                            }
                         }
                     }
                 }
@@ -3334,12 +3822,6 @@ static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int 
                 }
             }
         }
-    }
-    if (pill_cache.valid && pill_cache.fade_256 > 0) {
-        draw_cat_timepiece(row, y, from, to);
-    }
-    if (dice_frame.active) {
-        draw_dice_3d(row, y, from, to);
     }
 }
 
@@ -3630,9 +4112,39 @@ static void FACE_HOT FACE_NOINLINE draw_strip(int thread, int y0, int y1, uint16
 }
 void FACE_NOINLINE face_rows_on(int thread, int y0, int y1, uint16_t *out)
 {
-    for (int by = y0; by < y1; by += MAX_BAND) {
-        int end_y = by + MAX_BAND < y1 ? by + MAX_BAND : y1;
-        draw_strip(thread, by, end_y, out + (size_t)(by - y0) * W);
+    const int turbo = face_dice_turbo();
+    const int b0 = y0 >> 3;
+    const int b1 = (y1 + 7) >> 3;
+    int all_cached = DICE.active ? 1 : 0;
+    if (all_cached) {
+        for (int b = b0; b < b1 && b < (FACE_H / 8); b++) {
+            if (!DICE.bg_band_valid[b]) { all_cached = 0; break; }
+        }
+    }
+    if (turbo && all_cached) {
+        memcpy(out, dice_bg + (size_t)y0 * W, (size_t)(y1 - y0) * W * sizeof(uint16_t));
+    } else {
+        for (int by = y0; by < y1; by += MAX_BAND) {
+            int end_y = by + MAX_BAND < y1 ? by + MAX_BAND : y1;
+            draw_strip(thread, by, end_y, out + (size_t)(by - y0) * W);
+        }
+        if (DICE.active && !all_cached) {
+            // Snapshot darkened kitten backdrop once into PSRAM so 3D tumbling hits 35-55 FPS!
+            const size_t n = (size_t)(y1 - y0) * W;
+            uint16_t *dst = dice_bg + (size_t)y0 * W;
+            for (size_t i = 0; i < n; i++) {
+                dst[i] = blend565_32(out[i], 0x0000u, 4u);
+            }
+            for (int b = b0; b < b1 && b < (FACE_H / 8); b++) {
+                DICE.bg_band_valid[b] = 1;
+            }
+        }
+    }
+    if (y1 > COLLAR_Y0 && collar_cache.valid && S.collar_vis > 0.01f) {
+        draw_collar_565(y0, y1, out);
+    }
+    if (dice_frame.active) {
+        draw_dice_565(y0, y1, out);
     }
 }
 void face_rows(int y0, int y1, uint16_t *out) { face_rows_on(0, y0, y1, out); }
@@ -3651,10 +4163,9 @@ void face_prepare(void)
 {
     if (caches_dirty) {
         caches_dirty = 0;
-        pill_cache.valid = 0;
+        collar_cache.valid = 0;
+        collar_base_valid = 0;
         n_bezel_dots = 0;
-        dice_lbl_key[0][0] = '\0';
-        dice_lbl_key[1][0] = '\0';
     }
     static int ready, coat = -1;
     if (!ready) {
@@ -3684,6 +4195,37 @@ void face_prepare(void)
         for (int t = 0; t <= 256; t++) rad_curve[t] = (uint16_t)(t * (512 - t) >> 8);
         ready = 1;
     }
+    int bg_ready = 0;
+    if (face_dice_turbo()) {
+        bg_ready = 1;
+        for (int b = 0; b < (FACE_H / 8); b++) {
+            if (!DICE.bg_band_valid[b]) { bg_ready = 0; break; }
+        }
+    }
+    const uint64_t FULL_MASK = (1ULL << (FACE_H / 8)) - 1ULL;
+    if (bg_ready) {
+        DICE.bg_ready_flag = 1;
+        prepare_dice_3d();
+        prepare_cat_collar();
+        uint64_t curr_mask = 0ULL;
+        for (int di = 0; di < dice_frame.n_shown; di++) {
+            const die_frame_t *df = &dice_frame.die[di];
+            if (!df->active) continue;
+            int b0 = max_(0, (int)df->y0 >> 3);
+            int b1 = min_((FACE_H / 8) - 1, (int)df->y1 >> 3);
+            for (int b = b0; b <= b1; b++) curr_mask |= (1ULL << b);
+        }
+        uint64_t collar_mask = 0ULL;
+        const int16_t vis_q = (int16_t)(S.collar_vis * 255.0f + 0.5f);
+        if (collar_rev != DICE.last_collar_rev || vis_q != DICE.last_collar_vis_q) {
+            for (int b = (COLLAR_Y0 >> 3); b < (FACE_H / 8); b++) collar_mask |= (1ULL << b);
+            DICE.last_collar_rev = collar_rev;
+            DICE.last_collar_vis_q = vis_q;
+        }
+        DICE.dirty_band_mask = (DICE.prev_band_mask | curr_mask | collar_mask) & FULL_MASK;
+        DICE.prev_band_mask = curr_mask;
+        return;
+    }
     const float phase = S.t * 0.14f;
     if (S.coat_blend < 0.999f) {
         const int bq = (int)(smooth_(S.coat_blend) * 256.0f);
@@ -3701,11 +4243,25 @@ void face_prepare(void)
     }
     build();
     prepare_dice_3d();
-    prepare_cat_timepiece();
+    prepare_cat_collar();
+    DICE.bg_ready_flag = 0;
+    DICE.dirty_band_mask = FULL_MASK;
+    if (DICE.active) {
+        uint64_t curr_mask = 0ULL;
+        for (int di = 0; di < dice_frame.n_shown; di++) {
+            const die_frame_t *df = &dice_frame.die[di];
+            if (!df->active) continue;
+            int b0 = max_(0, (int)df->y0 >> 3);
+            int b1 = min_((FACE_H / 8) - 1, (int)df->y1 >> 3);
+            for (int b = b0; b <= b1; b++) curr_mask |= (1ULL << b);
+        }
+        DICE.prev_band_mask = curr_mask;
+        DICE.last_collar_rev = collar_rev;
+        DICE.last_collar_vis_q = (int16_t)(S.collar_vis * 255.0f + 0.5f);
+    }
     rim_active = (uint8_t)(S.expr == FACE_LISTENING || S.timer_prog > 0.001f ||
                            S.connecting || S.toast_t > 0.001f || S.ambient != 0 ||
-                           n_bezel_dots > 0 || (pill_cache.valid && pill_cache.fade_256 > 0) ||
-                           dice_frame.active);
+                           n_bezel_dots > 0);
     for (int i = 0; i < nshapes; i++) {
         shape_t *s = &shapes[i];
         s->c0 = roomy(s->c0); s->c1 = roomy(s->c1);

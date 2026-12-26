@@ -96,6 +96,7 @@ private:
     void save_pitch_nvs(int percent);
     void save_barge_in_mode_nvs(int mode);
     void save_ambient_mode_nvs(int mode);
+    void save_clock_mode_nvs(int mode);
     void save_memories_nvs();
     void save_custom_tools();
     void flush_dirty_storage(bool allow_nvs_fallback);

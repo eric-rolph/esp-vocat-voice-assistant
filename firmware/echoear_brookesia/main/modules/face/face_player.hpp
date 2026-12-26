@@ -69,10 +69,14 @@ public:
     void flash_toast(uint32_t rgb, float progress = 1.0F, float duration_sec = 0.95F, bool rainbow = false);
     bool set_ambient_mode(int mode);
     int ambient_mode() const { return ambient_mode_.load(); }
+    bool set_clock_mode(int mode);
+    int clock_mode() const { return clock_mode_.load(); }
     void show_badge(std::string_view text, uint32_t accent_rgb, float duration_sec = 3.2F);
     void set_clock(int hour24, int minute, bool show);
-    void peek_clock(float duration_sec = 6.0F);
+    void peek_clock(float duration_sec = 6.5F);
     void roll_dice_3d(int sides, int result, int secondary, int count, int flags, uint32_t seed);
+    void roll_dice_many(int sides, const int *values, const uint8_t *kept, int n_shown,
+                        int total_count, int flags, uint32_t seed);
 
 private:
     FacePlayer() = default;
@@ -80,7 +84,7 @@ private:
     static void draw_task(void *arg);
     static void help_task(void *arg);
     static void send_task(void *arg);
-    void draw_bands(int thread, int stop_band);
+    void draw_bands(int thread, int stop_idx);
     void follow_mouth(float open, uint64_t now_ms);
 
     Config config_;
@@ -94,6 +98,7 @@ private:
     std::atomic<bool> timer_urgent_{false};
     std::atomic<bool> connecting_{false};
     std::atomic<int> ambient_mode_{0};
+    std::atomic<int> clock_mode_{0};
     std::atomic<int> clock_hour_{-1};
     std::atomic<int> clock_minute_{0};
     std::atomic<bool> clock_show_{false};
@@ -119,9 +124,10 @@ private:
     float clock_peek_duration_ = 6.0F;
     struct PendingDice {
         int sides = 6;
-        int result = 1;
-        int secondary = 0;
-        int count = 1;
+        int16_t values[FACE_MAX_DICE]{};
+        uint8_t kept[FACE_MAX_DICE]{};
+        int n_shown = 1;
+        int total_count = 1;
         int flags = 0;
         uint32_t seed = 0;
     };
@@ -135,6 +141,8 @@ private:
     float lean_ = 0;
 
     std::atomic<int> next_band_{0};
+    int dirty_bands_[FACE_H / 8]{};
+    int help_stop_ = (FACE_H / 8) - 4;
     // 0 = idle, 1 = frame open for helper, 2 = helper actively drawing bands
     std::atomic<int> help_state_{0};
     void *help_task_ = nullptr;

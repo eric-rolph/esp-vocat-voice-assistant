@@ -682,6 +682,7 @@ void test_aaa_studio_visuals_and_helpers()
     face_prepare();
     face_rows(260, 320, asleep_base);
     face_clock(22, 45, 1);
+    for (int i = 0; i < 8; ++i) face_step(1 / 30.0F);
     face_prepare();
     face_rows(260, 320, asleep_clk);
     assert(asleep_clk[34 * FACE_W + 180] != asleep_base[34 * FACE_W + 180]);
@@ -826,6 +827,69 @@ void test_dnd_dice_and_artistic_timepiece()
         if (mid_a[i] != mid_b[i]) diff_px++;
     }
     assert(diff_px > 500);
+
+    // 6. Clock visibility modes: bedside (default hidden awake, visible asleep/peek), always, off.
+    assert(parse_clock_mode("bedside") == 0 && std::string(clock_mode_name(0)) == "bedside");
+    assert(parse_clock_mode("SLEEP") == 0 && parse_clock_mode("auto") == 0);
+    assert(parse_clock_mode("always") == 1 && std::string(clock_mode_name(1)) == "always");
+    assert(parse_clock_mode("show") == 1 && parse_clock_mode("on") == 1);
+    assert(parse_clock_mode("off") == 2 && std::string(clock_mode_name(2)) == "off");
+    assert(parse_clock_mode("hide") == 2 && parse_clock_mode("invalid") == -1);
+
+    static uint16_t clean_fb[FACE_W * 80];
+    static uint16_t mode_fb[FACE_W * 80];
+    face_init(303);
+    face_coat(0);
+    face_expression(FACE_NEUTRAL);
+    face_clock(14, 30, 1);
+    face_clock_mode(0);
+    assert(face_get_clock_mode() == 0);
+    face_step(1 / 30.0F);
+    face_prepare();
+    face_rows(260, 340, clean_fb);
+
+    // Always mode shows the curved collar clock even while awake!
+    face_clock_mode(1);
+    for (int i = 0; i < 10; ++i) face_step(1 / 30.0F);
+    face_prepare();
+    face_rows(260, 340, mode_fb);
+    assert(mode_fb[40 * FACE_W + 180] != clean_fb[40 * FACE_W + 180]);
+
+    // Off mode hides collar clock even when asleep!
+    face_init(304);
+    face_expression(FACE_ASLEEP);
+    face_clock(22, 45, 1);
+    face_clock_mode(2);
+    for (int i = 0; i < 10; ++i) face_step(1 / 30.0F);
+    face_prepare();
+    face_rows(260, 340, clean_fb);
+    face_clock_mode(0);
+    for (int i = 0; i < 10; ++i) face_step(1 / 30.0F);
+    face_prepare();
+    face_rows(260, 340, mode_fb);
+    assert(mode_fb[40 * FACE_W + 180] != clean_fb[40 * FACE_W + 180]);
+
+    // 7. Multi-die turbo 3D rendering (1, 2, 4, 8, 12, 20 simultaneous dice) under ASan+UBSan.
+    const int counts[] = { 1, 2, 4, 8, 12, 20 };
+    for (int cnt : counts) {
+        int vals[FACE_MAX_DICE] = {};
+        uint8_t kp[FACE_MAX_DICE] = {};
+        for (int i = 0; i < cnt; ++i) {
+            vals[i] = 1 + (i % 6);
+            kp[i] = (cnt == 4 && i == 3) ? 0U : 1U;
+        }
+        face_init(700 + static_cast<uint32_t>(cnt));
+        face_coat(cnt % FACE_COATS);
+        face_expression(FACE_NEUTRAL);
+        face_roll_dice_many(6, vals, kp, cnt, cnt, 0, 0xABCD0001u + static_cast<uint32_t>(cnt) * 31u);
+        assert(face_dice_turbo() == 1);
+        for (int step = 0; step < 5; ++step) {
+            for (int k = 0; k < 25; ++k) face_step(1.0F / 30.0F);
+            face_prepare();
+            for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+        }
+        assert(face_dice_turbo() == 0);
+    }
 }
 
 } // namespace

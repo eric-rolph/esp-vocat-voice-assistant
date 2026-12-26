@@ -348,6 +348,18 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   },
   {
     "type": "function",
+    "name": "set_clock_mode",
+    "description": "Set collar clock visibility (bedside/always/off).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["bedside", "always", "off"] }
+      },
+      "required": ["mode"]
+    }
+  },
+  {
+    "type": "function",
     "name": "roll_dice",
     "description": "Roll D&D dice/coin/range (coin,d4..d100,d%,4d6dl1,8d6,d20+5 adv/dis,1-100).",
     "parameters": {
@@ -384,7 +396,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "custom_tool",
-    "description": "Saved macros (k=v; volume/brightness/coat/costume/color/pitch/timer=sec[:lbl]/stopwatch/sleep/counter/feeling/remember/chime/ambient/barge_in/studio/roll/say).",
+    "description": "Saved macros (k=v; volume/brightness/coat/costume/color/pitch/timer=sec[:lbl]/stopwatch/sleep/counter/feeling/remember/chime/ambient/clock/barge_in/studio/roll/say).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -1461,6 +1473,12 @@ void RealTimeAgent::load_preferences()
             ESP_LOGI(TAG, "Loaded saved ambient mode from NVS: %s (%ld)",
                      device_tools::ambient_mode_name(static_cast<int>(ambient)), static_cast<long>(ambient));
         }
+        int32_t clk_mode = 0;
+        if (nvs_get_i32(handle, "clk_mode", &clk_mode) == ESP_OK && clk_mode >= 0 && clk_mode <= 2) {
+            FacePlayer::get_instance().set_clock_mode(static_cast<int>(clk_mode));
+            ESP_LOGI(TAG, "Loaded saved clock mode from NVS: %s (%ld)",
+                     device_tools::clock_mode_name(static_cast<int>(clk_mode)), static_cast<long>(clk_mode));
+        }
         {
             const std::lock_guard<std::mutex> io_lock(storage_io_mutex_);
             wl_handle_t wl = WL_INVALID_HANDLE;
@@ -1713,6 +1731,18 @@ void RealTimeAgent::save_ambient_mode_nvs(int mode)
         nvs_commit(handle);
         nvs_close(handle);
     }
+}
+
+void RealTimeAgent::save_clock_mode_nvs(int mode)
+{
+    run_on_internal_stack("NvsIO", 4096, [mode]() {
+        nvs_handle_t handle = 0;
+        if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+            nvs_set_i32(handle, "clk_mode", static_cast<int32_t>(std::clamp(mode, 0, 2)));
+            nvs_commit(handle);
+            nvs_close(handle);
+        }
+    });
 }
 
 void RealTimeAgent::flush_dirty_storage(bool allow_nvs_fallback)
@@ -2428,6 +2458,22 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
             ESP_LOGI(TAG, "Tool set_ambient_mode: %s (%d)",
                      device_tools::ambient_mode_name(mode), mode);
         }
+    } else if (strcmp(name, "set_clock_mode") == 0) {
+        const char *mode_str = cjson_str_or_empty(args, "mode");
+        const int mode = device_tools::parse_clock_mode(mode_str ? mode_str : "");
+        if (mode < 0) {
+            out = "Unknown clock mode. Valid options are bedside, always, or off.";
+        } else {
+            FacePlayer::get_instance().set_clock_mode(mode);
+            save_clock_mode_nvs(mode);
+            if (mode == 1) {
+                sync_clock_face();
+            }
+            out = std::string("Collar clock mode set to ") +
+                  device_tools::clock_mode_name(mode) + " and saved.";
+            ESP_LOGI(TAG, "Tool set_clock_mode: %s (%d)",
+                     device_tools::clock_mode_name(mode), mode);
+        }
     } else if (strcmp(name, "roll_dice") == 0) {
         const char *spec = cjson_str_or_empty(args, "spec");
         device_tools::DiceRollResult r;
@@ -2441,7 +2487,31 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                               (r.is_crit_high ? 8 : 0) |
                               (r.is_crit_low ? 16 : 0);
             if (r.sides >= 2) {
-                FacePlayer::get_instance().roll_dice_3d(r.sides, r.primary_die, r.secondary_die, r.count, flags, anim_seed);
+                int vals[FACE_MAX_DICE]{};
+                uint8_t kp[FACE_MAX_DICE]{};
+                int n_shown = 1;
+                if (r.is_percentile) {
+                    n_shown = 2;
+                    vals[0] = r.primary_die; vals[1] = r.secondary_die;
+                    kp[0] = 1; kp[1] = 1;
+                } else if (r.count <= FACE_MAX_DICE && !r.rolls.empty()) {
+                    n_shown = static_cast<int>(r.rolls.size());
+                    for (int i = 0; i < n_shown; ++i) {
+                        vals[i] = r.rolls[static_cast<size_t>(i)];
+                        kp[i] = (i < static_cast<int>(r.kept.size()) && r.kept[static_cast<size_t>(i)]) ? 1U : 0U;
+                    }
+                } else if (!r.rolls.empty()) {
+                    n_shown = FACE_MAX_DICE;
+                    for (int i = 0; i < n_shown; ++i) {
+                        const size_t idx = (static_cast<size_t>(i) * r.rolls.size()) / static_cast<size_t>(n_shown);
+                        vals[i] = r.rolls[idx];
+                        kp[i] = (idx < r.kept.size() && r.kept[idx]) ? 1U : 0U;
+                    }
+                } else {
+                    vals[0] = r.primary_die;
+                    kp[0] = 1U;
+                }
+                FacePlayer::get_instance().roll_dice_many(r.sides, vals, kp, n_shown, r.count, flags, anim_seed);
             }
             if (r.count > 1 || r.modifier != 0 || r.sides == 0 || r.is_crit_high || r.is_crit_low) {
                 FacePlayer::get_instance().show_badge(
@@ -2706,6 +2776,14 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                             save_ambient_mode_nvs(am);
                             summary += std::string("ambient=") + device_tools::ambient_mode_name(am);
                         }
+                    } else if (k == "clock") {
+                        const int cm = device_tools::parse_clock_mode(v);
+                        if (cm >= 0) {
+                            FacePlayer::get_instance().set_clock_mode(cm);
+                            save_clock_mode_nvs(cm);
+                            if (cm == 1) sync_clock_face();
+                            summary += std::string("clock=") + device_tools::clock_mode_name(cm);
+                        }
                     } else if (k == "barge_in") {
                         const int bm = device_tools::parse_barge_in_mode(v);
                         if (bm >= 0) {
@@ -2726,8 +2804,32 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                                               (r.is_crit_high ? 8 : 0) |
                                               (r.is_crit_low ? 16 : 0);
                             if (r.sides >= 2) {
-                                FacePlayer::get_instance().roll_dice_3d(
-                                    r.sides, r.primary_die, r.secondary_die, r.count, flags, esp_random()
+                                int vals[FACE_MAX_DICE]{};
+                                uint8_t kp[FACE_MAX_DICE]{};
+                                int n_shown = 1;
+                                if (r.is_percentile) {
+                                    n_shown = 2;
+                                    vals[0] = r.primary_die; vals[1] = r.secondary_die;
+                                    kp[0] = 1; kp[1] = 1;
+                                } else if (r.count <= FACE_MAX_DICE && !r.rolls.empty()) {
+                                    n_shown = static_cast<int>(r.rolls.size());
+                                    for (int i = 0; i < n_shown; ++i) {
+                                        vals[i] = r.rolls[static_cast<size_t>(i)];
+                                        kp[i] = (i < static_cast<int>(r.kept.size()) && r.kept[static_cast<size_t>(i)]) ? 1U : 0U;
+                                    }
+                                } else if (!r.rolls.empty()) {
+                                    n_shown = FACE_MAX_DICE;
+                                    for (int i = 0; i < n_shown; ++i) {
+                                        const size_t idx = (static_cast<size_t>(i) * r.rolls.size()) / static_cast<size_t>(n_shown);
+                                        vals[i] = r.rolls[idx];
+                                        kp[i] = (idx < r.kept.size() && r.kept[idx]) ? 1U : 0U;
+                                    }
+                                } else {
+                                    vals[0] = r.primary_die;
+                                    kp[0] = 1U;
+                                }
+                                FacePlayer::get_instance().roll_dice_many(
+                                    r.sides, vals, kp, n_shown, r.count, flags, esp_random()
                                 );
                             }
                             if (r.count > 1 || r.modifier != 0 || r.sides == 0 || r.is_crit_high || r.is_crit_low) {
@@ -2871,6 +2973,7 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
               ", costume=" + device_tools::costume_name(FacePlayer::get_instance().coat(), FacePlayer::get_instance().costume()) +
               ", costume_color=" + device_tools::costume_color_name(FacePlayer::get_instance().costume_color()) +
               ", ambient=" + device_tools::ambient_mode_name(FacePlayer::get_instance().ambient_mode()) +
+              ", clock=" + device_tools::clock_mode_name(FacePlayer::get_instance().clock_mode()) +
               ", barge_in=" + bi_str +
               (demo_mode_.load() ? std::string(", studio=on") : std::string()) +
               ", pitch=" + std::to_string(voice_pitch_percent_.load()) + "%" +

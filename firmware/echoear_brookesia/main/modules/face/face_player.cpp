@@ -326,6 +326,15 @@ bool FacePlayer::set_ambient_mode(int mode)
     return true;
 }
 
+bool FacePlayer::set_clock_mode(int mode)
+{
+    if (mode < 0 || mode > 2) {
+        return false;
+    }
+    clock_mode_.store(mode);
+    return true;
+}
+
 void FacePlayer::show_badge(std::string_view text, uint32_t accent_rgb, float duration_sec)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -355,21 +364,41 @@ void FacePlayer::peek_clock(float duration_sec)
 
 void FacePlayer::roll_dice_3d(int sides, int result, int secondary, int count, int flags, uint32_t seed)
 {
+    int vals[2] = { result, secondary };
+    uint8_t kp[2] = { 1U, 1U };
+    const int n_shown = ((flags & 1) || (flags & 4)) ? 2 : 1;
+    roll_dice_many(sides, vals, kp, n_shown, count, flags, seed);
+}
+
+void FacePlayer::roll_dice_many(int sides, const int *values, const uint8_t *kept, int n_shown,
+                                int total_count, int flags, uint32_t seed)
+{
+    const int clamped_n = std::clamp(n_shown, 1, FACE_MAX_DICE);
     const std::lock_guard<std::mutex> lock(mutex_);
-    pending_dice_ = PendingDice{sides, result, secondary, count, flags, seed};
+    pending_dice_ = PendingDice{};
+    pending_dice_.sides = sides;
+    pending_dice_.n_shown = clamped_n;
+    pending_dice_.total_count = total_count > 0 ? total_count : clamped_n;
+    pending_dice_.flags = flags;
+    pending_dice_.seed = seed;
+    for (int i = 0; i < clamped_n; ++i) {
+        pending_dice_.values[i] = static_cast<int16_t>(values ? values[i] : 1);
+        pending_dice_.kept[i] = kept ? (kept[i] ? 1U : 0U) : 1U;
+    }
     dice_dirty_ = true;
 }
 
-void FacePlayer::draw_bands(int thread, int stop_band)
+void FacePlayer::draw_bands(int thread, int stop_idx)
 {
     while (true) {
-        int band = next_band_.load(std::memory_order_relaxed);
-        if (band >= stop_band) {
+        int idx = next_band_.load(std::memory_order_relaxed);
+        if (idx >= stop_idx) {
             break;
         }
-        if (!next_band_.compare_exchange_weak(band, band + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        if (!next_band_.compare_exchange_weak(idx, idx + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             continue;
         }
+        const int band = dirty_bands_[idx];
         Rows rows{nullptr, band};
         xQueueReceive(static_cast<QueueHandle_t>(free_rows_), &rows.pixels, portMAX_DELAY);
         face_rows_on(thread, band * BAND_ROWS, (band + 1) * BAND_ROWS, rows.pixels);
@@ -384,7 +413,7 @@ void FacePlayer::help_task(void *arg)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         int expected = 1;
         if (self->help_state_.compare_exchange_strong(expected, 2, std::memory_order_acq_rel)) {
-            self->draw_bands(1, HELP_STOP_BAND);
+            self->draw_bands(1, self->help_stop_);
             self->help_state_.store(0, std::memory_order_release);
             xSemaphoreGive(static_cast<SemaphoreHandle_t>(self->help_done_));
         }
@@ -413,6 +442,14 @@ void FacePlayer::draw_task(void *arg)
     int64_t since_us = 0;
     uint32_t frames = 0;
     uint32_t drawing_ms = 0;
+    bool was_turbo = false;
+    int turbo_dice = 0;
+    int64_t turbo_start_us = 0;
+    uint32_t turbo_frames = 0;
+    uint32_t turbo_draw_ms = 0;
+    uint32_t turbo_prep_ms = 0;
+    uint32_t turbo_bands_ms = 0;
+    uint32_t turbo_bands_sum = 0;
     while (true) {
         const int64_t start_us = esp_timer_get_time();
         if (!self->is_visible()) {
@@ -513,10 +550,22 @@ void FacePlayer::draw_task(void *arg)
             face_clock_peek(peek_dur);
         }
         if (dice_to_apply) {
-            face_roll_dice(dice_req.sides, dice_req.result, dice_req.secondary,
-                           dice_req.count, dice_req.flags, dice_req.seed);
+            int vals[FACE_MAX_DICE]{};
+            for (int i = 0; i < dice_req.n_shown && i < FACE_MAX_DICE; ++i) {
+                vals[i] = dice_req.values[i];
+            }
+            face_roll_dice_many(dice_req.sides, vals, dice_req.kept,
+                                dice_req.n_shown, dice_req.total_count, dice_req.flags, dice_req.seed);
+            turbo_dice = dice_req.n_shown;
+            turbo_frames = 0;
+            turbo_draw_ms = 0;
+            turbo_prep_ms = 0;
+            turbo_bands_ms = 0;
+            turbo_bands_sum = 0;
+            turbo_start_us = start_us;
         }
         face_ambient(self->ambient_mode_.load());
+        face_clock_mode(self->clock_mode_.load());
         if (self->clock_hour_.load() >= 0) {
             face_clock(self->clock_hour_.load(), self->clock_minute_.load(), self->clock_show_.load() ? 1 : 0);
         }
@@ -535,20 +584,46 @@ void FacePlayer::draw_task(void *arg)
         face_step(static_cast<float>(start_us - last_us) / 1.0e6F);
         last_us = start_us;
         face_prepare();
+        const int64_t after_prep_us = esp_timer_get_time();
 
-        self->next_band_.store(0, std::memory_order_release);
-        self->help_state_.store(1, std::memory_order_release);
-        xTaskNotifyGive(static_cast<TaskHandle_t>(self->help_task_));
-        self->draw_bands(0, BANDS);
-        int expected = 1;
-        if (!self->help_state_.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
-            // Helper entered this frame (state 1 -> 2), so wait until it finishes touching shapes[]/pts[].
-            xSemaphoreTake(static_cast<SemaphoreHandle_t>(self->help_done_), portMAX_DELAY);
+        const bool turbo = (face_dice_turbo() != 0);
+        const uint64_t dirty_mask = turbo ? face_turbo_dirty_bands() : ~0ULL;
+        int band_count = 0;
+        if (turbo && dirty_mask != ~0ULL) {
+            for (int b = 0; b < BANDS; ++b) {
+                if ((dirty_mask >> b) & 1ULL) {
+                    self->dirty_bands_[band_count++] = b;
+                }
+            }
+            self->help_stop_ = 0;  // Core 0 draws dirty bands directly; Core 1 stays free for FaceSend + afe_feed.
+        } else {
+            for (int b = 0; b < BANDS; ++b) {
+                self->dirty_bands_[b] = b;
+            }
+            band_count = BANDS;
+            self->help_stop_ = HELP_STOP_BAND;
+        }
+        if (band_count > 0) {
+            self->next_band_.store(0, std::memory_order_release);
+            if (self->help_stop_ > 0) {
+                self->help_state_.store(1, std::memory_order_release);
+                xTaskNotifyGive(static_cast<TaskHandle_t>(self->help_task_));
+            }
+            self->draw_bands(0, band_count);
+            if (self->help_stop_ > 0) {
+                int expected = 1;
+                if (!self->help_state_.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
+                    // Helper entered this frame (state 1 -> 2), so wait until it finishes touching shapes[]/pts[].
+                    xSemaphoreTake(static_cast<SemaphoreHandle_t>(self->help_done_), portMAX_DELAY);
+                }
+            }
         }
         const int64_t after_wait_us = esp_timer_get_time();
 
         self->follow_mouth(is_talking ? face_mouth() : -1.0F, now);
         const auto spent_ms = static_cast<uint32_t>((after_wait_us - start_us) / 1000);
+        const auto prep_ms = static_cast<uint32_t>((after_prep_us - start_us) / 1000);
+        const auto bands_ms = static_cast<uint32_t>((after_wait_us - after_prep_us) / 1000);
         if (frames++ == 0) {
             since_us = start_us;
             drawing_ms = 0;
@@ -560,8 +635,31 @@ void FacePlayer::draw_task(void *arg)
                      static_cast<int>(drawing_ms / frames));
             frames = 0;
         }
-        // Pace asleep rendering at ~12 fps so Core 1 stays wide open for wake word; awake targets 30 fps.
-        const uint32_t target_frame_ms = (look.expression == FACE_ASLEEP) ? 83U : FRAME_MS;
+        // Pace 3D dice turbo tumble at 16 ms (~60 Hz cap), asleep at ~12 fps, awake at 30 fps.
+        if (turbo) {
+            if (turbo_frames++ == 0) {
+                turbo_start_us = start_us;
+                turbo_draw_ms = 0;
+                turbo_prep_ms = 0;
+                turbo_bands_ms = 0;
+                turbo_bands_sum = 0;
+            }
+            turbo_draw_ms += spent_ms;
+            turbo_prep_ms += prep_ms;
+            turbo_bands_ms += bands_ms;
+            turbo_bands_sum += static_cast<uint32_t>(band_count);
+        } else if (was_turbo && turbo_frames > 0) {
+            const float secs = std::max(0.001F, static_cast<float>(after_wait_us - turbo_start_us) / 1.0e6F);
+            ESP_LOGI(TAG, "3D dice turbo (%d dice): %.0f frames a second, %d ms/frame (prep=%d draw=%d bands=%d)",
+                     turbo_dice, static_cast<float>(turbo_frames) / secs,
+                     static_cast<int>(turbo_draw_ms / turbo_frames),
+                     static_cast<int>(turbo_prep_ms / turbo_frames),
+                     static_cast<int>(turbo_bands_ms / turbo_frames),
+                     static_cast<int>(turbo_bands_sum / turbo_frames));
+            turbo_frames = 0;
+        }
+        was_turbo = turbo;
+        const uint32_t target_frame_ms = turbo ? 16U : ((look.expression == FACE_ASLEEP) ? 83U : FRAME_MS);
         vTaskDelay(pdMS_TO_TICKS(spent_ms + 1 < target_frame_ms ? target_frame_ms - spent_ms : 1));
     }
 }

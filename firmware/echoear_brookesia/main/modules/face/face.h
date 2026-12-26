@@ -53,12 +53,18 @@ void face_status(int connecting);  // 1 shows rotating cyan connecting radar arc
 void face_toast(uint32_t rgb, float progress, float duration_sec, int rainbow);
 void face_ambient(int mode);  // 0=normal, 1=breathing, 2=nightlight
 int face_get_ambient(void);
+#define FACE_MAX_DICE 20
 void face_badge(const char *text, uint32_t accent_rgb, float duration_sec);
 void face_clock(int hour24, int minute, int show);
+void face_clock_mode(int mode);  // 0=bedside (default), 1=always, 2=off
+int face_get_clock_mode(void);
 void face_timer_detail(float progress, uint32_t remaining_sec, int urgent);
 void face_clock_peek(float duration_sec);
 // flags: bit0=two_dice, bit1=is_coin, bit2=is_percentile, bit3=crit_high, bit4=crit_low
 void face_roll_dice(int sides, int result, int secondary, int count, int flags, uint32_t seed);
+void face_roll_dice_many(int sides, const int *values, const uint8_t *kept, int n_shown, int total_count, int flags, uint32_t seed);
+int face_dice_turbo(void);  // 1 during high-FPS 3D tumble phase, 0 otherwise
+uint64_t face_turbo_dirty_bands(void);  // 45-bit bitmask of dirty 8-row bands during turbo 3D tumble
 
 void face_step(float seconds);  // move on
 void face_prepare(void);        // work out the shapes of this moment
