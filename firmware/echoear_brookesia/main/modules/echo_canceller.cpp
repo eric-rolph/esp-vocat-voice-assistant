@@ -30,9 +30,11 @@ extern "C" afe_config_t *__wrap_afe_config_init(
         return __real_afe_config_init(input_format, models, type, mode);
     }
     // The low cost one needs about 10 KB more internal memory, which the connection to OpenAI can't spare.
+    // AGGR NLP removes nonlinear 3W-speaker cavity harmonics so post-duck echo drops to near-zero (0 false commits),
+    // while vad_min_speech_ms=64 plus Verify-Before-Send keeps barge-in fast and quiet-speech friendly.
     config->aec_mode = AEC_MODE_FD_HIGH_PERF;
     config->aec_nlp_level = AEC_NLP_LEVEL_AGGR;
-    ESP_LOGI("EchoCanceller", "Full duplex, channels %s, filter length %d", input_format, config->aec_filter_length);
+    ESP_LOGI("EchoCanceller", "Full duplex, channels %s, filter length %d, NLP AGGR", input_format, config->aec_filter_length);
     return config;
 }
 
@@ -49,9 +51,7 @@ extern "C" void __wrap_afe_config_print(const afe_config_t *afe_config)
         // Disable AFE AGC so quiet pauses and residual echo are not amplified before VoiceInput's fixed gain.
         cfg->agc_init = false;
         cfg->vad_mode = VAD_MODE_2;  // responsive on real speech over playback while BargeInGate rejects echo
-        if (cfg->vad_min_speech_ms < 128) {
-            cfg->vad_min_speech_ms = 128;  // filter out brief single-frame clicks/knocks
-        }
+        cfg->vad_min_speech_ms = 64;  // fast trigger on natural barge-in while Verify-Before-Send checks post-duck speech
     }
     __real_afe_config_print(afe_config);
 }

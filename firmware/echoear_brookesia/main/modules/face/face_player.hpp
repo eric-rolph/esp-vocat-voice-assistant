@@ -43,6 +43,8 @@ public:
     bool feel(std::string_view name);
     bool set_coat(int coat);
     int coat() const { return coat_value_.load(); }
+    bool set_costume(int costume);
+    int costume() const { return costume_value_.load(); }
     void person_talks(bool talks);
     void hear(const uint8_t *pcm, size_t size);   // microphone, 16 bit
     void voice(const uint8_t *pcm, size_t size);  // its own voice, 24 kHz and 16 bit, as it is handed over for playing
@@ -75,6 +77,7 @@ private:
     std::atomic<bool> is_available_{false};
     std::atomic<bool> is_shown_{false};
     std::atomic<int> coat_value_{0};
+    std::atomic<int> costume_value_{0};
     std::atomic<float> timer_progress_{0.0F};
     std::atomic<bool> timer_urgent_{false};
     std::atomic<bool> connecting_{false};
@@ -83,6 +86,8 @@ private:
     FaceMind mind_;
     int coat_ = 0;
     bool coat_dirty_ = false;
+    int costume_ = 0;
+    bool costume_dirty_ = false;
     float pet_ = 0;
     bool poked_ = false;
     bool is_touched_ = false;

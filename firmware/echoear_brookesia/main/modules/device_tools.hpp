@@ -232,6 +232,72 @@ inline int parse_coat_name(std::string_view name)
     return -1;
 }
 
+inline const char *costume_name(int coat, int costume)
+{
+    if (costume == 0) {
+        return "casual";
+    }
+    switch (coat) {
+    case 0: return "solar hero";
+    case 1: return "cyber hero";
+    case 2: return "ribbon hero";
+    case 3: return "frost hero";
+    case 4: return "emerald hero";
+    default: return "hero";
+    }
+}
+
+// Returns 1=on, 0=off, 2=toggle, 3=next/cycle, -1=unknown.
+inline int parse_costume_action(std::string_view input)
+{
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) {
+        input.remove_prefix(1);
+    }
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) {
+        input.remove_suffix(1);
+    }
+    if (detail::iequals(input, "on") || detail::iequals(input, "hero") ||
+        detail::iequals(input, "suit") || detail::iequals(input, "costume") ||
+        detail::iequals(input, "mask") || detail::iequals(input, "super") ||
+        detail::iequals(input, "enable") || detail::iequals(input, "true")) {
+        return 1;
+    }
+    if (detail::iequals(input, "off") || detail::iequals(input, "normal") ||
+        detail::iequals(input, "casual") || detail::iequals(input, "none") ||
+        detail::iequals(input, "disable") || detail::iequals(input, "false")) {
+        return 0;
+    }
+    if (detail::iequals(input, "toggle") || detail::iequals(input, "switch") ||
+        detail::iequals(input, "change")) {
+        return 2;
+    }
+    if (detail::iequals(input, "next") || detail::iequals(input, "cycle")) {
+        return 3;
+    }
+    return -1;
+}
+
+// Walks casual -> hero suit (same coat) -> next coats' hero suits -> back to apricot casual.
+inline void advance_costume_cycle(int &coat, int &costume, int num_coats = 5)
+{
+    if (num_coats <= 0) {
+        coat = 0;
+        costume = 0;
+        return;
+    }
+    if (coat < 0 || coat >= num_coats) {
+        coat = 0;
+    }
+    if (costume == 0) {
+        costume = 1;
+    } else if (coat + 1 < num_coats) {
+        coat += 1;
+    } else {
+        coat = 0;
+        costume = 0;
+    }
+}
+
 inline std::string format_duration_sec(uint32_t seconds)
 {
     const uint32_t h = seconds / 3600U;

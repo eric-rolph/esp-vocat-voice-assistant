@@ -51,6 +51,8 @@ public:
     void on_screen_touch();
     // Rate-limited conversation awareness when somebody pets or pokes the face while awake.
     void notice_touch(bool is_poke);
+    // Cycles hero costume / coat on bottom-edge swipe up and persists to NVS.
+    void cycle_costume();
 
     RealTimeAgent();
     ~RealTimeAgent();
@@ -85,6 +87,7 @@ private:
     void restore_brightness_on_wake();
     void load_preferences();
     void save_coat_nvs(int coat);
+    void save_costume_nvs(int costume);
     void save_timezone_nvs(const std::string &posix_tz, const std::string &label);
     void save_idle_sleep_nvs(uint32_t seconds);
     void save_pitch_nvs(int percent);
@@ -115,6 +118,7 @@ private:
     void play_later(const uint8_t *data, size_t size);
     void drop_speech();
     void forget_unheard_speech();
+    void commit_local_barge_in_stop(bool play_cancel_tone, bool send_cancel = true);
     std::unique_ptr<SpeechBuffer> speech_;
     std::mutex speech_mutex_;
     void *play_task_ = nullptr;
@@ -134,6 +138,11 @@ private:
     std::atomic<bool> playback_cancelled_{false};
     std::atomic<bool> barge_in_duck_{false};
     std::atomic<bool> pending_barge_in_cancel_{false};
+    std::mutex cancel_truncate_mutex_;
+    std::string pending_truncate_item_;
+    unsigned pending_truncate_ms_ = 0;
+    bool has_pending_truncate_ = false;
+    std::atomic<int> consecutive_ws_errors_{0};
     std::atomic<size_t> chime_bytes_remaining_{0};
     std::atomic<float> speaker_rms_{0.0F};
     std::atomic<uint64_t> last_speaker_ms_{0};
@@ -143,7 +152,7 @@ private:
     std::unique_ptr<ByteRing> wake_ring_;
     std::mutex wake_ring_mutex_;
     VoiceInput voice_input_;
-    BargeInGate barge_in_gate_;
+    BargeInGate barge_in_gate_{BargeInGate::Config::live_v2()};
     std::vector<uint8_t> voice_piece_;
     std::vector<uint8_t> gated_piece_;
     uint64_t last_suppress_log_ms_ = 0;

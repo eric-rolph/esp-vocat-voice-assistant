@@ -112,7 +112,7 @@ inline std::vector<uint8_t> pet_chime(int pitch_percent = 100)
     return render_notes_pcm24k(NOTES, 2, pitch_percent);
 }
 
-// Crisp ~90 ms gentle descending tone (B5 -> G5) played when cancelling a timer or double-tapping to interrupt.
+// Crisp ~90 ms gentle descending tone (B5 -> G5) played when cancelling a timer or tapping to interrupt.
 inline std::vector<uint8_t> cancel_chime(int pitch_percent = 100)
 {
     static constexpr Note NOTES[] = {
@@ -120,6 +120,18 @@ inline std::vector<uint8_t> cancel_chime(int pitch_percent = 100)
         {784.0F, 50U, 0.14F},  // G5
     };
     return render_notes_pcm24k(NOTES, 2, pitch_percent);
+}
+
+// Bright ~240 ms ascending heroic four-note fanfare (G5 -> C6 -> E6 -> G6) played when putting on a hero suit.
+inline std::vector<uint8_t> hero_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {784.0F, 50U, 0.18F},   // G5
+        {1046.5F, 55U, 0.21F},  // C6
+        {1318.5F, 55U, 0.23F},  // E6
+        {1568.0F, 80U, 0.26F},  // G6
+    };
+    return render_notes_pcm24k(NOTES, 4, pitch_percent);
 }
 
 } // namespace esp_brookesia::agent::sound_chime

@@ -327,7 +327,7 @@ enum { B_NONE, B_HEART, B_STAR, B_ZED, B_NOTE, B_TEAR, B_ASK, B_BANG };
 
 static struct {
     pose_t now, vel;
-    int expr, coat;
+    int expr, coat, costume;
     float t, since;             // seconds since the start and since the last change
     float blink, blink_in;      // blink progress and time to the next one
     float look_in, lookx, looky;
@@ -355,8 +355,10 @@ void face_init(uint32_t seed)
 {
     rng = seed | 1;
     int coat = S.coat;
+    int costume = S.costume;
     __builtin_memset(&S, 0, sizeof S);
     S.coat = coat;
+    S.costume = costume;
     S.now = pose_for(FACE_NEUTRAL);
     S.blink_in = 1.2f;
     S.look_in = 1.5f;
@@ -376,6 +378,23 @@ void face_expression(int e)
 }
 int face_current(void) { return S.expr; }
 void face_coat(int c) { if (c >= 0 && c < FACE_COATS) S.coat = c; }
+void face_costume(int costume)
+{
+    const int next = costume ? 1 : 0;
+    if (next == S.costume) return;
+    S.costume = next;
+    S.vel.squash = next ? -1.4f : 0.8f;
+    S.vel.y = next ? -70.0f : 30.0f;
+    S.blink = 0.001f;
+    if (next) {
+        for (int i = 0; i < 6; i++) {
+            float a = (2.0f * PI * i) / 6.0f - PI * 0.5f;
+            add_bit(B_STAR, 180.0f + cos_(a) * 112.0f, 168.0f + sin_(a) * 86.0f,
+                    cos_(a) * 42.0f, sin_(a) * 34.0f, 0.9f, 13.0f, (i & 1) ? 2.4f : -2.4f);
+        }
+    }
+}
+int face_get_costume(void) { return S.costume; }
 void face_talk(float level, float shape) { S.talk = clamp_(level, 0, 1); S.shape = clamp_(shape, 0, 1); }
 void face_hear(float level) { S.hear = clamp_(level, 0, 1); }
 void face_look(float x, float y, int on) { S.fx = clamp_(x, -1, 1); S.fy = clamp_(y, -1, 1); S.follow = on; }
@@ -417,6 +436,8 @@ void face_step(float dt)
 {
     dt = clamp_(dt, 0, 0.1f);
     S.t += dt;
+    // Wrap elapsed animation clock every 12 h to prevent float32 trig precision loss over multi-day uptime.
+    if (S.t > 43200.0f) S.t -= 43200.0f;
     S.since += dt;
     float t = S.t;
     int petted = S.pet > 0.45f, e = petted ? FACE_PROUD : S.expr;
@@ -741,6 +762,69 @@ static void small_things(const coat_t *c)
     }
 }
 
+// Original hero-suit domino mask and forehead crest styled for each coat (drawn inside build() before eyes).
+static void hero_mask(void)
+{
+    typedef struct {
+        uint32_t mask0, mask1, trim, emblem, glow;
+        uint8_t emblem_kind;  // 0 = star, 1 = diamond, 2 = heart
+    } suit_t;
+    static const suit_t hero_suits[FACE_COATS] = {
+        { 0xFF3B2F, 0xFF8C1A, 0xFFD93D, 0xFFF3A6, 0xFFB703, 0 },  // Apricot: Solar Dash
+        { 0x0077FF, 0x00E5FF, 0x7CFFE8, 0xE0FFFF, 0x00D4FF, 1 },  // Midnight: Cyber Star
+        { 0xE01E84, 0xFF6BB5, 0xF7D6FF, 0xFFE680, 0xFF9CE3, 2 },  // Blossom: Ribbon Spark
+        { 0x168AAD, 0x48CAE4, 0xFFFFFF, 0xFF4D6D, 0xFFE66D, 0 },  // Snow: Turbo Frost
+        { 0x0E9F6E, 0x34D399, 0xFDE047, 0xFFF9C4, 0x6EE7B7, 1 },  // Mint: Emerald Leap
+    };
+    const suit_t *su = &hero_suits[S.coat];
+    mat_t keep = M;
+
+    // Helper contour for a swept cat-wing domino mask leaving nose and mouth completely clear.
+    static const pt mask_pts[12] = {
+        {  38.0f, 130.0f }, {  86.0f, 108.0f }, { 138.0f, 120.0f }, { 180.0f, 146.0f },
+        { 222.0f, 120.0f }, { 274.0f, 108.0f }, { 322.0f, 130.0f }, { 300.0f, 192.0f },
+        { 246.0f, 224.0f }, { 180.0f, 194.0f }, { 114.0f, 224.0f }, {  60.0f, 192.0f },
+    };
+
+    // Outer metallic trim border (slightly scaled up around the mask center).
+    m_move(180.0f, 168.0f);
+    m_scale(1.045f, 1.075f);
+    m_move(-180.0f, -168.0f);
+    begin();
+    for (int i = 0; i < 12; i++) v(mask_pts[i].x, mask_pts[i].y);
+    end(su->trim, 0.96f, 0);
+    M = keep;
+
+    // Inner gradient mask body.
+    begin();
+    for (int i = 0; i < 12; i++) v(mask_pts[i].x, mask_pts[i].y);
+    shape_t *body = end(su->mask0, 0.95f, 0);
+    vertical(body, su->mask1, 112.0f, 222.0f);
+
+    // Subtle cheek wing trim accents on outer temples.
+    for (int d = -1; d <= 1; d += 2) {
+        pt wing[3] = {
+            { 180.0f + d * 124.0f, 142.0f },
+            { 180.0f + d * 144.0f, 128.0f },
+            { 180.0f + d * 134.0f, 162.0f },
+        };
+        begin(); stroke(wing, 3, 4.5f, 3.6f, 2.0f); end(su->glow, 0.85f, 0);
+    }
+
+    // Centered forehead crest medallion with coat-matched emblem.
+    begin(); oval(180.0f, 74.0f, 18.0f, 18.0f, 0, 16); end(su->trim, 0.96f, 0);
+    begin(); oval(180.0f, 74.0f, 14.0f, 14.0f, 0, 16); end(su->mask0, 0.98f, 0);
+    begin();
+    if (su->emblem_kind == 0) {
+        star(180.0f, 74.0f, 10.5f, 0.45f, 5, 0.0f);
+    } else if (su->emblem_kind == 1) {
+        v(180.0f, 62.5f); v(190.5f, 74.0f); v(180.0f, 85.5f); v(169.5f, 74.0f);
+    } else {
+        heart(180.0f, 75.0f, 8.2f);
+    }
+    end(su->emblem, 1.0f, 0);
+}
+
 static void build(void)
 {
     const coat_t *c = &coats[S.coat];
@@ -784,6 +868,9 @@ static void build(void)
         begin(); stroke(l, 5, 3, 2.4f, 1); end(c->whisker, 0.9f, 0);
     }
     mouth(c);
+    if (S.costume) {
+        hero_mask();
+    }
     eye(-1, c);
     eye(1, c);
 

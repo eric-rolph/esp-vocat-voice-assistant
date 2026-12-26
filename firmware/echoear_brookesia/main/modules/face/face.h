@@ -38,6 +38,8 @@ void face_init(uint32_t seed);
 void face_expression(int expression);
 int face_current(void);
 void face_coat(int coat);
+void face_costume(int costume);  // 0: casual, 1: hero suit matching the active coat
+int face_get_costume(void);
 void face_talk(float level, float shape);  // 0 to 1: loudness of its voice, and round (0) to wide (1)
 void face_hear(float level);               // 0 to 1: loudness of the person talking
 void face_look(float x, float y, int on);  // -1 to 1: something to follow with its eyes
