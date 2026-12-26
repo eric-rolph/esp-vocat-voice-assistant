@@ -296,6 +296,25 @@ void FacePlayer::set_connecting(bool connecting)
     connecting_.store(connecting);
 }
 
+void FacePlayer::flash_toast(uint32_t rgb, float progress, float duration_sec, bool rainbow)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    toast_rgb_ = rgb;
+    toast_progress_ = std::clamp(progress, 0.0F, 1.0F);
+    toast_duration_ = std::max(duration_sec, 0.1F);
+    toast_rainbow_ = rainbow;
+    toast_dirty_ = true;
+}
+
+bool FacePlayer::set_ambient_mode(int mode)
+{
+    if (mode < 0 || mode > 2) {
+        return false;
+    }
+    ambient_mode_.store(mode);
+    return true;
+}
+
 void FacePlayer::draw_bands(int thread, int stop_band)
 {
     while (true) {
@@ -366,6 +385,11 @@ void FacePlayer::draw_task(void *arg)
         int coat_to_apply = -1;
         int costume_to_apply = -1;
         int costume_color_to_apply = -1;
+        bool toast_to_apply = false;
+        uint32_t toast_rgb = 0;
+        float toast_prog = 1.0F;
+        float toast_dur = 0.95F;
+        bool toast_rb = false;
         {
             const std::lock_guard<std::mutex> lock(self->mutex_);
             look = self->mind_.look(now);
@@ -384,6 +408,14 @@ void FacePlayer::draw_task(void *arg)
                 costume_color_to_apply = self->costume_color_;
                 self->costume_color_dirty_ = false;
             }
+            if (self->toast_dirty_) {
+                toast_to_apply = true;
+                toast_rgb = self->toast_rgb_;
+                toast_prog = self->toast_progress_;
+                toast_dur = self->toast_duration_;
+                toast_rb = self->toast_rainbow_;
+                self->toast_dirty_ = false;
+            }
             if (self->is_touched_ || std::fabs(self->lean_) < 0.15F) {
                 face_look(self->touch_x_ / 180.0F - 1.0F, self->touch_y_ / 180.0F - 1.0F, self->is_touched_);
             } else {
@@ -399,6 +431,10 @@ void FacePlayer::draw_task(void *arg)
         if (costume_color_to_apply >= 0) {
             face_costume_color(costume_color_to_apply);
         }
+        if (toast_to_apply) {
+            face_toast(toast_rgb, toast_prog, toast_dur, toast_rb ? 1 : 0);
+        }
+        face_ambient(self->ambient_mode_.load());
         face_expression(look.expression);
         face_talk(look.talk, look.shape);
         face_hear(look.hear);

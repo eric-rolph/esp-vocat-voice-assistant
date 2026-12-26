@@ -352,6 +352,238 @@ inline int parse_costume_color(std::string_view name)
     return -1;
 }
 
+inline uint32_t costume_color_rgb(int color, int coat = 0)
+{
+    static constexpr uint32_t COAT_MASK_RGB[6] = {
+        0xFF3B2F,  // apricot: solar hero
+        0x0077FF,  // midnight: cyber hero
+        0xE01E84,  // blossom: ribbon hero
+        0x168AAD,  // snow: frost hero
+        0x0E9F6E,  // mint: emerald hero
+        0x9B5DE5,  // rainbow: prism hero
+    };
+    static constexpr uint32_t CUSTOM_RGB[12] = {
+        0xFF2D55,  // 1: red
+        0xFF7B00,  // 2: orange
+        0xFFD60A,  // 3: yellow
+        0x84CC16,  // 4: lime
+        0x10B981,  // 5: green
+        0x14B8A6,  // 6: teal
+        0x06B6D4,  // 7: cyan
+        0x3B82F6,  // 8: blue
+        0xA855F7,  // 9: purple
+        0xEC4899,  // 10: pink
+        0xF8FAFC,  // 11: white
+        0x475569,  // 12: black (slate highlight so rim halo stays visible)
+    };
+    if (color >= 1 && color <= 12) {
+        return CUSTOM_RGB[color - 1];
+    }
+    if (color == 13) {
+        return 0x22D3EE;  // rainbow prism accent
+    }
+    const int c = (coat >= 0 && coat < 6) ? coat : 0;
+    return COAT_MASK_RGB[c];
+}
+
+inline const char *barge_in_mode_name(int mode)
+{
+    switch (mode) {
+    case 0: return "normal";
+    case 1: return "sensitive";
+    case 2: return "strict";
+    case 3: return "off";
+    default: return "unknown";
+    }
+}
+
+inline int parse_barge_in_mode(std::string_view input)
+{
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) {
+        input.remove_prefix(1);
+    }
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) {
+        input.remove_suffix(1);
+    }
+    if (detail::iequals(input, "normal") || detail::iequals(input, "default") ||
+        detail::iequals(input, "balanced") || detail::iequals(input, "standard")) {
+        return 0;
+    }
+    if (detail::iequals(input, "sensitive") || detail::iequals(input, "easy") ||
+        detail::iequals(input, "fast") || detail::iequals(input, "soft") ||
+        detail::iequals(input, "responsive")) {
+        return 1;
+    }
+    if (detail::iequals(input, "strict") || detail::iequals(input, "story") ||
+        detail::iequals(input, "quiet") || detail::iequals(input, "careful") ||
+        detail::iequals(input, "hard") || detail::iequals(input, "protective")) {
+        return 2;
+    }
+    if (detail::iequals(input, "off") || detail::iequals(input, "disabled") ||
+        detail::iequals(input, "manual") || detail::iequals(input, "touch") ||
+        detail::iequals(input, "none")) {
+        return 3;
+    }
+    return -1;
+}
+
+inline const char *ambient_mode_name(int mode)
+{
+    switch (mode) {
+    case 0: return "normal";
+    case 1: return "breathing";
+    case 2: return "nightlight";
+    default: return "unknown";
+    }
+}
+
+inline int parse_ambient_mode(std::string_view input)
+{
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) {
+        input.remove_prefix(1);
+    }
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) {
+        input.remove_suffix(1);
+    }
+    if (detail::iequals(input, "normal") || detail::iequals(input, "off") ||
+        detail::iequals(input, "none") || detail::iequals(input, "default")) {
+        return 0;
+    }
+    if (detail::iequals(input, "breathing") || detail::iequals(input, "breathe") ||
+        detail::iequals(input, "calm") || detail::iequals(input, "relax") ||
+        detail::iequals(input, "meditate") || detail::iequals(input, "zen")) {
+        return 1;
+    }
+    if (detail::iequals(input, "nightlight") || detail::iequals(input, "night") ||
+        detail::iequals(input, "lamp") || detail::iequals(input, "glow") ||
+        detail::iequals(input, "amber") || detail::iequals(input, "bedside")) {
+        return 2;
+    }
+    return -1;
+}
+
+inline bool parse_level_or_delta(std::string_view val, int current, int min_val, int max_val, int &out)
+{
+    while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
+        val.remove_prefix(1);
+    }
+    while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) {
+        val.remove_suffix(1);
+    }
+    if (val.empty()) {
+        return false;
+    }
+    const bool is_rel = (val.front() == '+' || val.front() == '-');
+    std::string buf(val);
+    char *endptr = nullptr;
+    const long num = std::strtol(buf.c_str(), &endptr, 10);
+    if (endptr == buf.c_str()) {
+        return false;
+    }
+    if (is_rel) {
+        out = std::clamp(current + static_cast<int>(num), min_val, max_val);
+    } else {
+        out = std::clamp(static_cast<int>(num), min_val, max_val);
+    }
+    return true;
+}
+
+inline bool parse_timer_spec(
+    std::string_view val,
+    std::string_view default_label,
+    uint32_t &seconds_out,
+    std::string &label_out
+)
+{
+    while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
+        val.remove_prefix(1);
+    }
+    while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) {
+        val.remove_suffix(1);
+    }
+    if (val.empty()) {
+        return false;
+    }
+    std::string_view sec_part = val;
+    std::string_view lbl_part = default_label;
+    const size_t colon = val.find(':');
+    if (colon != std::string_view::npos) {
+        sec_part = val.substr(0, colon);
+        lbl_part = val.substr(colon + 1);
+        while (!sec_part.empty() && std::isspace(static_cast<unsigned char>(sec_part.back()))) {
+            sec_part.remove_suffix(1);
+        }
+        while (!lbl_part.empty() && std::isspace(static_cast<unsigned char>(lbl_part.front()))) {
+            lbl_part.remove_prefix(1);
+        }
+        while (!lbl_part.empty() && std::isspace(static_cast<unsigned char>(lbl_part.back()))) {
+            lbl_part.remove_suffix(1);
+        }
+        if (lbl_part.empty()) {
+            lbl_part = default_label;
+        }
+    }
+    std::string sec_buf(sec_part);
+    char *endptr = nullptr;
+    const long sec_l = std::strtol(sec_buf.c_str(), &endptr, 10);
+    if (endptr == sec_buf.c_str() || sec_l <= 0 || sec_l > 86400L) {
+        return false;
+    }
+    seconds_out = static_cast<uint32_t>(sec_l);
+    label_out = lbl_part.empty() ? std::string("timer") : std::string(lbl_part);
+    return true;
+}
+
+inline bool roll_random_spec(std::string_view spec, uint32_t rng_val, std::string &out_msg)
+{
+    while (!spec.empty() && std::isspace(static_cast<unsigned char>(spec.front()))) {
+        spec.remove_prefix(1);
+    }
+    while (!spec.empty() && std::isspace(static_cast<unsigned char>(spec.back()))) {
+        spec.remove_suffix(1);
+    }
+    if (spec.empty() || detail::iequals(spec, "d6") || detail::iequals(spec, "die") ||
+        detail::iequals(spec, "dice")) {
+        out_msg = "rolled d6: " + std::to_string(1U + (rng_val % 6U));
+        return true;
+    }
+    if (detail::iequals(spec, "coin") || detail::iequals(spec, "flip")) {
+        out_msg = (rng_val & 1U) ? "flipped coin: tails" : "flipped coin: heads";
+        return true;
+    }
+    if ((spec.front() == 'd' || spec.front() == 'D') && spec.size() >= 2) {
+        std::string sides_buf(spec.substr(1));
+        char *endptr = nullptr;
+        const long sides = std::strtol(sides_buf.c_str(), &endptr, 10);
+        if (endptr != sides_buf.c_str() && *endptr == '\0' && sides >= 2 && sides <= 1000) {
+            const uint32_t n = static_cast<uint32_t>(sides);
+            out_msg = "rolled d" + std::to_string(n) + ": " + std::to_string(1U + (rng_val % n));
+            return true;
+        }
+        out_msg = "Die size must be between d2 and d1000.";
+        return false;
+    }
+    const size_t dash = spec.find('-');
+    if (dash != std::string_view::npos && dash > 0 && dash + 1 < spec.size()) {
+        std::string lo_buf(spec.substr(0, dash));
+        std::string hi_buf(spec.substr(dash + 1));
+        char *e1 = nullptr;
+        char *e2 = nullptr;
+        const long lo = std::strtol(lo_buf.c_str(), &e1, 10);
+        const long hi = std::strtol(hi_buf.c_str(), &e2, 10);
+        if (e1 != lo_buf.c_str() && e2 != hi_buf.c_str() && lo < hi && (hi - lo) <= 100000L) {
+            const uint32_t span = static_cast<uint32_t>(hi - lo + 1L);
+            const long result = lo + static_cast<long>(rng_val % span);
+            out_msg = "picked " + std::to_string(lo) + "-" + std::to_string(hi) + ": " + std::to_string(result);
+            return true;
+        }
+        out_msg = "Range must be lo-hi with lo < hi and span <= 100000.";
+        return false;
+    }
+    out_msg = "Unrecognized roll spec. Try 'coin', 'd6', 'd20', or '1-100'.";
+    return false;
+}
+
 inline int step_costume_color(int current, int delta, int num_colors = 14)
 {
     if (num_colors <= 0) {
@@ -645,6 +877,25 @@ public:
             out += facts_[i];
         }
         return out;
+    }
+
+    std::string search(std::string_view query) const
+    {
+        std::string clean = sanitize(query, max_fact_len_);
+        if (clean.empty()) {
+            return list();
+        }
+        std::string out;
+        for (const auto &fact : facts_) {
+            if (!detail::icontains(fact, clean)) {
+                continue;
+            }
+            if (!out.empty()) {
+                out += "; ";
+            }
+            out += fact;
+        }
+        return out.empty() ? std::string("none") : out;
     }
 
     std::string format_for_prompt(size_t max_chars = 1800) const

@@ -65,6 +65,9 @@ public:
     void touch_up(bool is_tap);
     void set_timer(float progress, bool urgent);
     void set_connecting(bool connecting);
+    void flash_toast(uint32_t rgb, float progress = 1.0F, float duration_sec = 0.95F, bool rainbow = false);
+    bool set_ambient_mode(int mode);
+    int ambient_mode() const { return ambient_mode_.load(); }
 
 private:
     FacePlayer() = default;
@@ -84,6 +87,7 @@ private:
     std::atomic<float> timer_progress_{0.0F};
     std::atomic<bool> timer_urgent_{false};
     std::atomic<bool> connecting_{false};
+    std::atomic<int> ambient_mode_{0};
 
     std::mutex mutex_;  // for everything below up to the blank line
     FaceMind mind_;
@@ -93,6 +97,11 @@ private:
     bool costume_dirty_ = false;
     int costume_color_ = 0;
     bool costume_color_dirty_ = false;
+    bool toast_dirty_ = false;
+    uint32_t toast_rgb_ = 0;
+    float toast_progress_ = 1.0F;
+    float toast_duration_ = 0.95F;
+    bool toast_rainbow_ = false;
     float pet_ = 0;
     bool poked_ = false;
     bool is_touched_ = false;

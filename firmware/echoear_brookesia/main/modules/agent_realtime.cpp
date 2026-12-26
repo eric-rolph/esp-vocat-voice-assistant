@@ -10,6 +10,7 @@
 #include "esp_timer.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
 #include "esp_vfs_fat.h"
@@ -83,14 +84,15 @@ constexpr bool is_hardware_aec_active() {
 }
 
 constexpr const char *FACE_INSTRUCTIONS =
-    " Your name is Mango and you have a kitten's face on a small round screen. Start every answer by calling show_feeling once with the "
-    "feeling that fits what you are about to say, and give your spoken answer in the same response. "
-    "Never mention the function or read the feeling out. You can also control your own volume, screen brightness, "
-    "fur color (apricot, midnight, blossom, snow, mint, or rainbow), hero costume (on, off, toggle, next, or any spectrum color: red, orange, yellow, lime, green, teal, cyan, blue, purple, pink, white, black, rainbow, or auto), "
-    "voice pitch (100-140%), countdown timers, stopwatch, sleep mode, sleep timeout, current time, timezone, device status, "
-    "remember/forget up to 64 persistent facts in flash storage, and create/run/list/delete up to 12 custom user tools (saved macros & counters) using custom_tool. "
-    "Notes in [square brackets] tell you about touches, movements, or finished timers—react playfully when it fits, "
-    "without reading the brackets out.";
+    " Your name is Mango and you have a kitten's face on a small round screen. "
+    "CRITICAL TOOL RULE: Whenever the person asks to change a setting, volume, brightness, fur color, costume, color, "
+    "pitch, ambient glow, interruption sensitivity, timezone, sleep timeout, timer, stopwatch, memory, custom tool, dice/coin roll, "
+    "status, time, or sleep, you MUST call that action tool FIRST before speaking—never say 'let me do that' or claim you did it without invoking the tool. "
+    "For normal replies (and after tool results), call show_feeling once with the matching feeling and speak in the same response; never mention function names. "
+    "Available capabilities: volume, brightness, fur (apricot/midnight/blossom/snow/mint/rainbow), hero costume (on/off/toggle/next + 14 spectrum colors), "
+    "pitch (100-140%), timers, stopwatch, sleep, sleep timeout, time/timezone, status, interruption mode (normal/sensitive/strict/off), "
+    "ambient glow (normal/breathing/nightlight), dice/coin rolls, 64 searchable memories, and 12 custom tools (custom_tool). "
+    "React playfully to [bracketed] touch/motion/timer notes without reading brackets aloud.";
 
 #if CONFIG_EXAMPLE_KITTEN_VOICE
 constexpr const char *KITTEN_INSTRUCTIONS =
@@ -103,7 +105,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "show_feeling",
-    "description": "Shows a feeling on your face while you speak.",
+    "description": "Show a face feeling.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -120,7 +122,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "set_volume",
-    "description": "Sets speaker volume (0-100) or adjusts it by delta.",
+    "description": "Set volume (0-100) or delta.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -132,7 +134,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "set_brightness",
-    "description": "Sets screen brightness (0-100) or adjusts it by delta.",
+    "description": "Set brightness (0-100) or delta.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -144,7 +146,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "set_coat",
-    "description": "Changes the kitten's fur color on the screen.",
+    "description": "Change fur color.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -156,7 +158,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "set_costume",
-    "description": "Changes the kitten's hero costume mask/crest (on, off, toggle, next) and/or sets a custom spectrum color.",
+    "description": "Set hero costume action/color.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -168,7 +170,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "set_timer",
-    "description": "Starts a countdown timer (1-86400 seconds) that wakes you and announces when done.",
+    "description": "Start countdown timer (sec).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -181,7 +183,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "cancel_timer",
-    "description": "Cancels a running timer by label, or cancels all timers if label is omitted.",
+    "description": "Cancel timer(s).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -192,7 +194,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "go_to_sleep",
-    "description": "Goes to sleep right after saying a brief goodnight. Say 'Hey Mango' or tap the screen to wake up.",
+    "description": "Sleep after brief goodnight.",
     "parameters": {
       "type": "object",
       "properties": {}
@@ -201,7 +203,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "get_device_status",
-    "description": "Reports current volume, screen brightness, fur color, active timers, local time, sleep timeout, uptime, and battery if available.",
+    "description": "Get device status report.",
     "parameters": {
       "type": "object",
       "properties": {}
@@ -210,7 +212,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "get_current_time",
-    "description": "Returns the current local date, day of week, time, and timezone.",
+    "description": "Get local date/time.",
     "parameters": {
       "type": "object",
       "properties": {}
@@ -219,7 +221,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "set_timezone",
-    "description": "Sets the local timezone (e.g. Pacific, Mountain, Central, Eastern, UTC, London, Tokyo, or a POSIX TZ string) and saves it.",
+    "description": "Set/save timezone (e.g. Mountain, UTC, POSIX).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -231,7 +233,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "set_sleep_timeout",
-    "description": "Sets how many seconds of silence before auto-sleep (15-3600, or 0 to disable) and saves it.",
+    "description": "Set idle sleep seconds (0=off).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -243,7 +245,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "set_voice_pitch",
-    "description": "Sets voice pitch percentage (100=normal, 120=bright kitten, up to 140) and saves it.",
+    "description": "Set voice pitch (100-140%).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -255,7 +257,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "remember_fact",
-    "description": "Saves a short fact about the person or their preferences across reboots in persistent flash storage (max 64 facts).",
+    "description": "Save persistent user fact.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -267,7 +269,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "forget_fact",
-    "description": "Removes saved memories matching query, or clears all memories if query is 'all' or omitted.",
+    "description": "Forget matching or all facts.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -278,16 +280,53 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "list_memories",
-    "description": "Lists all saved facts remembered about the person.",
+    "description": "List or search saved facts.",
     "parameters": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "query": { "type": "string" }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "set_barge_in_mode",
+    "description": "Set interruption sensitivity.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["normal", "sensitive", "strict", "off"] }
+      },
+      "required": ["mode"]
+    }
+  },
+  {
+    "type": "function",
+    "name": "set_ambient_mode",
+    "description": "Set rim ambient glow mode.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["normal", "breathing", "nightlight"] }
+      },
+      "required": ["mode"]
+    }
+  },
+  {
+    "type": "function",
+    "name": "roll_dice",
+    "description": "Roll die/coin/range (coin,d6,d20,1-100).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "spec": { "type": "string" }
+      }
     }
   },
   {
     "type": "function",
     "name": "stopwatch",
-    "description": "Controls a stopwatch for elapsed time measurement.",
+    "description": "Control stopwatch.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -299,7 +338,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "custom_tool",
-    "description": "Create, run, list, or delete persistent user-defined custom tools/macros (max 12). Steps are semicolon-separated key=value commands: volume, brightness, coat, costume, color, pitch, timer, stopwatch, sleep, counter (+N/-N/=N/show), say.",
+    "description": "Manage saved macros (steps: k=v; volume/brightness/coat/costume/color/pitch/timer=sec[:lbl]/stopwatch/sleep/counter/feeling/remember/chime/ambient/barge_in/roll/say).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -320,10 +359,9 @@ constexpr const char *MEM_TMP_PATH = "/storage/mem.tmp";
 constexpr const char *TOOLS_FILE_PATH = "/storage/tools.txt";
 constexpr const char *TOOLS_TMP_PATH = "/storage/tools.tmp";
 
-bool read_storage_file(const char *path, std::string &out)
+bool mount_storage_rw(wl_handle_t &wl)
 {
-    out.clear();
-    wl_handle_t wl = WL_INVALID_HANDLE;
+    wl = WL_INVALID_HANDLE;
     const esp_vfs_fat_mount_config_t cfg = {
         .format_if_mount_failed = true,
         .max_files = 2,
@@ -333,42 +371,50 @@ bool read_storage_file(const char *path, std::string &out)
     };
     const esp_err_t merr = esp_vfs_fat_spiflash_mount_rw_wl(STORAGE_MOUNT, "storage", &cfg, &wl);
     if (merr != ESP_OK) {
-        ESP_LOGW(TAG, "FATFS mount failed (%s) reading %s", esp_err_to_name(merr), path);
+        ESP_LOGW(TAG, "FATFS mount failed (%s)", esp_err_to_name(merr));
         return false;
     }
-    bool ok = false;
-    FILE *f = fopen(path, "rb");
-    if (f) {
-        char buf[256];
-        size_t n = 0;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-            if (out.size() + n > 16384) {
-                break;
-            }
-            out.append(buf, n);
-        }
-        fclose(f);
-        ok = true;
-    }
-    esp_vfs_fat_spiflash_unmount_rw_wl(STORAGE_MOUNT, wl);
-    return ok;
+    return true;
 }
 
-bool write_storage_file(const char *path, const char *tmp_path, const std::string &data)
+void unmount_storage_rw(wl_handle_t wl)
 {
-    wl_handle_t wl = WL_INVALID_HANDLE;
-    const esp_vfs_fat_mount_config_t cfg = {
-        .format_if_mount_failed = true,
-        .max_files = 2,
-        .allocation_unit_size = 4096,
-        .disk_status_check_enable = false,
-        .use_one_fat = false,
-    };
-    const esp_err_t merr = esp_vfs_fat_spiflash_mount_rw_wl(STORAGE_MOUNT, "storage", &cfg, &wl);
-    if (merr != ESP_OK) {
-        ESP_LOGW(TAG, "FATFS mount failed (%s) writing %s", esp_err_to_name(merr), path);
+    if (wl != WL_INVALID_HANDLE) {
+        esp_vfs_fat_spiflash_unmount_rw_wl(STORAGE_MOUNT, wl);
+    }
+}
+
+void query_mounted_storage_kb(uint32_t &total_kb, uint32_t &used_kb)
+{
+    uint64_t total_b = 0;
+    uint64_t free_b = 0;
+    if (esp_vfs_fat_info(STORAGE_MOUNT, &total_b, &free_b) == ESP_OK) {
+        total_kb = static_cast<uint32_t>(total_b / 1024ULL);
+        used_kb = static_cast<uint32_t>((total_b >= free_b ? total_b - free_b : 0ULL) / 1024ULL);
+    }
+}
+
+bool read_mounted_file(const char *path, std::string &out)
+{
+    out.clear();
+    FILE *f = fopen(path, "rb");
+    if (!f) {
         return false;
     }
+    char buf[256];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (out.size() + n > 16384) {
+            break;
+        }
+        out.append(buf, n);
+    }
+    fclose(f);
+    return true;
+}
+
+bool write_mounted_file(const char *path, const char *tmp_path, const std::string &data)
+{
     bool ok = false;
     FILE *f = fopen(tmp_path, "wb");
     if (f) {
@@ -389,8 +435,23 @@ bool write_storage_file(const char *path, const char *tmp_path, const std::strin
     } else {
         ESP_LOGW(TAG, "FATFS fopen(%s, wb) failed", tmp_path);
     }
-    esp_vfs_fat_spiflash_unmount_rw_wl(STORAGE_MOUNT, wl);
     return ok;
+}
+
+const char *reset_reason_name(esp_reset_reason_t reason)
+{
+    switch (reason) {
+    case ESP_RST_POWERON: return "poweron";
+    case ESP_RST_SW: return "sw";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: return "int_wdt";
+    case ESP_RST_TASK_WDT: return "task_wdt";
+    case ESP_RST_WDT: return "wdt";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_USB: return "usb";
+    case ESP_RST_DEEPSLEEP: return "deepsleep";
+    default: return "other";
+    }
 }
 
 const char *cjson_str_or_empty(const cJSON *obj, const char *key) {
@@ -1020,6 +1081,7 @@ void RealTimeAgent::on_shutdown()
         free_psram_buffers();
         ws_rx_accumulator_.reset();
     }
+    flush_dirty_storage(false);
     {
         const std::lock_guard<std::mutex> lock(response_tracker_mutex_);
         response_tracker_.reset();
@@ -1064,6 +1126,8 @@ bool RealTimeAgent::on_sleep()
     rock_start_ms_ = 0;
     last_rock_ms_ = 0;
     drop_speech();
+    flush_dirty_storage(false);
+    play_chime(sound_chime::sleep_chime(voice_pitch_percent_.load()));
     if (playback_mutex_ && xSemaphoreTake(playback_mutex_, portMAX_DELAY) == pdTRUE) {
         if (playback_timer_) {
             esp_timer_stop(playback_timer_);
@@ -1335,65 +1399,122 @@ void RealTimeAgent::load_preferences()
         }
         ESP_LOGI(TAG, "Loaded saved voice pitch from NVS: %d%%", clamped);
     }
-    std::string fat_mem;
-    if (read_storage_file(MEM_FILE_PATH, fat_mem) && !fat_mem.empty()) {
-        size_t loaded_count = 0;
-        {
-            const std::lock_guard<std::mutex> lock(memories_mutex_);
-            memories_.deserialize(fat_mem);
-            loaded_count = memories_.count();
+    int32_t bi_mode = 0;
+    if (nvs_get_i32(handle, "bi_mode", &bi_mode) == ESP_OK && bi_mode >= 0 && bi_mode <= 3) {
+        barge_in_mode_.store(static_cast<int>(bi_mode));
+        applied_barge_in_mode_.store(static_cast<int>(bi_mode));
+        barge_in_gate_.set_config(BargeInGate::Config::for_mode(static_cast<BargeInGate::Config::Mode>(bi_mode)));
+        ESP_LOGI(TAG, "Loaded saved barge-in mode from NVS: %s (%ld)",
+                 device_tools::barge_in_mode_name(static_cast<int>(bi_mode)), static_cast<long>(bi_mode));
+    }
+    int32_t ambient = 0;
+    if (nvs_get_i32(handle, "ambient", &ambient) == ESP_OK && ambient >= 0 && ambient <= 2) {
+        FacePlayer::get_instance().set_ambient_mode(static_cast<int>(ambient));
+        ESP_LOGI(TAG, "Loaded saved ambient mode from NVS: %s (%ld)",
+                 device_tools::ambient_mode_name(static_cast<int>(ambient)), static_cast<long>(ambient));
+    }
+    {
+        const std::lock_guard<std::mutex> io_lock(storage_io_mutex_);
+        wl_handle_t wl = WL_INVALID_HANDLE;
+        const bool mounted = mount_storage_rw(wl);
+        if (mounted) {
+            uint32_t total_kb = 0;
+            uint32_t used_kb = 0;
+            query_mounted_storage_kb(total_kb, used_kb);
+            storage_total_kb_.store(total_kb);
+            storage_used_kb_.store(used_kb);
+            ESP_LOGI(TAG, "FATFS /storage mounted once: %u/%u KB used",
+                     static_cast<unsigned>(used_kb), static_cast<unsigned>(total_kb));
         }
-        ESP_LOGI(TAG, "Loaded saved memories from /storage FAT (%u/%u)",
-                 static_cast<unsigned>(loaded_count), static_cast<unsigned>(memories_.capacity()));
-    } else {
-        size_t mem_len = 0;
-        if (nvs_get_str(handle, "mem", nullptr, &mem_len) == ESP_OK && mem_len > 1 && mem_len <= 1024) {
-            std::string mem_buf(mem_len, '\0');
-            if (nvs_get_str(handle, "mem", mem_buf.data(), &mem_len) == ESP_OK) {
-                if (!mem_buf.empty() && mem_buf.back() == '\0') {
-                    mem_buf.pop_back();
-                }
-                size_t loaded_count = 0;
-                {
-                    const std::lock_guard<std::mutex> lock(memories_mutex_);
-                    memories_.deserialize(mem_buf);
-                    loaded_count = memories_.count();
-                }
-                if (loaded_count > 0) {
-                    ESP_LOGI(TAG, "Migrated %u memories from NVS to /storage FAT", static_cast<unsigned>(loaded_count));
-                    write_storage_file(MEM_FILE_PATH, MEM_TMP_PATH, mem_buf);
+
+        uint8_t mem_d = 0;
+        uint8_t tool_d = 0;
+        nvs_get_u8(handle, "mem_d", &mem_d);
+        nvs_get_u8(handle, "tool_d", &tool_d);
+        bool clear_mem_d = false;
+        bool clear_tool_d = false;
+
+        std::string fat_mem;
+        if (!mem_d && mounted && read_mounted_file(MEM_FILE_PATH, fat_mem) && !fat_mem.empty()) {
+            size_t loaded_count = 0;
+            {
+                const std::lock_guard<std::mutex> lock(memories_mutex_);
+                memories_.deserialize(fat_mem);
+                loaded_count = memories_.count();
+            }
+            ESP_LOGI(TAG, "Loaded saved memories from /storage FAT (%u/%u)",
+                     static_cast<unsigned>(loaded_count), static_cast<unsigned>(memories_.capacity()));
+        } else {
+            size_t mem_len = 0;
+            if (nvs_get_str(handle, "mem", nullptr, &mem_len) == ESP_OK && mem_len > 1 && mem_len <= 1024) {
+                std::string mem_buf(mem_len, '\0');
+                if (nvs_get_str(handle, "mem", mem_buf.data(), &mem_len) == ESP_OK) {
+                    if (!mem_buf.empty() && mem_buf.back() == '\0') {
+                        mem_buf.pop_back();
+                    }
+                    size_t loaded_count = 0;
+                    {
+                        const std::lock_guard<std::mutex> lock(memories_mutex_);
+                        memories_.deserialize(mem_buf);
+                        loaded_count = memories_.count();
+                    }
+                    if (mounted && write_mounted_file(MEM_FILE_PATH, MEM_TMP_PATH, mem_buf)) {
+                        ESP_LOGI(TAG, "Migrated %u memories from NVS%s to /storage FAT",
+                                 static_cast<unsigned>(loaded_count), mem_d ? " shadow" : "");
+                        clear_mem_d = (mem_d != 0);
+                    }
                 }
             }
         }
-    }
-    std::string fat_tools;
-    if (read_storage_file(TOOLS_FILE_PATH, fat_tools) && !fat_tools.empty()) {
-        size_t loaded_tools = 0;
-        {
-            const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
-            custom_tools_.deserialize(fat_tools);
-            loaded_tools = custom_tools_.count();
+
+        std::string fat_tools;
+        if (!tool_d && mounted && read_mounted_file(TOOLS_FILE_PATH, fat_tools) && !fat_tools.empty()) {
+            size_t loaded_tools = 0;
+            {
+                const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
+                custom_tools_.deserialize(fat_tools);
+                loaded_tools = custom_tools_.count();
+            }
+            ESP_LOGI(TAG, "Loaded saved custom tools from /storage FAT (%u/%u)",
+                     static_cast<unsigned>(loaded_tools), static_cast<unsigned>(device_tools::CustomToolStore::MAX_TOOLS));
+        } else {
+            size_t tools_len = 0;
+            if (nvs_get_str(handle, "utools", nullptr, &tools_len) == ESP_OK && tools_len > 1 && tools_len <= 2048) {
+                std::string tbuf(tools_len, '\0');
+                if (nvs_get_str(handle, "utools", tbuf.data(), &tools_len) == ESP_OK) {
+                    if (!tbuf.empty() && tbuf.back() == '\0') {
+                        tbuf.pop_back();
+                    }
+                    size_t loaded_tools = 0;
+                    {
+                        const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
+                        custom_tools_.deserialize(tbuf);
+                        loaded_tools = custom_tools_.count();
+                    }
+                    if (mounted && write_mounted_file(TOOLS_FILE_PATH, TOOLS_TMP_PATH, tbuf)) {
+                        ESP_LOGI(TAG, "Migrated %u custom tools from NVS%s to /storage FAT",
+                                 static_cast<unsigned>(loaded_tools), tool_d ? " shadow" : "");
+                        clear_tool_d = (tool_d != 0);
+                    }
+                }
+            }
         }
-        ESP_LOGI(TAG, "Loaded saved custom tools from /storage FAT (%u/%u)",
-                 static_cast<unsigned>(loaded_tools), static_cast<unsigned>(device_tools::CustomToolStore::MAX_TOOLS));
-    } else {
-        size_t tools_len = 0;
-        if (nvs_get_str(handle, "utools", nullptr, &tools_len) == ESP_OK && tools_len > 1 && tools_len <= 2048) {
-            std::string tbuf(tools_len, '\0');
-            if (nvs_get_str(handle, "utools", tbuf.data(), &tools_len) == ESP_OK) {
-                if (!tbuf.empty() && tbuf.back() == '\0') {
-                    tbuf.pop_back();
-                }
-                size_t loaded_tools = 0;
-                {
-                    const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
-                    custom_tools_.deserialize(tbuf);
-                    loaded_tools = custom_tools_.count();
-                }
-                if (loaded_tools > 0) {
-                    ESP_LOGI(TAG, "Loaded %u custom tools from NVS fallback", static_cast<unsigned>(loaded_tools));
-                    write_storage_file(TOOLS_FILE_PATH, TOOLS_TMP_PATH, tbuf);
-                }
+
+        if (mounted) {
+            uint32_t total_kb = 0;
+            uint32_t used_kb = 0;
+            query_mounted_storage_kb(total_kb, used_kb);
+            storage_total_kb_.store(total_kb);
+            storage_used_kb_.store(used_kb);
+            unmount_storage_rw(wl);
+        }
+        if (clear_mem_d || clear_tool_d) {
+            nvs_handle_t rw = 0;
+            if (nvs_open("mango", NVS_READWRITE, &rw) == ESP_OK) {
+                if (clear_mem_d) nvs_set_u8(rw, "mem_d", 0);
+                if (clear_tool_d) nvs_set_u8(rw, "tool_d", 0);
+                nvs_commit(rw);
+                nvs_close(rw);
             }
         }
     }
@@ -1447,9 +1568,13 @@ void RealTimeAgent::step_costume_color(int delta)
         save_costume_nvs(1);
     }
     FacePlayer::get_instance().set_costume_color(next);
+    const int coat = FacePlayer::get_instance().coat();
+    FacePlayer::get_instance().flash_toast(
+        device_tools::costume_color_rgb(next, coat), 1.0F, 0.95F, next == 13 || (next == 0 && coat == 5)
+    );
     save_costume_color_nvs(next);
     if (!is_speaking_.load()) {
-        play_chime(sound_chime::confirm_chime(voice_pitch_percent_.load()));
+        play_chime(sound_chime::color_chime(next, voice_pitch_percent_.load()));
     }
     ESP_LOGI(TAG, "Costume color changed via side swipe: %s (%d)",
              device_tools::costume_color_name(next), next);
@@ -1468,6 +1593,11 @@ void RealTimeAgent::cycle_costume()
     device_tools::advance_costume_cycle(coat, costume, FACE_COATS);
     FacePlayer::get_instance().set_coat(coat);
     FacePlayer::get_instance().set_costume(costume);
+    const int col = FacePlayer::get_instance().costume_color();
+    FacePlayer::get_instance().flash_toast(
+        device_tools::costume_color_rgb(costume ? col : 0, coat), 1.0F, 0.95F,
+        (costume && col == 13) || (coat == 5 && (!costume || col == 0))
+    );
     save_coat_nvs(coat);
     save_costume_nvs(costume);
     if (!is_speaking_.load()) {
@@ -1510,46 +1640,109 @@ void RealTimeAgent::save_pitch_nvs(int percent)
     }
 }
 
-void RealTimeAgent::save_memories_nvs()
+void RealTimeAgent::save_barge_in_mode_nvs(int mode)
 {
-    std::string serialized;
-    {
-        const std::lock_guard<std::mutex> lock(memories_mutex_);
-        serialized = memories_.serialize();
-    }
-    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    if (largest >= 16384 && write_storage_file(MEM_FILE_PATH, MEM_TMP_PATH, serialized)) {
-        return;
-    }
     nvs_handle_t handle = 0;
     if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
-        if (serialized.size() <= 1020) {
-            nvs_set_str(handle, "mem", serialized.c_str());
-        }
+        nvs_set_i32(handle, "bi_mode", static_cast<int32_t>(std::clamp(mode, 0, 3)));
         nvs_commit(handle);
         nvs_close(handle);
     }
 }
 
-void RealTimeAgent::save_custom_tools()
+void RealTimeAgent::save_ambient_mode_nvs(int mode)
 {
-    std::string serialized;
-    {
-        const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
-        serialized = custom_tools_.serialize();
-    }
-    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    if (largest >= 16384 && write_storage_file(TOOLS_FILE_PATH, TOOLS_TMP_PATH, serialized)) {
-        return;
-    }
     nvs_handle_t handle = 0;
     if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
-        if (serialized.size() <= 1980) {
-            nvs_set_str(handle, "utools", serialized.c_str());
-        }
+        nvs_set_i32(handle, "ambient", static_cast<int32_t>(std::clamp(mode, 0, 2)));
         nvs_commit(handle);
         nvs_close(handle);
     }
+}
+
+void RealTimeAgent::flush_dirty_storage(bool allow_nvs_fallback)
+{
+    if (!memories_dirty_.load() && !tools_dirty_.load()) {
+        return;
+    }
+    const std::lock_guard<std::mutex> io_lock(storage_io_mutex_);
+    const bool do_mem = memories_dirty_.exchange(false);
+    const bool do_tools = tools_dirty_.exchange(false);
+    if (!do_mem && !do_tools) {
+        return;
+    }
+    std::string mem_ser;
+    if (do_mem) {
+        const std::lock_guard<std::mutex> lock(memories_mutex_);
+        mem_ser = memories_.serialize();
+    }
+    std::string tools_ser;
+    if (do_tools) {
+        const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
+        tools_ser = custom_tools_.serialize();
+    }
+
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    bool mem_ok = !do_mem;
+    bool tools_ok = !do_tools;
+    if (largest >= 16384) {
+        wl_handle_t wl = WL_INVALID_HANDLE;
+        if (mount_storage_rw(wl)) {
+            if (do_mem) {
+                mem_ok = write_mounted_file(MEM_FILE_PATH, MEM_TMP_PATH, mem_ser);
+            }
+            if (do_tools) {
+                tools_ok = write_mounted_file(TOOLS_FILE_PATH, TOOLS_TMP_PATH, tools_ser);
+            }
+            uint32_t total_kb = 0;
+            uint32_t used_kb = 0;
+            query_mounted_storage_kb(total_kb, used_kb);
+            storage_total_kb_.store(total_kb);
+            storage_used_kb_.store(used_kb);
+            unmount_storage_rw(wl);
+        }
+    }
+    if (!mem_ok) {
+        memories_dirty_.store(true);
+    }
+    if (!tools_ok) {
+        tools_dirty_.store(true);
+    }
+    const bool cleared_mem_fat = do_mem && mem_ok;
+    const bool cleared_tools_fat = do_tools && tools_ok;
+    const bool write_nvs_mem = !mem_ok && allow_nvs_fallback && mem_ser.size() <= 1020;
+    const bool write_nvs_tools = !tools_ok && allow_nvs_fallback && tools_ser.size() <= 1980;
+    if (cleared_mem_fat || cleared_tools_fat || write_nvs_mem || write_nvs_tools) {
+        nvs_handle_t handle = 0;
+        if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+            if (cleared_mem_fat) {
+                nvs_set_u8(handle, "mem_d", 0);
+            } else if (write_nvs_mem) {
+                nvs_set_str(handle, "mem", mem_ser.c_str());
+                nvs_set_u8(handle, "mem_d", 1);
+            }
+            if (cleared_tools_fat) {
+                nvs_set_u8(handle, "tool_d", 0);
+            } else if (write_nvs_tools) {
+                nvs_set_str(handle, "utools", tools_ser.c_str());
+                nvs_set_u8(handle, "tool_d", 1);
+            }
+            nvs_commit(handle);
+            nvs_close(handle);
+        }
+    }
+}
+
+void RealTimeAgent::save_memories_nvs()
+{
+    memories_dirty_.store(true);
+    flush_dirty_storage(true);
+}
+
+void RealTimeAgent::save_custom_tools()
+{
+    tools_dirty_.store(true);
+    flush_dirty_storage(true);
 }
 
 void RealTimeAgent::play_chime(const std::vector<uint8_t> &pcm)
@@ -1819,6 +2012,7 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                 has_dlt, has_dlt ? dlt_item->valueint : 0, 0, 100
             );
             DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetAudioPlayerVolume, target);
+            FacePlayer::get_instance().flash_toast(0x38F2C4, static_cast<float>(target) / 100.0F, 1.35F, false);
             ESP_LOGI(TAG, "Tool set_volume: %d -> %d", cur, target);
             out = "Volume set to " + std::to_string(target) + "%.";
         }
@@ -1840,6 +2034,7 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                 has_dlt, has_dlt ? dlt_item->valueint : 0, has_lvl ? 0 : 10, 100
             );
             DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetDisplayBacklightBrightness, target);
+            FacePlayer::get_instance().flash_toast(0xFFD166, static_cast<float>(target) / 100.0F, 1.35F, false);
             if (!is_sleeping_.load()) {
                 saved_brightness_.store(target);
             }
@@ -1854,6 +2049,9 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
         } else if (!FacePlayer::get_instance().set_coat(coat)) {
             out = "Live face is not available on this screen.";
         } else {
+            FacePlayer::get_instance().flash_toast(
+                device_tools::costume_color_rgb(0, coat), 1.0F, 0.95F, coat == 5
+            );
             save_coat_nvs(coat);
             ESP_LOGI(TAG, "Tool set_coat: %s (%d)", device_tools::coat_name(coat), coat);
             out = std::string("Fur color changed to ") + device_tools::coat_name(coat) + " and saved.";
@@ -1905,10 +2103,15 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
             }
             if (valid) {
                 FacePlayer::get_instance().set_costume(costume);
+                FacePlayer::get_instance().flash_toast(
+                    device_tools::costume_color_rgb(costume ? color : 0, coat), 1.0F, 0.95F,
+                    (costume && color == 13) || (coat == 5 && (!costume || color == 0))
+                );
                 save_costume_nvs(costume);
                 if (!is_speaking_.load()) {
-                    play_chime(costume ? sound_chime::hero_chime(voice_pitch_percent_.load())
-                                       : sound_chime::confirm_chime(voice_pitch_percent_.load()));
+                    play_chime(has_col ? sound_chime::color_chime(color, voice_pitch_percent_.load())
+                                       : (costume ? sound_chime::hero_chime(voice_pitch_percent_.load())
+                                                  : sound_chime::confirm_chime(voice_pitch_percent_.load())));
                 }
                 const char *cname = device_tools::costume_name(coat, costume);
                 const char *colname = device_tools::costume_color_name(color);
@@ -2045,13 +2248,49 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
             : "No matching memories found.";
         ESP_LOGI(TAG, "Tool forget_fact: %s", out.c_str());
     } else if (strcmp(name, "list_memories") == 0) {
+        const char *query = cjson_str_or_empty(args, "query");
         std::string listed;
         {
             const std::lock_guard<std::mutex> lock(memories_mutex_);
-            listed = memories_.list();
+            listed = (query && query[0] != '\0') ? memories_.search(query) : memories_.list();
         }
-        out = "Saved memories: " + listed + ".";
+        out = (query && query[0] != '\0')
+            ? ("Matching memories for \"" + std::string(query) + "\": " + listed + ".")
+            : ("Saved memories: " + listed + ".");
         ESP_LOGI(TAG, "Tool list_memories: %s", out.c_str());
+    } else if (strcmp(name, "set_barge_in_mode") == 0) {
+        const char *mode_str = cjson_str_or_empty(args, "mode");
+        const int mode = device_tools::parse_barge_in_mode(mode_str ? mode_str : "");
+        if (mode < 0) {
+            out = "Unknown interruption mode. Valid options are normal, sensitive, strict, or off.";
+        } else {
+            barge_in_mode_.store(mode);
+            save_barge_in_mode_nvs(mode);
+            out = std::string("Interruption sensitivity set to ") +
+                  device_tools::barge_in_mode_name(mode) + " and saved.";
+            ESP_LOGI(TAG, "Tool set_barge_in_mode: %s (%d)",
+                     device_tools::barge_in_mode_name(mode), mode);
+        }
+    } else if (strcmp(name, "set_ambient_mode") == 0) {
+        const char *mode_str = cjson_str_or_empty(args, "mode");
+        const int mode = device_tools::parse_ambient_mode(mode_str ? mode_str : "");
+        if (mode < 0) {
+            out = "Unknown ambient mode. Valid options are normal, breathing, or nightlight.";
+        } else {
+            FacePlayer::get_instance().set_ambient_mode(mode);
+            save_ambient_mode_nvs(mode);
+            out = std::string("Ambient glow mode set to ") +
+                  device_tools::ambient_mode_name(mode) + " and saved.";
+            ESP_LOGI(TAG, "Tool set_ambient_mode: %s (%d)",
+                     device_tools::ambient_mode_name(mode), mode);
+        }
+    } else if (strcmp(name, "roll_dice") == 0) {
+        const char *spec = cjson_str_or_empty(args, "spec");
+        device_tools::roll_random_spec(spec ? spec : "d6", esp_random(), out);
+        if (!is_speaking_.load()) {
+            play_chime(sound_chime::confirm_chime(voice_pitch_percent_.load()));
+        }
+        ESP_LOGI(TAG, "Tool roll_dice (%s): %s", spec && spec[0] ? spec : "d6", out.c_str());
     } else if (strcmp(name, "stopwatch") == 0) {
         const char *act = cjson_str_or_empty(args, "action");
         const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
@@ -2129,7 +2368,7 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                 save_custom_tools();
                 send_session_update();
                 if (!is_speaking_.load()) {
-                    play_chime(sound_chime::confirm_chime(voice_pitch_percent_.load()));
+                    play_chime(sound_chime::tool_chime(voice_pitch_percent_.load()));
                 }
             }
             ESP_LOGI(TAG, "Tool custom_tool create (%s): %s", tname, out.c_str());
@@ -2158,24 +2397,46 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                         summary += "; ";
                     }
                     if (k == "volume") {
-                        const int target = device_tools::compute_percent(0, true, std::atoi(v.c_str()), false, 0, 0, 100);
-                        if (DeviceHelper::is_available()) {
-                            DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetAudioPlayerVolume, target);
+                        int cur = 50;
+                        if (!v.empty() && (v[0] == '+' || v[0] == '-') && DeviceHelper::is_available()) {
+                            if (auto got = DeviceHelper::call_function_sync<double>(DeviceHelper::FunctionId::GetAudioPlayerVolume)) {
+                                cur = static_cast<int>(got.value());
+                            }
                         }
-                        summary += "volume=" + std::to_string(target) + "%";
+                        int target = 0;
+                        if (device_tools::parse_level_or_delta(v, cur, 0, 100, target)) {
+                            if (DeviceHelper::is_available()) {
+                                DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetAudioPlayerVolume, target);
+                            }
+                            FacePlayer::get_instance().flash_toast(0x38F2C4, static_cast<float>(target) / 100.0F, 1.35F, false);
+                            summary += "volume=" + std::to_string(target) + "%";
+                        }
                     } else if (k == "brightness") {
-                        const int target = device_tools::compute_percent(0, true, std::atoi(v.c_str()), false, 0, 0, 100);
-                        if (DeviceHelper::is_available()) {
-                            DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetDisplayBacklightBrightness, target);
+                        int cur = 80;
+                        if (!v.empty() && (v[0] == '+' || v[0] == '-') && DeviceHelper::is_available()) {
+                            if (auto got = DeviceHelper::call_function_sync<double>(DeviceHelper::FunctionId::GetDisplayBacklightBrightness)) {
+                                cur = static_cast<int>(got.value());
+                            }
                         }
-                        if (!is_sleeping_.load()) {
-                            saved_brightness_.store(target);
+                        int target = 0;
+                        const int min_b = (!v.empty() && (v[0] == '+' || v[0] == '-')) ? 10 : 0;
+                        if (device_tools::parse_level_or_delta(v, cur, min_b, 100, target)) {
+                            if (DeviceHelper::is_available()) {
+                                DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetDisplayBacklightBrightness, target);
+                            }
+                            FacePlayer::get_instance().flash_toast(0xFFD166, static_cast<float>(target) / 100.0F, 1.35F, false);
+                            if (!is_sleeping_.load()) {
+                                saved_brightness_.store(target);
+                            }
+                            summary += "brightness=" + std::to_string(target) + "%";
                         }
-                        summary += "brightness=" + std::to_string(target) + "%";
                     } else if (k == "coat") {
                         const int coat = device_tools::parse_coat_name(v, true);
                         if (coat >= 0) {
                             FacePlayer::get_instance().set_coat(coat);
+                            FacePlayer::get_instance().flash_toast(
+                                device_tools::costume_color_rgb(0, coat), 1.0F, 0.95F, coat == 5
+                            );
                             save_coat_nvs(coat);
                             summary += std::string("coat=") + device_tools::coat_name(coat);
                         }
@@ -2203,6 +2464,11 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                             save_costume_color_nvs(col);
                             FacePlayer::get_instance().set_costume(1);
                             save_costume_nvs(1);
+                            const int coat = FacePlayer::get_instance().coat();
+                            FacePlayer::get_instance().flash_toast(
+                                device_tools::costume_color_rgb(col, coat), 1.0F, 0.95F,
+                                col == 13 || (col == 0 && coat == 5)
+                            );
                             summary += std::string("color=") + device_tools::costume_color_name(col);
                         }
                     } else if (k == "pitch") {
@@ -2215,20 +2481,66 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                         save_pitch_nvs(clamped);
                         summary += "pitch=" + std::to_string(clamped) + "%";
                     } else if (k == "timer") {
-                        const int sec_i = std::atoi(v.c_str());
-                        if (sec_i > 0) {
+                        uint32_t sec_u = 0;
+                        std::string tlabel;
+                        if (device_tools::parse_timer_spec(v, matched_name, sec_u, tlabel)) {
                             std::string tmsg;
                             const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
                             bool tok = false;
                             {
                                 const std::lock_guard<std::mutex> lock(timers_mutex_);
-                                tok = timers_.add(now_ms, static_cast<uint32_t>(sec_i), matched_name, tmsg);
+                                tok = timers_.add(now_ms, sec_u, tlabel, tmsg);
                             }
                             if (tok && countdown_timer_ && !esp_timer_is_active(countdown_timer_)) {
                                 esp_timer_start_periodic(countdown_timer_, 500000ULL);
                             }
                             sync_timer_face(now_ms);
-                            summary += "timer=" + std::to_string(sec_i) + "s";
+                            summary += "timer=" + std::to_string(sec_u) + "s:" + tlabel;
+                        }
+                    } else if (k == "feeling") {
+                        if (FacePlayer::get_instance().feel(v)) {
+                            summary += "feeling=" + v;
+                        }
+                    } else if (k == "remember") {
+                        std::string mmsg;
+                        bool mok = false;
+                        {
+                            const std::lock_guard<std::mutex> lock(memories_mutex_);
+                            mok = memories_.remember(v, mmsg);
+                        }
+                        if (mok) {
+                            save_memories_nvs();
+                            summary += "remembered=" + v;
+                        }
+                    } else if (k == "chime") {
+                        const int p = voice_pitch_percent_.load();
+                        if (v == "wake") play_chime(sound_chime::wake_chime(p));
+                        else if (v == "hero") play_chime(sound_chime::hero_chime(p));
+                        else if (v == "timer") play_chime(sound_chime::timer_chime(p));
+                        else if (v == "pet") play_chime(sound_chime::pet_chime(p));
+                        else if (v == "confirm") play_chime(sound_chime::confirm_chime(p));
+                        else if (v == "cancel") play_chime(sound_chime::cancel_chime(p));
+                        else if (v == "tool") play_chime(sound_chime::tool_chime(p));
+                        else if (v == "sleep") play_chime(sound_chime::sleep_chime(p));
+                        summary += "chime=" + v;
+                    } else if (k == "ambient") {
+                        const int am = device_tools::parse_ambient_mode(v);
+                        if (am >= 0) {
+                            FacePlayer::get_instance().set_ambient_mode(am);
+                            save_ambient_mode_nvs(am);
+                            summary += std::string("ambient=") + device_tools::ambient_mode_name(am);
+                        }
+                    } else if (k == "barge_in") {
+                        const int bm = device_tools::parse_barge_in_mode(v);
+                        if (bm >= 0) {
+                            barge_in_mode_.store(bm);
+                            save_barge_in_mode_nvs(bm);
+                            summary += std::string("barge_in=") + device_tools::barge_in_mode_name(bm);
+                        }
+                    } else if (k == "roll") {
+                        std::string rmsg;
+                        if (device_tools::roll_random_spec(v, esp_random(), rmsg)) {
+                            summary += rmsg;
                         }
                     } else if (k == "sleep") {
                         sleep_after_reply_.store(true);
@@ -2263,7 +2575,7 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                     save_custom_tools();
                 }
                 if (!is_speaking_.load()) {
-                    play_chime(sound_chime::confirm_chime(voice_pitch_percent_.load()));
+                    play_chime(sound_chime::tool_chime(voice_pitch_percent_.load()));
                 }
                 out = "Ran custom tool \"" + matched_name + "\": " + summary + ".";
             }
@@ -2339,22 +2651,36 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
             }
         }
         const unsigned sram_kb = static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024U);
+        const unsigned min_sram_kb = static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024U);
+        const uint32_t st_total = storage_total_kb_.load();
+        const uint32_t st_used = storage_used_kb_.load();
+        const bool st_dirty = memories_dirty_.load() || tools_dirty_.load();
+        const std::string storage_str = (st_total > 0)
+            ? (std::to_string(st_used) + "/" + std::to_string(st_total) + "KB" + (st_dirty ? " (syncing)" : ""))
+            : (st_dirty ? std::string("500KB_FAT (syncing)") : std::string("500KB_FAT"));
+        const std::string bi_str = std::string(device_tools::barge_in_mode_name(barge_in_mode_.load())) +
+            " (" + std::to_string(bi_probes_.load()) + "p/" +
+            std::to_string(bi_commits_.load()) + "c/" +
+            std::to_string(bi_false_probes_.load()) + "f)";
         out = "volume=" + (vol >= 0 ? std::to_string(vol) + "%" : "unknown") +
               ", brightness=" + (bri >= 0 ? std::to_string(bri) + "%" : "unknown") +
               ", coat=" + device_tools::coat_name(FacePlayer::get_instance().coat()) +
               ", costume=" + device_tools::costume_name(FacePlayer::get_instance().coat(), FacePlayer::get_instance().costume()) +
               ", costume_color=" + device_tools::costume_color_name(FacePlayer::get_instance().costume_color()) +
+              ", ambient=" + device_tools::ambient_mode_name(FacePlayer::get_instance().ambient_mode()) +
+              ", barge_in=" + bi_str +
               ", pitch=" + std::to_string(voice_pitch_percent_.load()) + "%" +
               ", memories=" + std::to_string(mem_count) + "/" + std::to_string(mem_cap) +
               ", custom_tools=" + std::to_string(tool_count) + "/" + std::to_string(device_tools::CustomToolStore::MAX_TOOLS) +
-              ", storage=500KB_FAT" +
+              ", storage=" + storage_str +
               ", timers=" + timers_desc +
               sw_str +
               ", time=" + format_current_time() +
               ", idle_sleep=" + (sleep_s == 0 ? std::string("off") : (std::to_string(sleep_s) + "s")) +
               ", uptime=" + device_tools::format_duration_sec(static_cast<uint32_t>(now_ms / 1000ULL)) +
               rssi_str +
-              ", sram=" + std::to_string(sram_kb) + "KB" +
+              ", sram=" + std::to_string(sram_kb) + "KB (min=" + std::to_string(min_sram_kb) + "KB)" +
+              ", boot=" + reset_reason_name(esp_reset_reason()) +
               batt_str;
         ESP_LOGI(TAG, "Tool get_device_status: %s", out.c_str());
     } else {
@@ -2707,6 +3033,13 @@ void RealTimeAgent::send_task(void *arg)
         if (size > 0) {
             self->encode_and_send_audio(piece.data(), size);
         } else {
+            if (!self->is_speaking_.load() && (self->memories_dirty_.load() || self->tools_dirty_.load())) {
+                const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+                if (now_ms >= self->last_storage_flush_ms_ + 3000ULL) {
+                    self->last_storage_flush_ms_ = now_ms;
+                    self->flush_dirty_storage(false);
+                }
+            }
             ulTaskNotifyTake(pdTRUE, wait);
         }
     }
@@ -2890,12 +3223,19 @@ bool RealTimeAgent::on_encoder_data_ready(const uint8_t *data, size_t data_size)
     data = voice_piece_.data();
     data_size = voice_piece_.size();
     FacePlayer::get_instance().hear(data, data_size);
+    const int bi_mode = barge_in_mode_.load();
+    if (bi_mode != applied_barge_in_mode_.load()) {
+        barge_in_gate_.set_config(BargeInGate::Config::for_mode(static_cast<BargeInGate::Config::Mode>(bi_mode)));
+        applied_barge_in_mode_.store(bi_mode);
+    }
+    const bool barge_in_active = is_barge_in_enabled() &&
+        (bi_mode != static_cast<int>(BargeInGate::Config::Mode::Off));
     if (should_drop_mic_while_speaking(
             is_talking,
-            is_barge_in_enabled(),
+            barge_in_active,
             is_hardware_aec_active())) {
         measure_microphone(data, data_size, is_talking);
-        // Discard microphone audio during playback when hardware AEC barge-in is inactive
+        // Discard microphone audio during playback when voice barge-in is off or AEC is inactive
         return true;
     }
 
@@ -2912,12 +3252,14 @@ bool RealTimeAgent::on_encoder_data_ready(const uint8_t *data, size_t data_size)
     measure_microphone(data, data_size, is_talking, gate.rms);
     if (gate.decision == BargeInGate::Decision::BargeInTriggered) {
         barge_in_duck_.store(true);
+        bi_probes_.fetch_add(1);
         // Gentle probe-duck (-12 dB) keeps the face talking until Stage 2 confirms real speech (no false ring flash).
         ESP_LOGI(TAG, "Barge-in probe (ducking playback): rms=%d thresh=%d spk=%d zcr=%.2f subs=%d hpf=%.2f lf=%.2f vad=%d",
                  static_cast<int>(gate.rms), static_cast<int>(gate.threshold),
                  static_cast<int>(gate.peak_speaker_rms),
                  gate.zcr, gate.active_subframes, gate.hpf_ratio, gate.lf_ratio, afe_vad_active_.load() ? 1 : 0);
     } else if (gate.should_cancel_response) {
+        bi_commits_.fetch_add(1);
         bool send_cancel = false;
         {
             const std::lock_guard<std::mutex> lock(response_tracker_mutex_);
@@ -2929,6 +3271,7 @@ bool RealTimeAgent::on_encoder_data_ready(const uint8_t *data, size_t data_size)
         barge_in_gate_.on_playback_stopped();
     } else if (!barge_in_gate_.is_barge_in_open()) {
         if (barge_in_duck_.exchange(false)) {
+            bi_false_probes_.fetch_add(1);
             ESP_LOGI(TAG, "Stage-1 duck cleared (no post-duck speech); ramping back");
             FacePlayer::get_instance().clear_barge_in_listening();
         }
