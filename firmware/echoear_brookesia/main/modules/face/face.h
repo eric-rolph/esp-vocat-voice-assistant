@@ -67,6 +67,16 @@ void face_roll_dice_many(int sides, const int *values, const uint8_t *kept, int 
 int face_dice_turbo(void);  // 1 during high-FPS 3D tumble phase, 0 otherwise
 uint64_t face_turbo_dirty_bands(void);  // 45-bit bitmask of dirty 8-row bands during turbo 3D tumble
 
+// Fun Buddy & Utility overlays (100% Flash + PSRAM, +0 B IRAM, +0 B internal SRAM).
+void face_boop(void);                                       // playful nose boop sneeze reaction
+void face_laser(float x, float y, int active);              // red laser dot (0..360 logical coords) + eye lock
+void face_laser_auto(float duration_sec);                   // autonomous zig-zagging laser chase + pounce
+void face_treat(int kind);                                  // 0=fish, 1=cookie, 2=berry arcing into chomp
+void face_accessory(int mode);                              // 0=none, 1=sunglasses, 2=reading_glasses, 3=party_hat
+int face_get_accessory(void);
+void face_weather_fx(int kind, float duration_sec);         // 0=none, 1=sunbeams, 2=rain, 3=snow, 4=disco
+void face_simon(int active, int lit_quad, int flash_mode);  // Bezel Simon Says (lit_quad: -1, 0..3; flash: 0=norm, 1=win, 2=fail)
+
 void face_step(float seconds);  // move on
 void face_prepare(void);        // work out the shapes of this moment
 void face_rows(int y0, int y1, uint16_t *rgb565);  // draw rows y0 to y1 - 1

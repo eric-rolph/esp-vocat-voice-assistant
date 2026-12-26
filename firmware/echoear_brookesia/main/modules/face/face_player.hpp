@@ -78,6 +78,14 @@ public:
     void roll_dice_3d(int sides, int result, int secondary, int count, int flags, uint32_t seed);
     void roll_dice_many(int sides, const int *values, const uint8_t *kept, int n_shown,
                         int total_count, int flags, uint32_t seed);
+    void boop();
+    void set_laser(int x, int y, bool active);
+    void trigger_laser_auto(float duration_sec = 5.5F);
+    void toss_treat(int kind);
+    bool set_accessory(int mode);
+    int accessory() const { return accessory_value_.load(); }
+    void trigger_weather_fx(int kind, float duration_sec = 6.5F);
+    void set_simon(bool active, int lit_quad, int flash_mode);
 
 private:
     FacePlayer() = default;
@@ -103,6 +111,10 @@ private:
     std::atomic<int> clock_hour_{-1};
     std::atomic<int> clock_minute_{0};
     std::atomic<bool> clock_show_{false};
+    std::atomic<int> accessory_value_{0};
+    std::atomic<bool> simon_active_{false};
+    std::atomic<int> simon_lit_{-1};
+    std::atomic<int> simon_flash_{0};
 
     std::mutex mutex_;  // for everything below up to the blank line
     FaceMind mind_;
@@ -135,6 +147,20 @@ private:
     };
     bool dice_dirty_ = false;
     PendingDice pending_dice_{};
+    bool boop_dirty_ = false;
+    bool laser_dirty_ = false;
+    bool laser_on_ = false;
+    bool laser_auto_ = false;
+    float laser_x_ = 180.0F;
+    float laser_y_ = 160.0F;
+    float laser_dur_ = 5.5F;
+    bool treat_dirty_ = false;
+    int treat_kind_ = 0;
+    bool accessory_dirty_ = false;
+    int accessory_ = 0;
+    bool fx_dirty_ = false;
+    int fx_kind_ = 0;
+    float fx_dur_ = 6.5F;
     float pet_ = 0;
     bool poked_ = false;
     bool is_touched_ = false;

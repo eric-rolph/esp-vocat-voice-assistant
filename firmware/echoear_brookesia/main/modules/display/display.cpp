@@ -171,7 +171,14 @@ bool Display::start(const Config &config)
             const bool is_long_press = touched_face && !was_ui_action && (info.duration_ms >= 400U) && (info.distance_px < 20.0F);
             FacePlayer::get_instance().touch_up(is_tap);
             if (touched_face && !was_ui_action) {
-                esp_brookesia::agent::RealTimeAgent::get_instance().notice_touch(is_tap, is_long_press);
+                if (is_tap && esp_brookesia::agent::RealTimeAgent::get_instance().handle_simon_tap(info.stop_x, info.stop_y)) {
+                    return;
+                }
+                const bool is_nose_boop = is_tap && (std::abs(info.stop_x - 180) <= 34) && (std::abs(info.stop_y - 217) <= 28);
+                if (is_nose_boop) {
+                    FacePlayer::get_instance().boop();
+                }
+                esp_brookesia::agent::RealTimeAgent::get_instance().notice_touch(is_tap, is_long_press, is_nose_boop);
             }
         };
         ui_state_gesture_release_connection_ = connect_gesture_release_signal(release_slot);

@@ -416,6 +416,29 @@ static struct {
     bit_t bits[MAX_BITS];
 } S;
 FACE_FAR static dice_state_t DICE;
+
+#define BUDDY_MAX_PARTICLES 24
+typedef struct {
+    float px, py, vx, vy, sz, ph;
+} buddy_pt_t;
+
+typedef struct {
+    uint8_t accessory;     // 0=none, 1=sunglasses, 2=reading_glasses, 3=party_hat
+    uint8_t laser_active, laser_auto;
+    uint8_t treat_active, treat_kind, treat_chomped;
+    uint8_t fx_kind;       // 0=none, 1=sunbeams, 2=rain, 3=snow, 4=disco
+    uint8_t simon_active, simon_flash;
+    int8_t simon_lit;
+    float boop_t;
+    uint8_t boop_sneezed;
+    float laser_x, laser_y, laser_t, laser_dur, laser_pounce_t;
+    float treat_t, treat_sx, treat_sy;
+    float fx_t, fx_dur;
+    uint32_t rng;
+    buddy_pt_t pt[BUDDY_MAX_PARTICLES];
+} buddy_fx_t;
+
+FACE_FAR static buddy_fx_t BUDDY;
 static uint8_t rim_active;
 static uint8_t caches_dirty = 1;
 
@@ -436,6 +459,9 @@ void face_init(uint32_t seed)
     int costume_color = S.costume_color;
     __builtin_memset(&S, 0, sizeof S);
     __builtin_memset(&DICE, 0, sizeof DICE);
+    __builtin_memset(&BUDDY, 0, sizeof BUDDY);
+    BUDDY.simon_lit = -1;
+    BUDDY.rng = (seed ^ 0xBADC0FFE) | 1u;
     S.coat = coat;
     S.prev_coat = coat;
     S.coat_blend = 1.0f;
@@ -599,6 +625,103 @@ void face_clock_mode(int mode)
 int face_get_clock_mode(void)
 {
     return (int)S.clock_mode;
+}
+void FACE_NOINLINE face_boop(void)
+{
+    BUDDY.boop_t = 0.001f;
+    BUDDY.boop_sneezed = 0;
+    S.vel.squash = 1.6f;
+    S.vel.y = -45.0f;
+}
+void FACE_NOINLINE face_laser(float x, float y, int active)
+{
+    BUDDY.laser_auto = 0;
+    if (active) {
+        BUDDY.laser_active = 1;
+        BUDDY.laser_x = clamp_(x, 20.0f, 340.0f);
+        BUDDY.laser_y = clamp_(y, 20.0f, 340.0f);
+    } else {
+        BUDDY.laser_active = 0;
+    }
+}
+void FACE_NOINLINE face_laser_auto(float duration_sec)
+{
+    BUDDY.laser_active = 1;
+    BUDDY.laser_auto = 1;
+    BUDDY.laser_t = 0.0f;
+    BUDDY.laser_dur = max_(duration_sec, 1.5f);
+    BUDDY.laser_pounce_t = 0.0f;
+    BUDDY.laser_x = 180.0f;
+    BUDDY.laser_y = 140.0f;
+}
+void FACE_NOINLINE face_treat(int kind)
+{
+    BUDDY.treat_active = 1;
+    BUDDY.treat_kind = (kind >= 0 && kind <= 2) ? (uint8_t)kind : 0u;
+    BUDDY.treat_chomped = 0;
+    BUDDY.treat_t = 0.0f;
+    BUDDY.treat_sx = (rng & 1u) ? 315.0f : 45.0f;
+    BUDDY.treat_sy = 215.0f;
+}
+void FACE_NOINLINE face_accessory(int mode)
+{
+    const uint8_t next = (mode >= 0 && mode <= 3) ? (uint8_t)mode : 0u;
+    if (next == BUDDY.accessory) return;
+    BUDDY.accessory = next;
+    S.vel.squash = next ? -1.1f : 0.7f;
+    S.vel.y = next ? -50.0f : 20.0f;
+    if (next == 3) {
+        for (int i = 0; i < 6; i++) {
+            float a = (2.0f * PI * i) / 6.0f;
+            add_bit(B_STAR, 180.0f + cos_(a) * 84.0f, 70.0f + sin_(a) * 40.0f,
+                    cos_(a) * 32.0f, -24.0f + sin_(a) * 16.0f, 0.9f, 11.0f, (i & 1) ? 2.4f : -2.2f);
+        }
+    }
+}
+int face_get_accessory(void) { return (int)BUDDY.accessory; }
+void FACE_NOINLINE face_weather_fx(int kind, float duration_sec)
+{
+    BUDDY.fx_kind = (kind >= 0 && kind <= 4) ? (uint8_t)kind : 0u;
+    BUDDY.fx_dur = (BUDDY.fx_kind && duration_sec > 0.2f) ? duration_sec : 0.0f;
+    BUDDY.fx_t = BUDDY.fx_dur;
+    if (BUDDY.fx_kind) {
+        uint32_t st = BUDDY.rng | 1u;
+        for (int i = 0; i < BUDDY_MAX_PARTICLES; i++) {
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            float r1 = (float)(st >> 8) * (1.0f / 16777216.0f);
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            float r2 = (float)(st >> 8) * (1.0f / 16777216.0f);
+            st ^= st << 13; st ^= st >> 17; st ^= st << 5;
+            float r3 = (float)(st >> 8) * (1.0f / 16777216.0f);
+            BUDDY.pt[i].px = 24.0f + r1 * 312.0f;
+            BUDDY.pt[i].py = r2 * 360.0f;
+            BUDDY.pt[i].ph = r3 * 6.283185f;
+            if (BUDDY.fx_kind == 2) {  // rain
+                BUDDY.pt[i].vx = -42.0f;
+                BUDDY.pt[i].vy = 260.0f + r3 * 120.0f;
+                BUDDY.pt[i].sz = 7.0f + r3 * 6.0f;
+            } else if (BUDDY.fx_kind == 3) {  // snow
+                BUDDY.pt[i].vx = 0.0f;
+                BUDDY.pt[i].vy = 32.0f + r3 * 28.0f;
+                BUDDY.pt[i].sz = 2.6f + r3 * 2.8f;
+            } else if (BUDDY.fx_kind == 1) {  // sunbeams
+                BUDDY.pt[i].vx = 10.0f + r3 * 12.0f;
+                BUDDY.pt[i].vy = 14.0f + r3 * 14.0f;
+                BUDDY.pt[i].sz = 8.0f + r3 * 10.0f;
+            } else {  // disco sparkles
+                BUDDY.pt[i].vx = (r1 - 0.5f) * 28.0f;
+                BUDDY.pt[i].vy = -24.0f - r3 * 22.0f;
+                BUDDY.pt[i].sz = 3.5f + r3 * 4.0f;
+            }
+        }
+        BUDDY.rng = st;
+    }
+}
+void FACE_NOINLINE face_simon(int active, int lit_quad, int flash_mode)
+{
+    BUDDY.simon_active = active ? 1u : 0u;
+    BUDDY.simon_lit = (lit_quad >= 0 && lit_quad <= 3) ? (int8_t)lit_quad : (int8_t)-1;
+    BUDDY.simon_flash = (flash_mode >= 0 && flash_mode <= 2) ? (uint8_t)flash_mode : 0u;
 }
 int face_dice_turbo(void)
 {
@@ -1041,6 +1164,112 @@ void face_step(float dt)
         }
     } else {
         S.firefly_t = 0.0f;
+    }
+
+    // Step Fun Buddy animations (nose boop sneeze, laser chase, treat toss, weather/disco particles).
+    if (BUDDY.boop_t > 0.0f) {
+        BUDDY.boop_t += dt;
+        if (BUDDY.boop_t < 0.22f) {
+            p.lidL = max_(p.lidL, 0.85f);
+            p.lidR = max_(p.lidR, 0.85f);
+            p.blush = max_(p.blush, 1.15f);
+            p.y -= 10.0f * (BUDDY.boop_t / 0.22f);
+            p.mw = 18.0f; p.ms = -0.35f;
+        } else if (!BUDDY.boop_sneezed) {
+            BUDDY.boop_sneezed = 1;
+            S.vel.squash = -1.6f;
+            S.vel.y = 85.0f;
+            add_bit(B_BANG, 286, 118, 12, -26, 0.8f, 14, 0.3f);
+            add_bit(B_STAR, 146, 212, -40, -18, 0.65f, 9, -2.5f);
+            add_bit(B_STAR, 214, 212, 40, -18, 0.65f, 9, 2.5f);
+        } else if (BUDDY.boop_t < 0.65f) {
+            p.blush = max_(p.blush, 1.0f);
+            p.ms = 0.7f; p.mo = max_(p.mo, 12.0f * (1.0f - (BUDDY.boop_t - 0.22f) * 2.2f));
+        } else {
+            BUDDY.boop_t = 0.0f;
+        }
+    }
+    if (BUDDY.laser_active) {
+        if (BUDDY.laser_auto) {
+            BUDDY.laser_t += dt;
+            if (BUDDY.laser_t < BUDDY.laser_dur) {
+                float u = BUDDY.laser_t;
+                BUDDY.laser_x = 180.0f + sin_(u * 2.4f) * 96.0f + cos_(u * 4.1f) * 22.0f;
+                BUDDY.laser_y = 162.0f + sin_(u * 3.7f) * 68.0f;
+            } else {
+                BUDDY.laser_active = 0;
+                BUDDY.laser_auto = 0;
+                BUDDY.laser_pounce_t = 0.45f;
+                S.vel.squash = -1.3f;
+                for (int i = 0; i < 6; i++) {
+                    float a = (2.0f * PI * i) / 6.0f;
+                    add_bit(B_STAR, BUDDY.laser_x, BUDDY.laser_y,
+                            cos_(a) * 44.0f, sin_(a) * 44.0f, 0.75f, 11.0f, 2.8f);
+                }
+            }
+        }
+        if (BUDDY.laser_active) {
+            float gx = clamp_((BUDDY.laser_x - 180.0f) * (1.0f / 110.0f), -1.0f, 1.0f);
+            float gy = clamp_((BUDDY.laser_y - 165.0f) * (1.0f / 100.0f), -1.0f, 1.0f);
+            p.gx = mix_(p.gx, gx, 0.92f);
+            p.gy = mix_(p.gy, gy, 0.92f);
+            p.pupil = max_(p.pupil, 1.32f);
+            p.eye = max_(p.eye, 1.12f);
+            p.roll += gx * 0.12f;
+        }
+    }
+    if (BUDDY.laser_pounce_t > 0.0f) {
+        BUDDY.laser_pounce_t = max_(0.0f, BUDDY.laser_pounce_t - dt);
+        p.arc = 0.85f; p.blush = max_(p.blush, 0.9f);
+    }
+    if (BUDDY.treat_active) {
+        BUDDY.treat_t += dt;
+        if (BUDDY.treat_t < 0.75f) {
+            float u = BUDDY.treat_t * (1.0f / 0.75f);
+            float tx = mix_(BUDDY.treat_sx, 180.0f, u);
+            float ty = mix_(BUDDY.treat_sy, 232.0f, u) - 4.0f * 115.0f * u * (1.0f - u);
+            p.gx = clamp_((tx - 180.0f) * (1.0f / 110.0f), -1.0f, 1.0f);
+            p.gy = clamp_((ty - 165.0f) * (1.0f / 100.0f), -1.0f, 1.0f);
+            p.mo = max_(p.mo, 26.0f * u);
+            p.eye = max_(p.eye, 1.10f);
+        } else if (!BUDDY.treat_chomped) {
+            BUDDY.treat_chomped = 1;
+            S.vel.squash = -1.2f;
+            for (int i = 0; i < 3; i++) {
+                float sx = (i - 1) * 42.0f;
+                add_bit(B_HEART, 180.0f + sx, 165.0f, sx * 0.35f, -38.0f, 1.3f, 11.0f + i * 2.0f, 0);
+            }
+        } else if (BUDDY.treat_t < 2.2f) {
+            p.lidL = max_(p.lidL, 0.9f); p.lidR = max_(p.lidR, 0.9f);
+            p.arc = 0.80f; p.ms = 1.0f; p.blush = max_(p.blush, 0.95f);
+            p.tongue = max_(p.tongue, 0.55f + 0.16f * sin_(BUDDY.treat_t * 14.0f));
+        } else {
+            BUDDY.treat_active = 0;
+        }
+    }
+    if (BUDDY.fx_t > 0.0f) {
+        BUDDY.fx_t = max_(0.0f, BUDDY.fx_t - dt);
+        if (BUDDY.fx_t <= 0.0f) {
+            BUDDY.fx_kind = 0;
+        } else {
+            for (int i = 0; i < BUDDY_MAX_PARTICLES; i++) {
+                buddy_pt_t *pt = &BUDDY.pt[i];
+                pt->px += pt->vx * dt;
+                if (BUDDY.fx_kind == 3) pt->px += sin_(S.t * 1.8f + pt->ph) * 18.0f * dt;
+                pt->py += pt->vy * dt;
+                if (pt->py > 372.0f) { pt->py = -12.0f; pt->px = (float)((int)(pt->px + 97.0f) % 340 + 10); }
+                if (pt->py < -16.0f) { pt->py = 368.0f; }
+                if (pt->px < -16.0f) pt->px += 392.0f;
+                if (pt->px > 376.0f) pt->px -= 392.0f;
+            }
+        }
+    }
+    if (BUDDY.simon_active && BUDDY.simon_lit >= 0) {
+        static const float QX[4] = { 0.72f, 0.72f, -0.72f, -0.72f };
+        static const float QY[4] = { -0.68f, 0.58f, 0.58f, -0.68f };
+        p.gx = mix_(p.gx, QX[BUDDY.simon_lit], 0.85f);
+        p.gy = mix_(p.gy, QY[BUDDY.simon_lit], 0.85f);
+        p.roll += QX[BUDDY.simon_lit] * 0.08f;
     }
 
     // Breathing, slower and deeper when asleep.
@@ -3647,6 +3876,369 @@ static void FACE_NOINLINE draw_dice_565(int y0, int y1, uint16_t *out)
     }
 }
 
+// ---------------------------------------------------------------- Fun Buddy Props, Laser, Treat & Weather FX (Flash + PSRAM)
+
+static void FACE_NOINLINE draw_buddy_565(int y0, int y1, uint16_t *out)
+{
+    const int has_fx = (BUDDY.fx_kind != 0 && BUDDY.fx_t > 0.001f);
+    if (!BUDDY.accessory && !BUDDY.treat_active && !BUDDY.laser_active && !has_fx) return;
+    const float sc = (float)FACE_SCALE;
+    const float hx = S.now.x * sc;
+    const float hy = S.now.y * sc;
+    const float roll = S.now.roll;
+
+    // 1. Weather / Disco particles (pure-integer RGB565)
+    if (has_fx) {
+        const float fade = clamp_(BUDDY.fx_t * 1.4f, 0.0f, 1.0f);
+        const uint32_t fa32 = (uint32_t)(fade * 32.0f);
+        if (fa32 > 0u) {
+            const uint16_t rain_c = pack565(0x2563EB);
+            const uint16_t rain_hi = pack565(0xBAE6FD);
+            const uint16_t snow_c = pack565(0xF8FAFC);
+            const uint16_t sun_c  = pack565(0xFFE082);
+            for (int i = 0; i < BUDDY_MAX_PARTICLES; i++) {
+                const buddy_pt_t *pt = &BUDDY.pt[i];
+                const float px = pt->px * sc, py = pt->py * sc;
+                const float sz = pt->sz * sc;
+                if (py + sz < (float)y0 || py - sz > (float)y1) continue;
+                if (BUDDY.fx_kind == 2) {  // crisp blue raindrop streak with pale specular edge
+                    int n = (int)(sz * 1.25f);
+                    uint32_t a32 = (26u * fa32) >> 5;
+                    uint32_t ahi = (20u * fa32) >> 5;
+                    for (int k = 0; k < n; k++) {
+                        int ry = (int)(py + (float)k);
+                        if (ry < y0 || ry >= y1) continue;
+                        int rx = (int)(px - (float)k * 0.20f);
+                        if (rx >= row_from[ry] && rx + 2 < row_to[ry]) {
+                            uint16_t *r = out + (size_t)(ry - y0) * W;
+                            r[rx] = blend565_32(r[rx], rain_hi, ahi);
+                            r[rx + 1] = blend565_32(r[rx + 1], rain_c, a32);
+                            r[rx + 2] = blend565_32(r[rx + 2], rain_c, a32 >> 1);
+                        }
+                    }
+                } else if (BUDDY.fx_kind == 3) {  // soft snowflake dot + cross
+                    int ri = (int)(sz + 0.5f);
+                    int cy = (int)py, cx = (int)px;
+                    int py0 = max_(y0, cy - ri), py1 = min_(y1, cy + ri + 1);
+                    uint32_t a32 = (27u * fa32) >> 5;
+                    for (int y = py0; y < py1; y++) {
+                        int dy = y - cy;
+                        int xl = max_(row_from[y], cx - ri), xr = min_(row_to[y], cx + ri + 1);
+                        uint16_t *r = out + (size_t)(y - y0) * W;
+                        for (int x = xl; x < xr; x++) {
+                            int dx = x - cx;
+                            if (dx * dx + dy * dy <= ri * ri) {
+                                r[x] = blend565_32(r[x], snow_c, a32);
+                            }
+                        }
+                    }
+                } else if (BUDDY.fx_kind == 1) {  // warm golden sunbeam orbs
+                    int ri = (int)(sz + 0.5f);
+                    int cy = (int)py, cx = (int)px;
+                    int py0 = max_(y0, cy - ri), py1 = min_(y1, cy + ri + 1);
+                    int r2m = max_(1, ri * ri);
+                    uint32_t base_a = (uint32_t)((8.0f + 5.0f * sin_(S.t * 2.0f + pt->ph)) * fade);
+                    for (int y = py0; y < py1; y++) {
+                        int dy = y - cy, dy2 = dy * dy;
+                        int xl = max_(row_from[y], cx - ri), xr = min_(row_to[y], cx + ri + 1);
+                        uint16_t *r = out + (size_t)(y - y0) * W;
+                        for (int x = xl; x < xr; x++) {
+                            int dx = x - cx;
+                            int d2 = dx * dx + dy2;
+                            if (d2 < r2m) {
+                                uint32_t a32 = (base_a * (uint32_t)(r2m - d2)) / (uint32_t)r2m;
+                                if (a32 > 0u) r[x] = blend565_32(r[x], sun_c, a32);
+                            }
+                        }
+                    }
+                } else if (BUDDY.fx_kind == 4) {  // disco rainbow sparkles
+                    float tw = 0.5f + 0.5f * sin_(S.t * 10.0f + pt->ph);
+                    uint16_t dc = pack565(hsv_rgb(S.t * 0.55f + (float)i * 0.08f, 0.90f, 1.0f));
+                    int ri = (int)(sz * (0.55f + 0.65f * tw) + 0.5f);
+                    int cy = (int)py, cx = (int)px;
+                    if (cy >= y0 && cy < y1) {
+                        uint16_t *r = out + (size_t)(cy - y0) * W;
+                        for (int x = max_(row_from[cy], cx - ri); x <= min_(row_to[cy] - 1, cx + ri); x++) {
+                            r[x] = blend565_32(r[x], dc, fa32);
+                        }
+                    }
+                    if (cx >= 1 && cx < W - 1) {
+                        for (int y = max_(y0, cy - ri); y <= min_(y1 - 1, cy + ri); y++) {
+                            if (cx >= row_from[y] && cx < row_to[y]) {
+                                out[(size_t)(y - y0) * W + (size_t)cx] = blend565_32(out[(size_t)(y - y0) * W + (size_t)cx], dc, fa32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Head-tracked accessories: Sunglasses (1), Reading Glasses (2), Party Hat (3)
+    // Pure per-scanline interval math (0 per-pixel sqrt / 0 nested lens loop in Flash).
+    if (BUDDY.accessory == 1 || BUDDY.accessory == 2) {
+        const float lx_c = (180.0f - 69.0f) * sc + hx;
+        const float rx_c = (180.0f + 69.0f) * sc + hx;
+        const float ey_base = (BUDDY.accessory == 1 ? 173.0f : 169.0f) * sc + hy;
+        const float tilt = 69.0f * sc * roll;
+        const float ly_c = ey_base - tilt;
+        const float ry_c = ey_base + tilt;
+        const uint16_t gold_c = pack565(0xF5C542);
+        const uint16_t dark_f = pack565(0x141824);
+        const uint16_t lens_d = pack565(0x131728);
+        const uint16_t glare_c = pack565(0xB8ECFF);
+        const uint16_t sky_tint = pack565(0xD8F3FF);
+
+        if (BUDDY.accessory == 1) {  // Sleek glossy dark shades with gold rim & specular streak
+            const float rw = 57.0f * sc, rh = 50.0f * sc, corner = 18.0f * sc;
+            const float ins1 = 1.8f * sc, ins2 = 3.6f * sc;
+            const float flat_o = rh - corner;
+            const float rw_m = rw - ins1, rh_m = rh - ins1, c_m = max_(0.0f, corner - ins1), flat_m = rh_m - c_m;
+            const float rw_i = rw - ins2, rh_i = rh - ins2, c_i = max_(0.0f, corner - ins2), flat_i = rh_i - c_i;
+            const float g_lo = -28.0f * sc, g_hi = -12.0f * sc;
+            const float br_y = ey_base - 18.0f * sc;
+            const float br_half = 4.2f * sc, br_gold = 1.8f * sc;
+            const int br_y0 = max_(y0, (int)(br_y - br_half));
+            const int br_y1 = min_(y1, (int)(br_y + br_half) + 1);
+            for (int y = br_y0; y < br_y1; y++) {
+                const float ady = fabs_((float)y + 0.5f - br_y);
+                if (ady >= br_half) continue;
+                const uint16_t bc = (ady < br_gold) ? gold_c : dark_f;
+                uint16_t *r = out + (size_t)(y - y0) * W;
+                const int bx0 = max_(row_from[y], (int)(lx_c + rw - 10.0f * sc));
+                const int bx1 = min_(row_to[y], (int)(rx_c - rw + 10.0f * sc) + 1);
+                for (int x = bx0; x < bx1; x++) r[x] = bc;
+            }
+            for (int s = 0; s < 2; s++) {
+                const float cx = (s == 0) ? lx_c : rx_c;
+                const float cy = (s == 0) ? ly_c : ry_c;
+                const int py0 = max_(y0, (int)(cy - rh));
+                const int py1 = min_(y1, (int)(cy + rh) + 1);
+                for (int y = py0; y < py1; y++) {
+                    const float dy = (float)y + 0.5f - cy;
+                    const float ady = fabs_(dy);
+                    if (ady > rh) continue;
+                    const float hw_o = (ady <= flat_o) ? rw
+                        : ((rw - corner) + sqrt_(max_(0.0f, corner * corner - (ady - flat_o) * (ady - flat_o))));
+                    const int rf = row_from[y], rt = row_to[y];
+                    const int ox0 = max_(rf, (int)(cx - hw_o));
+                    const int ox1 = min_(rt, (int)(cx + hw_o) + 1);
+                    if (ox0 >= ox1) continue;
+                    uint16_t *r = out + (size_t)(y - y0) * W;
+
+                    if (ady > rh_m) {
+                        for (int x = ox0; x < ox1; x++) r[x] = gold_c;
+                        continue;
+                    }
+                    const float hw_m = (ady <= flat_m) ? rw_m
+                        : ((rw_m - c_m) + sqrt_(max_(0.0f, c_m * c_m - (ady - flat_m) * (ady - flat_m))));
+                    const int mx0 = max_(ox0, (int)(cx - hw_m));
+                    const int mx1 = min_(ox1, (int)(cx + hw_m) + 1);
+                    for (int x = ox0; x < mx0; x++) r[x] = gold_c;
+                    for (int x = mx1; x < ox1; x++) r[x] = gold_c;
+
+                    if (ady > rh_i) {
+                        for (int x = mx0; x < mx1; x++) r[x] = dark_f;
+                        continue;
+                    }
+                    const float hw_i = (ady <= flat_i) ? rw_i
+                        : ((rw_i - c_i) + sqrt_(max_(0.0f, c_i * c_i - (ady - flat_i) * (ady - flat_i))));
+                    const int ix0 = max_(mx0, (int)(cx - hw_i));
+                    const int ix1 = min_(mx1, (int)(cx + hw_i) + 1);
+                    for (int x = mx0; x < ix0; x++) r[x] = dark_f;
+                    for (int x = ix1; x < mx1; x++) r[x] = dark_f;
+
+                    int gl0 = (int)(cx + (g_lo - dy) * (4.0f / 3.0f));
+                    int gl1 = (int)(cx + (g_hi - dy) * (4.0f / 3.0f));
+                    if (gl0 < ix0) gl0 = ix0;
+                    if (gl1 > ix1) gl1 = ix1;
+                    if (gl1 <= gl0) {
+                        for (int x = ix0; x < ix1; x++) r[x] = blend565_32(r[x], lens_d, 26u);
+                    } else {
+                        for (int x = ix0; x < gl0; x++) r[x] = blend565_32(r[x], lens_d, 26u);
+                        for (int x = gl0; x < gl1; x++) r[x] = blend565_32(r[x], glare_c, 16u);
+                        for (int x = gl1; x < ix1; x++) r[x] = blend565_32(r[x], lens_d, 26u);
+                    }
+                }
+            }
+        } else {  // Classic gold round reading glasses for Focus mode
+            const float r_out = 58.0f * sc, r_in = 53.0f * sc;
+            const float ro2 = r_out * r_out, ri2 = r_in * r_in;
+            const float g_lo = -38.0f * sc, g_hi = -26.0f * sc;
+            const float bry = ey_base - 6.0f * sc, br_half = 3.0f * sc;
+            const int br_y0 = max_(y0, (int)(bry - br_half));
+            const int br_y1 = min_(y1, (int)(bry + br_half) + 1);
+            for (int y = br_y0; y < br_y1; y++) {
+                if (fabs_((float)y + 0.5f - bry) >= br_half) continue;
+                uint16_t *r = out + (size_t)(y - y0) * W;
+                const int bx0 = max_(row_from[y], (int)(lx_c + r_in - 2.0f));
+                const int bx1 = min_(row_to[y], (int)(rx_c - r_in + 2.0f) + 1);
+                for (int x = bx0; x < bx1; x++) r[x] = gold_c;
+            }
+            for (int s = 0; s < 2; s++) {
+                const float cx = (s == 0) ? lx_c : rx_c;
+                const float cy = (s == 0) ? ly_c : ry_c;
+                const int py0 = max_(y0, (int)(cy - r_out));
+                const int py1 = min_(y1, (int)(cy + r_out) + 1);
+                for (int y = py0; y < py1; y++) {
+                    const float dy = (float)y + 0.5f - cy;
+                    const float dy2 = dy * dy;
+                    if (dy2 > ro2) continue;
+                    const float hx_o = sqrt_(ro2 - dy2);
+                    const int rf = row_from[y], rt = row_to[y];
+                    const int ox0 = max_(rf, (int)(cx - hx_o));
+                    const int ox1 = min_(rt, (int)(cx + hx_o) + 1);
+                    if (ox0 >= ox1) continue;
+                    uint16_t *r = out + (size_t)(y - y0) * W;
+                    if (dy2 >= ri2) {
+                        for (int x = ox0; x < ox1; x++) r[x] = gold_c;
+                        continue;
+                    }
+                    const float hx_i = sqrt_(ri2 - dy2);
+                    const int ix0 = max_(ox0, (int)(cx - hx_i));
+                    const int ix1 = min_(ox1, (int)(cx + hx_i) + 1);
+                    for (int x = ox0; x < ix0; x++) r[x] = gold_c;
+                    for (int x = ix1; x < ox1; x++) r[x] = gold_c;
+
+                    int gl0 = (int)(cx + (g_lo - dy) * (1.0f / 0.6f));
+                    int gl1 = (int)(cx + (g_hi - dy) * (1.0f / 0.6f));
+                    if (gl0 < ix0) gl0 = ix0;
+                    if (gl1 > ix1) gl1 = ix1;
+                    if (gl1 <= gl0) {
+                        for (int x = ix0; x < ix1; x++) r[x] = blend565_32(r[x], sky_tint, 3u);
+                    } else {
+                        for (int x = ix0; x < gl0; x++) r[x] = blend565_32(r[x], sky_tint, 3u);
+                        for (int x = gl0; x < gl1; x++) r[x] = blend565_32(r[x], sky_tint, 9u);
+                        for (int x = gl1; x < ix1; x++) r[x] = blend565_32(r[x], sky_tint, 3u);
+                    }
+                }
+            }
+        }
+    } else if (BUDDY.accessory == 3) {  // Festive striped party hat + golden pom-pom
+        const float apex_x = 180.0f * sc + hx + sin_(roll) * 14.0f * sc;
+        const float apex_y = 22.0f * sc + hy;
+        const float base_y = 82.0f * sc + hy;
+        const float base_hw = 48.0f * sc;
+        if (y1 > (int)(apex_y - 12.0f * sc) && y0 <= (int)(base_y + 10.0f * sc)) {
+            const uint16_t pom_c = pack565(0xFFE066);
+            const uint16_t pom_hi = pack565(0xFFF9DB);
+            const uint16_t trim_c = pack565(0xFFD166);
+            const uint16_t stripe_b = pack565(0xFF5D8F);
+            const float inv_band = 1.0f / (16.0f * sc);
+            const int32_t band_step = (int32_t)(inv_band * 65536.0f);
+            const int py0 = max_(y0, (int)(apex_y - 12.0f * sc));
+            const int py1 = min_(y1, (int)(base_y + 10.0f * sc));
+            for (int y = py0; y < py1; y++) {
+                const float py = (float)y + 0.5f;
+                uint16_t *r = out + (size_t)(y - y0) * W;
+                // Hat cone
+                if (py >= apex_y && py <= base_y) {
+                    const float u = (py - apex_y) / max_(base_y - apex_y, 1.0f);
+                    const float hw = base_hw * u;
+                    const int xl = max_(row_from[y], (int)(apex_x - hw));
+                    const int xr = min_(row_to[y], (int)(apex_x + hw) + 1);
+                    if (py > base_y - 6.0f * sc) {
+                        for (int x = xl; x < xr; x++) r[x] = trim_c;
+                    } else {
+                        const uint16_t stripe_a = pack565(hsv_rgb(S.t * 0.35f + u * 0.4f, 0.85f, 1.0f));
+                        int32_t sp = (int32_t)((((float)xl + (float)y * 0.65f) * inv_band + 100.0f) * 65536.0f);
+                        for (int x = xl; x < xr; x++, sp += band_step) {
+                            r[x] = ((sp >> 16) & 1) ? stripe_a : stripe_b;
+                        }
+                    }
+                }
+                // Fluffy golden pom-pom at apex
+                const float dy = py - apex_y;
+                const float pr = 10.0f * sc;
+                if (fabs_(dy) <= pr) {
+                    float h = sqrt_(pr * pr - dy * dy);
+                    for (int x = max_(row_from[y], (int)(apex_x - h)); x <= min_(row_to[y] - 1, (int)(apex_x + h)); x++) {
+                        float dx_p = (float)x + 0.5f - (apex_x - 3.0f * sc);
+                        float dy_p = dy + 3.0f * sc;
+                        r[x] = (dx_p * dx_p + dy_p * dy_p < (4.2f * sc) * (4.2f * sc)) ? pom_hi : pom_c;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Arcing Treat (0=fish, 1=cookie, 2=berry)
+    if (BUDDY.treat_active && !BUDDY.treat_chomped && BUDDY.treat_t < 0.75f) {
+        const float u = BUDDY.treat_t * (1.0f / 0.75f);
+        const float tx = mix_(BUDDY.treat_sx, 180.0f, u) * sc;
+        const float ty = (mix_(BUDDY.treat_sy, 232.0f, u) - 4.0f * 115.0f * u * (1.0f - u)) * sc;
+        const float tr = 38.0f * sc;
+        if (y1 > (int)(ty - tr) && y0 <= (int)(ty + tr)) {
+            const int py0 = max_(y0, (int)(ty - tr));
+            const int py1 = min_(y1, (int)(ty + tr) + 1);
+            for (int y = py0; y < py1; y++) {
+                const float dy = (float)y + 0.5f - ty;
+                uint16_t *r = out + (size_t)(y - y0) * W;
+                const int xl = max_(row_from[y], (int)(tx - tr * 1.15f));
+                const int xr = min_(row_to[y], (int)(tx + tr * 1.15f) + 1);
+                for (int x = xl; x < xr; x++) {
+                    const float dx = (float)x + 0.5f - tx;
+                    if (BUDDY.treat_kind == 0) {  // fish biscuit
+                        float body = (dx * dx) / ((24.0f * sc) * (24.0f * sc)) + (dy * dy) / ((14.0f * sc) * (14.0f * sc));
+                        int tail = (dx < -17.0f * sc && dx > -36.0f * sc && fabs_(dy) < (-dx - 14.0f * sc) * 0.85f);
+                        if (body <= 1.0f || tail) {
+                            int eye = ((dx - 12.0f * sc) * (dx - 12.0f * sc) + (dy + 3.2f * sc) * (dy + 3.2f * sc)) < (3.0f * sc) * (3.0f * sc);
+                            r[x] = eye ? pack565(0x1E293B) : (dy < 0.0f ? pack565(0xFFB347) : pack565(0xFF8C42));
+                        }
+                    } else if (BUDDY.treat_kind == 1) {  // chocolate-chip cookie
+                        float d2 = dx * dx + dy * dy;
+                        if (d2 <= (16.0f * sc) * (16.0f * sc)) {
+                            int chip = (fabs_(dx + 6.0f * sc) < 2.8f * sc && fabs_(dy + 4.0f * sc) < 2.8f * sc) ||
+                                       (fabs_(dx - 5.0f * sc) < 2.8f * sc && fabs_(dy + 5.0f * sc) < 2.8f * sc) ||
+                                       (fabs_(dx) < 2.8f * sc && fabs_(dy - 2.0f * sc) < 2.8f * sc) ||
+                                       (fabs_(dx - 7.0f * sc) < 2.5f * sc && fabs_(dy - 7.0f * sc) < 2.5f * sc) ||
+                                       (fabs_(dx + 7.0f * sc) < 2.5f * sc && fabs_(dy - 6.0f * sc) < 2.5f * sc);
+                            r[x] = chip ? pack565(0x4A2511) : pack565(0xE0A96D);
+                        }
+                    } else {  // plump strawberry
+                        float berry = (dx * dx) / ((13.0f * sc) * (13.0f * sc)) + (dy * dy) / ((15.0f * sc) * (15.0f * sc));
+                        int leaf = (dy < -9.0f * sc && dy > -19.0f * sc && fabs_(dx) < 10.0f * sc);
+                        if (leaf) r[x] = pack565(0x22C55E);
+                        else if (berry <= 1.0f) r[x] = (((int)(dx * 0.4f) ^ (int)(dy * 0.4f)) & 7) == 0 ? pack565(0xFDE047) : pack565(0xFF3864);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Glowing Red Laser Pointer Dot (crimson halo + bright ring + white-hot core)
+    if (BUDDY.laser_active) {
+        const float lx = BUDDY.laser_x * sc, ly = BUDDY.laser_y * sc;
+        const float r_max = 15.0f * sc;
+        if (y1 > (int)(ly - r_max) && y0 <= (int)(ly + r_max)) {
+            const uint16_t red_halo = pack565(0xFF1744);
+            const uint16_t red_hot  = pack565(0xFF5252);
+            const uint16_t white_c  = 0xFFFF;
+            const int py0 = max_(y0, (int)(ly - r_max));
+            const int py1 = min_(y1, (int)(ly + r_max) + 1);
+            const float r_m2 = r_max * r_max;
+            const float r_mid2 = (8.0f * sc) * (8.0f * sc);
+            const float r_core2 = (3.6f * sc) * (3.6f * sc);
+            for (int y = py0; y < py1; y++) {
+                const float dy = (float)y + 0.5f - ly, dy2 = dy * dy;
+                uint16_t *r = out + (size_t)(y - y0) * W;
+                const int xl = max_(row_from[y], (int)(lx - r_max));
+                const int xr = min_(row_to[y], (int)(lx + r_max) + 1);
+                for (int x = xl; x < xr; x++) {
+                    const float dx = (float)x + 0.5f - lx;
+                    const float d2 = dx * dx + dy2;
+                    if (d2 <= r_core2) r[x] = white_c;
+                    else if (d2 <= r_mid2) r[x] = blend565_32(r[x], red_hot, 26u);
+                    else if (d2 <= r_m2) {
+                        uint32_t a32 = (uint32_t)((1.0f - d2 / r_m2) * 18.0f);
+                        if (a32 > 0u) r[x] = blend565_32(r[x], red_halo, a32);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Out-of-line flash/I-cache helper: keeps ~4-5 KB of analytical rim code out of precious internal IRAM.
 static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int to)
 {
@@ -3889,6 +4481,66 @@ static void FACE_NOINLINE draw_rim_overlays(uint32_t *row, int y, int from, int 
                     row[x] = ((((o & 0xFF00FF) * n + rb * z) >> 8) & 0xFF00FF) |
                              ((uint32_t)(og + (((int)cg - og) * (int)z >> 8)) << 8 & 0x00FF00);
                 }
+            }
+            if (l_end >= to) break;
+        }
+    }
+    if (BUDDY.simon_active) {
+        static const uint32_t QUAD_COL[4] = { 0xFFD166u, 0x34D399u, 0x38D9FFu, 0xFF5D8Fu };  // TR, BR, BL, TL
+        const float r_in = 164.0f * FACE_SCALE;
+        const float r_in2 = r_in * r_in;
+        const float r_lo2 = (r_in - 0.8f) * (r_in - 0.8f);
+        const float r_hi2 = (r_in + 0.8f) * (r_in + 0.8f);
+        int l_end = to, r_start = to;
+        if (dy2 < r_in2) {
+            const float hx = sqrt_(r_in2 - dy2) - 1.0f;
+            l_end = min_(to, (int)(cx_mid - hx) + 2);
+            r_start = max_(from, (int)(cx_mid + hx) - 1);
+        }
+        for (int seg = 0; seg < 2; seg++) {
+            int x0 = seg == 0 ? from : r_start;
+            int x1 = seg == 0 ? l_end : to;
+            if (seg == 1 && r_start <= l_end) x0 = l_end;
+            for (int x = x0; x < x1; x++) {
+                float dx = x + 0.5f - cx_mid;
+                float r2 = dx * dx + dy2;
+                if (r2 <= r_lo2) continue;
+                // Crisp dark separator gaps along X=0 and Y=0 axes
+                if (fabs_(dx) < 3.2f * FACE_SCALE || fabs_(dy) < 3.2f * FACE_SCALE) continue;
+                int quad = (dx >= 0.0f) ? (dy < 0.0f ? 0 : 1) : (dy >= 0.0f ? 2 : 3);
+                int bright = (BUDDY.simon_flash == 1) || (quad == (int)BUDDY.simon_lit);
+                uint32_t col = (BUDDY.simon_flash == 2) ? roomy(0xFF5A5Fu) : roomy(QUAD_COL[quad]);
+                int a = (BUDDY.simon_flash == 2) ? 235 : (bright ? 250 : 76);
+                if (bright && r2 < (r_in + 4.0f * FACE_SCALE) * (r_in + 4.0f * FACE_SCALE)) {
+                    col = between(col, 0xFFFFFFu, 110);
+                }
+                if (r2 < r_hi2) {
+                    float t = clamp_((sqrt_(r2) - (r_in - 0.8f)) * (1.0f / 1.6f), 0.0f, 1.0f);
+                    a = (int)(a * t);
+                }
+                if (a > 0) blend_px(&row[x], col, a);
+            }
+            if (l_end >= to) break;
+        }
+    } else if (BUDDY.fx_kind == 4 && BUDDY.fx_t > 0.001f && S.timer_prog <= 0.001f && S.toast_t <= 0.001f && !S.connecting && S.expr != FACE_LISTENING) {
+        const float r_in = 171.0f * FACE_SCALE;
+        const float r_in2 = r_in * r_in;
+        int l_end = to, r_start = to;
+        if (dy2 < r_in2) {
+            const float hx = sqrt_(r_in2 - dy2) - 1.0f;
+            l_end = min_(to, (int)(cx_mid - hx) + 2);
+            r_start = max_(from, (int)(cx_mid + hx) - 1);
+        }
+        const float fade = clamp_(BUDDY.fx_t * 1.4f, 0.0f, 1.0f);
+        for (int seg = 0; seg < 2; seg++) {
+            int x0 = seg == 0 ? from : r_start;
+            int x1 = seg == 0 ? l_end : to;
+            if (seg == 1 && r_start <= l_end) x0 = l_end;
+            for (int x = x0; x < x1; x++) {
+                float dx = x + 0.5f - cx_mid;
+                if (dx * dx + dy2 <= r_in2) continue;
+                uint32_t col = roomy(hsv_rgb(rim_turn(dx, dy) + S.t * 0.75f, 0.90f, 1.0f));
+                blend_px(&row[x], col, (int)(220.0f * fade));
             }
             if (l_end >= to) break;
         }
@@ -4229,6 +4881,9 @@ void FACE_NOINLINE face_rows_on(int thread, int y0, int y1, uint16_t *out)
             }
         }
     }
+    if (BUDDY.accessory || BUDDY.treat_active || BUDDY.laser_active || (BUDDY.fx_kind && BUDDY.fx_t > 0.001f)) {
+        draw_buddy_565(y0, y1, out);
+    }
     if (y1 > COLLAR_Y0 && collar_cache.valid && S.collar_vis > 0.01f) {
         draw_collar_565(y0, y1, out);
     }
@@ -4350,7 +5005,8 @@ void face_prepare(void)
     }
     rim_active = (uint8_t)(S.expr == FACE_LISTENING || S.timer_prog > 0.001f ||
                            S.connecting || S.toast_t > 0.001f || S.ambient != 0 ||
-                           n_bezel_dots > 0);
+                           n_bezel_dots > 0 || BUDDY.simon_active ||
+                           (BUDDY.fx_kind == 4 && BUDDY.fx_t > 0.001f));
     for (int i = 0; i < nshapes; i++) {
         shape_t *s = &shapes[i];
         s->c0 = roomy(s->c0); s->c1 = roomy(s->c1);

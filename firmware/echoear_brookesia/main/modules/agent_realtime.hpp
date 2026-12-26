@@ -50,7 +50,8 @@ public:
     // Wakes the assistant if asleep, otherwise resets the idle auto-sleep timer.
     void on_screen_touch();
     // Rate-limited conversation awareness when somebody pets or pokes the face while awake.
-    void notice_touch(bool is_poke, bool is_long_press = false);
+    void notice_touch(bool is_poke, bool is_long_press = false, bool is_nose_boop = false);
+    bool handle_simon_tap(int x, int y);
     // Cycles hero costume / coat on bottom-edge swipe up and persists to NVS.
     void cycle_costume();
     // Steps custom hero costume color across the full spectrum on side/horizontal swipe.
@@ -97,6 +98,12 @@ private:
     void save_barge_in_mode_nvs(int mode);
     void save_ambient_mode_nvs(int mode);
     void save_clock_mode_nvs(int mode);
+    void save_location_nvs(const std::string &city, double lat, double lon);
+    void save_accessory_nvs(int mode);
+    void save_simon_high_nvs(int best);
+    void on_simon_timer();
+    void start_simon_game();
+    void stop_simon_game();
     void save_memories_nvs();
     void save_custom_tools();
     void flush_dirty_storage(bool allow_nvs_fallback);
@@ -218,6 +225,14 @@ private:
     uint32_t pre_demo_sleep_s_ = 90;
     device_tools::Stopwatch stopwatch_;
     std::mutex stopwatch_mutex_;
+    device_tools::SimonGame simon_;
+    std::mutex simon_mutex_;
+    std::string home_city_;
+    double home_lat_ = 39.7392;
+    double home_lon_ = -104.9903;
+    bool has_home_loc_ = false;
+    mutable std::mutex loc_mutex_;
+    esp_timer_handle_t simon_timer_ = nullptr;
     int mic_gain_retries_ = 0;
 
     SemaphoreHandle_t ws_send_mutex_ = nullptr;
