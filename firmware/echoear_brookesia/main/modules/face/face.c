@@ -264,7 +264,36 @@ static const coat_t coats[FACE_COATS] = {
     // Mint
     { 0xD4F8E8, 0x7EDAB8, 0xF3FFF9, 0x4FB894, 0x16332B, 0xFFFFFF, 0xD8F2E8, 0x8A3B00, 0xFFC13B, 0xFFF2B2, 0x1F180D,
       0xFF8878, 0xDF5C52, 0xFF7C70, 0x1E4237, 0xE9FFF6, 0xFFFFFF, 0xFFF2A0, 0.88f, 0.68f },
+    // Rainbow (animated radial spectrum fur built in face_prepare())
+    { 0xFFE6FA, 0x7BDFF2, 0xFFF9F4, 0x9B5DE5, 0x22184C, 0xFFFFFF, 0xE6E4FF, 0x4C1D95, 0x22D3EE, 0xE0F2FE, 0x140E2D,
+      0xFF6FA9, 0xE14887, 0xFF7AB6, 0x311B63, 0xFFFFFF, 0xFFFFFF, 0xFFF3A6, 0.80f, 0.58f },
 };
+
+// Flash/I-cache HSV->RGB888 helper for animated Rainbow coat & hero suit (zero IRAM growth).
+static uint32_t hsv_rgb(float h, float s, float v)
+{
+    h -= (float)(int)h;
+    if (h < 0.0f) h += 1.0f;
+    float hf = h * 6.0f;
+    int sector = (int)hf;
+    float f = hf - (float)sector;
+    float p = v * (1.0f - s);
+    float q = v * (1.0f - s * f);
+    float t = v * (1.0f - s * (1.0f - f));
+    float rf = v, gf = t, bf = p;
+    switch (sector) {
+    case 0: rf = v; gf = t; bf = p; break;
+    case 1: rf = q; gf = v; bf = p; break;
+    case 2: rf = p; gf = v; bf = t; break;
+    case 3: rf = p; gf = q; bf = v; break;
+    case 4: rf = t; gf = p; bf = v; break;
+    default: rf = v; gf = p; bf = q; break;
+    }
+    uint32_t r = (uint32_t)(clamp_(rf, 0.0f, 1.0f) * 255.0f);
+    uint32_t g = (uint32_t)(clamp_(gf, 0.0f, 1.0f) * 255.0f);
+    uint32_t b = (uint32_t)(clamp_(bf, 0.0f, 1.0f) * 255.0f);
+    return (r << 16) | (g << 8) | b;
+}
 
 // ---------------------------------------------------------------- poses
 
@@ -327,7 +356,7 @@ enum { B_NONE, B_HEART, B_STAR, B_ZED, B_NOTE, B_TEAR, B_ASK, B_BANG };
 
 static struct {
     pose_t now, vel;
-    int expr, coat, costume;
+    int expr, coat, costume, costume_color;
     float t, since;             // seconds since the start and since the last change
     float blink, blink_in;      // blink progress and time to the next one
     float look_in, lookx, looky;
@@ -356,9 +385,11 @@ void face_init(uint32_t seed)
     rng = seed | 1;
     int coat = S.coat;
     int costume = S.costume;
+    int costume_color = S.costume_color;
     __builtin_memset(&S, 0, sizeof S);
     S.coat = coat;
     S.costume = costume;
+    S.costume_color = costume_color;
     S.now = pose_for(FACE_NEUTRAL);
     S.blink_in = 1.2f;
     S.look_in = 1.5f;
@@ -395,6 +426,21 @@ void face_costume(int costume)
     }
 }
 int face_get_costume(void) { return S.costume; }
+void face_costume_color(int color)
+{
+    const int clamped = (color >= 0 && color < FACE_COSTUME_COLORS) ? color : 0;
+    if (clamped == S.costume_color) return;
+    S.costume_color = clamped;
+    if (S.costume) {
+        S.vel.squash = -0.9f;
+        for (int i = 0; i < 4; i++) {
+            float a = (2.0f * PI * i) / 4.0f + 0.4f;
+            add_bit(B_STAR, 180.0f + cos_(a) * 108.0f, 168.0f + sin_(a) * 80.0f,
+                    cos_(a) * 34.0f, sin_(a) * 28.0f, 0.7f, 11.0f, (i & 1) ? 2.2f : -2.2f);
+        }
+    }
+}
+int face_get_costume_color(void) { return S.costume_color; }
 void face_talk(float level, float shape) { S.talk = clamp_(level, 0, 1); S.shape = clamp_(shape, 0, 1); }
 void face_hear(float level) { S.hear = clamp_(level, 0, 1); }
 void face_look(float x, float y, int on) { S.fx = clamp_(x, -1, 1); S.fy = clamp_(y, -1, 1); S.follow = on; }
@@ -775,8 +821,38 @@ static void hero_mask(void)
         { 0xE01E84, 0xFF6BB5, 0xF7D6FF, 0xFFE680, 0xFF9CE3, 2 },  // Blossom: Ribbon Spark
         { 0x168AAD, 0x48CAE4, 0xFFFFFF, 0xFF4D6D, 0xFFE66D, 0 },  // Snow: Turbo Frost
         { 0x0E9F6E, 0x34D399, 0xFDE047, 0xFFF9C4, 0x6EE7B7, 1 },  // Mint: Emerald Leap
+        { 0x9B5DE5, 0x00BBF9, 0xFEE440, 0xFFFFFF, 0xF15BB5, 0 },  // Rainbow: Prism Hero
     };
+    static const suit_t custom_suits[12] = {
+        { 0xD90429, 0xFF4D6D, 0xFFD166, 0xFFF3B0, 0xFF8FA3, 0 },  // 1: red
+        { 0xF4511E, 0xFF9E00, 0xFFF176, 0xFFFFFF, 0xFFCC80, 0 },  // 2: orange
+        { 0xEAB308, 0xFDE047, 0xFFFFFF, 0xFEF08A, 0xFACC15, 0 },  // 3: yellow
+        { 0x65A30D, 0xA3E635, 0xFEF9C3, 0xFFFFFF, 0xBEF264, 1 },  // 4: lime
+        { 0x0E9F6E, 0x34D399, 0xFDE047, 0xFFF9C4, 0x6EE7B7, 1 },  // 5: green
+        { 0x0F766E, 0x2DD4BF, 0xE0F2FE, 0xFFFFFF, 0x5EEAD4, 1 },  // 6: teal
+        { 0x0096C7, 0x48CAE4, 0xFFFFFF, 0xE0FBFC, 0x90E0EF, 1 },  // 7: cyan
+        { 0x1D4ED8, 0x3B82F6, 0xBFDBFE, 0xFFFFFF, 0x60A5FA, 0 },  // 8: blue
+        { 0x6D28D9, 0xA855F7, 0xF3E8FF, 0xFDE047, 0xC084FC, 2 },  // 9: purple
+        { 0xDB2777, 0xF472B6, 0xFCE7F3, 0xFFE680, 0xF9A8D4, 2 },  // 10: pink
+        { 0xCBD5E1, 0xFFFFFF, 0x38BDF8, 0x0EA5E9, 0xE2E8F0, 0 },  // 11: white
+        { 0x111827, 0x374151, 0xFBBF24, 0xFDE68A, 0x6B7280, 1 },  // 12: black
+    };
+    suit_t dyn;
     const suit_t *su = &hero_suits[S.coat];
+    if (S.costume_color >= 1 && S.costume_color <= 12) {
+        dyn = custom_suits[S.costume_color - 1];
+        dyn.emblem_kind = hero_suits[S.coat].emblem_kind;
+        su = &dyn;
+    } else if (S.costume_color == 13 || (S.costume_color == 0 && S.coat == 5)) {
+        float h = S.t * 0.22f;
+        dyn.mask0 = hsv_rgb(h, 0.90f, 0.95f);
+        dyn.mask1 = hsv_rgb(h + 0.35f, 0.90f, 0.98f);
+        dyn.trim = hsv_rgb(h + 0.16f, 0.65f, 1.0f);
+        dyn.emblem = 0xFFFFFF;
+        dyn.glow = hsv_rgb(h + 0.55f, 0.70f, 1.0f);
+        dyn.emblem_kind = hero_suits[S.coat].emblem_kind;
+        su = &dyn;
+    }
     mat_t keep = M;
 
     // Helper contour for a swept cat-wing domino mask leaving nose and mouth completely clear.
@@ -1599,7 +1675,17 @@ void face_prepare(void)
         for (int t = 0; t <= 256; t++) rad_curve[t] = (uint16_t)(t * (512 - t) >> 8);
         ready = 1;
     }
-    if (coat != S.coat) {
+    if (S.coat == 5) {
+        float phase = S.t * 0.14f;
+        for (int q = 0; q <= 256; q++) {
+            float u = (float)q * (1.0f / 256.0f);
+            float h = phase + u * 0.85f;
+            float sat = 0.28f + 0.56f * u;
+            float val = 1.00f - 0.08f * u;
+            fur[q] = roomy(hsv_rgb(h, sat, val));
+        }
+        coat = 5;
+    } else if (coat != S.coat) {
         const coat_t *c = &coats[S.coat];
         for (int q = 0; q <= 256; q++) fur[q] = roomy(between(c->mid, c->edge, q * q >> 8));
         coat = S.coat;

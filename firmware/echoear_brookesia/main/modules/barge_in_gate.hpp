@@ -39,9 +39,14 @@ public:
         // Consecutive speech frames (60 ms each) required to confirm barge-in during playback.
         int confirm_frames_vad = 2;     // 120 ms after AFE VAD
         int confirm_frames_no_vad = 4;  // 240 ms when local AFE VAD explicitly reports silence
+        // Optional dual-regime confirmation (0 disables to preserve legacy Config{} defaults).
+        int confirm_frames_loud = 0;       // require extra frames when speaker is loud (3 = 180 ms kills plosive bursts)
+        float loud_speaker_rms = 0.0F;     // peak speaker RMS separating loud active speech from pauses
+        float quiet_barge_in_rms = 0.0F;   // gentler floor used during pauses/quiet speaker intervals
+        float min_lf_energy_ratio = 0.0F;  // minimum core-voice (120 Hz-1.1 kHz) energy fraction of HPF output
         // Stage 2: sustained post-duck frames (60 ms each) required before firing response.cancel.
         int cancel_confirm_frames = 3;  // 180 ms default (live_v2 uses 2 = 120 ms)
-        float cancel_min_zcr = 0.030F;  // live_v2 lowers to 0.022F for warm/deep human voices
+        float cancel_min_zcr = 0.030F;  // live_v2 lowers to 0.020F for warm/deep human voices
         int post_duck_max_misses = 0;   // live_v2 uses 1-frame syllable dip grace
         uint64_t post_duck_settle_ms = 0;  // live_v2 waits for I2S DMA to drain pre-duck audio before Stage-2 check
         uint64_t post_unduck_hold_ms = 0;  // cooldown after a false-echo un-duck while speaker ramps back to unity
@@ -49,16 +54,22 @@ public:
 
         static Config live_v2() {
             Config c;
-            c.playback_start_hold_ms = 750;
-            c.hard_start_hold_ms = 450;
-            c.start_hold_mult = 1.85F;
-            c.min_barge_in_rms = 550.0F;
-            c.speaker_echo_ratio = 0.28F;
+            c.playback_tail_ms = 480;
+            c.playback_start_hold_ms = 900;
+            c.hard_start_hold_ms = 650;
+            c.start_hold_mult = 1.90F;
+            c.min_barge_in_rms = 600.0F;
+            c.quiet_barge_in_rms = 480.0F;
+            c.loud_speaker_rms = 1200.0F;
+            c.speaker_echo_ratio = 0.32F;
+            c.confirm_frames_vad = 2;
+            c.confirm_frames_loud = 3;
+            c.min_lf_energy_ratio = 0.20F;
             c.cancel_confirm_frames = 2;
-            c.cancel_min_zcr = 0.022F;
+            c.cancel_min_zcr = 0.020F;
             c.post_duck_max_misses = 1;
             c.post_duck_settle_ms = 260;
-            c.post_unduck_hold_ms = 500;
+            c.post_unduck_hold_ms = 550;
             c.hold_audio_until_cancel = true;
             c.max_pre_roll_frames = 12;
             return c;
@@ -90,6 +101,7 @@ public:
         float peak_speaker_rms = 0.0F;
         float zcr = 0.0F;
         float hpf_ratio = 1.0F;
+        float lf_ratio = 1.0F;
         int active_subframes = 0;
         int confirm_frames = 0;
         bool in_playback = false;
@@ -104,6 +116,7 @@ public:
     void reset() {
         hpf_prev_in_ = 0.0F;
         hpf_prev_out_ = 0.0F;
+        lpf_prev_out_ = 0.0F;
         was_speaking_ = false;
         last_speaking_ms_ = 0;
         playback_start_ms_ = 0;
@@ -159,12 +172,14 @@ public:
         cleaned_.resize(samples * 2);
         float raw_energy = 0.0F;
         float hpf_energy = 0.0F;
+        float lf_energy = 0.0F;
         float sub_energy[4] = {0.0F, 0.0F, 0.0F, 0.0F};
         size_t sub_count[4] = {0, 0, 0, 0};
         uint32_t crossings = 0;
         const float alpha = config_.hpf_alpha;
         float prev_in = hpf_prev_in_;
         float prev_out = hpf_prev_out_;
+        float lpf_prev = lpf_prev_out_;
         float prev_y = prev_out;
         uint8_t *dst = cleaned_.data();
 
@@ -189,6 +204,8 @@ public:
                 raw_energy += x * x;
                 const float y2 = clamped * clamped;
                 se += y2;
+                lpf_prev += 0.25F * (clamped - lpf_prev);
+                lf_energy += lpf_prev * lpf_prev;
 
                 if (i > 0 && ((prev_y >= 0.0F) != (clamped >= 0.0F))) {
                     crossings++;
@@ -201,13 +218,16 @@ public:
         }
         hpf_prev_in_ = prev_in;
         hpf_prev_out_ = prev_out;
+        lpf_prev_out_ = lpf_prev;
 
         const float rms = std::sqrt(hpf_energy / static_cast<float>(samples));
         const float zcr = samples > 1 ? static_cast<float>(crossings) / static_cast<float>(samples - 1) : 0.0F;
         const float hpf_ratio = raw_energy > 1.0F ? std::clamp(hpf_energy / raw_energy, 0.0F, 1.0F) : 1.0F;
+        const float lf_ratio = hpf_energy > 1.0F ? std::clamp(lf_energy / hpf_energy, 0.0F, 1.0F) : 1.0F;
         stats.rms = rms;
         stats.zcr = zcr;
         stats.hpf_ratio = hpf_ratio;
+        stats.lf_ratio = lf_ratio;
 
         // 2. Track playback state + acoustic tail + 360 ms delayed peak speaker envelope.
         speaker_hist_[speaker_hist_pos_] = is_speaking ? speaker_rms : 0.0F;
@@ -248,8 +268,12 @@ public:
         }
 
         // 4. Playback mode: compute dynamic threshold above residual echo & delayed peak speaker level.
+        const bool speaker_loud = (config_.loud_speaker_rms > 0.0F) && (peak_speaker_rms > config_.loud_speaker_rms);
+        const float base_rms_floor = (!speaker_loud && config_.quiet_barge_in_rms > 0.0F)
+            ? config_.quiet_barge_in_rms
+            : config_.min_barge_in_rms;
         float thresh = std::max({
-            config_.min_barge_in_rms,
+            base_rms_floor,
             echo_floor_ * config_.echo_floor_mult,
             peak_speaker_rms * config_.speaker_echo_ratio
         });
@@ -291,7 +315,8 @@ public:
                 }
                 const bool vad_ok = !afe_vad_known || afe_vad_speech;
                 if (rms >= post_duck_thresh && vad_ok && zcr >= config_.cancel_min_zcr &&
-                    active_subs >= config_.min_active_subframes && hpf_ratio >= config_.min_hpf_energy_ratio) {
+                    active_subs >= config_.min_active_subframes && hpf_ratio >= config_.min_hpf_energy_ratio &&
+                    lf_ratio >= config_.min_lf_energy_ratio) {
                     post_duck_misses_ = 0;
                     post_duck_frames_++;
                     last_barge_in_ms_ = now_ms;
@@ -329,7 +354,8 @@ public:
             if (!cancel_fired_ && now_ms >= barge_in_open_ms_ + config_.post_duck_settle_ms) {
                 const bool vad_ok = !afe_vad_known || afe_vad_speech;
                 if (rms >= post_duck_thresh && vad_ok && zcr >= config_.cancel_min_zcr &&
-                    active_subs >= config_.min_active_subframes && hpf_ratio >= config_.min_hpf_energy_ratio) {
+                    active_subs >= config_.min_active_subframes && hpf_ratio >= config_.min_hpf_energy_ratio &&
+                    lf_ratio >= config_.min_lf_energy_ratio) {
                     post_duck_misses_ = 0;
                     post_duck_frames_++;
                     if (post_duck_frames_ >= config_.cancel_confirm_frames) {
@@ -355,14 +381,18 @@ public:
 
         const bool vad_agrees = !afe_vad_known || afe_vad_speech;
         const float req_rms = vad_agrees ? thresh : (thresh * config_.no_vad_rms_mult);
-        const int need_frames = vad_agrees ? config_.confirm_frames_vad : config_.confirm_frames_no_vad;
+        const int vad_need = (speaker_loud && config_.confirm_frames_loud > 0)
+            ? config_.confirm_frames_loud
+            : config_.confirm_frames_vad;
+        const int need_frames = vad_agrees ? vad_need : config_.confirm_frames_no_vad;
 
         const bool is_candidate =
             (now_ms >= playback_start_ms_ + config_.hard_start_hold_ms) &&
             (rms >= req_rms) &&
             (active_subs >= config_.min_active_subframes) &&
             (zcr >= config_.min_zcr && zcr <= config_.max_zcr) &&
-            (hpf_ratio >= config_.min_hpf_energy_ratio);
+            (hpf_ratio >= config_.min_hpf_energy_ratio) &&
+            (lf_ratio >= config_.min_lf_energy_ratio);
 
         if (is_candidate) {
             confirm_frames_++;
@@ -568,6 +598,7 @@ private:
     Config config_{};
     float hpf_prev_in_ = 0.0F;
     float hpf_prev_out_ = 0.0F;
+    float lpf_prev_out_ = 0.0F;
     bool was_speaking_ = false;
     uint64_t last_speaking_ms_ = 0;
     uint64_t playback_start_ms_ = 0;

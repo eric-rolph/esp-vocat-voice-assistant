@@ -14,7 +14,8 @@ extern "C" {
 #endif
 #define FACE_W (360 * FACE_SCALE)
 #define FACE_H (360 * FACE_SCALE)
-#define FACE_COATS 5
+#define FACE_COATS 6
+#define FACE_COSTUME_COLORS 14  // 0=auto, 1..12=spectrum colors, 13=rainbow
 #define FACE_THREADS 2  // how many threads may draw at the same time
 #ifndef FACE_SWAP_BYTES
 #define FACE_SWAP_BYTES 0  // 1 for screens that want the high byte first
@@ -40,6 +41,8 @@ int face_current(void);
 void face_coat(int coat);
 void face_costume(int costume);  // 0: casual, 1: hero suit matching the active coat
 int face_get_costume(void);
+void face_costume_color(int color);  // 0=auto, 1..12=spectrum, 13=rainbow
+int face_get_costume_color(void);
 void face_talk(float level, float shape);  // 0 to 1: loudness of its voice, and round (0) to wide (1)
 void face_hear(float level);               // 0 to 1: loudness of the person talking
 void face_look(float x, float y, int on);  // -1 to 1: something to follow with its eyes
