@@ -272,6 +272,13 @@ void FacePlayer::touch_move(int x, int y)
     pet_ += std::hypot(static_cast<float>(x - touch_x_), static_cast<float>(y - touch_y_)) / 260.0F;
     touch_x_ = x;
     touch_y_ = y;
+    if (!simon_active_.load()) {
+        laser_dirty_ = true;
+        laser_on_ = true;
+        laser_auto_ = false;
+        laser_x_ = static_cast<float>(x);
+        laser_y_ = static_cast<float>(y);
+    }
     mind_.touch(now_ms());
 }
 
@@ -279,10 +286,77 @@ void FacePlayer::touch_up(bool is_tap)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
     is_touched_ = false;
+    if (laser_on_ && !laser_auto_) {
+        laser_dirty_ = true;
+        laser_on_ = false;
+    }
     if (is_tap) {
         poked_ = true;
         mind_.poke(now_ms());
     }
+}
+
+void FacePlayer::boop()
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    boop_dirty_ = true;
+    mind_.touch(now_ms());
+}
+
+void FacePlayer::set_laser(int x, int y, bool active)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    laser_dirty_ = true;
+    laser_auto_ = false;
+    laser_on_ = active;
+    laser_x_ = static_cast<float>(x);
+    laser_y_ = static_cast<float>(y);
+}
+
+void FacePlayer::trigger_laser_auto(float duration_sec)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    laser_dirty_ = true;
+    laser_auto_ = true;
+    laser_on_ = true;
+    laser_dur_ = std::max(duration_sec, 1.5F);
+    mind_.touch(now_ms());
+}
+
+void FacePlayer::toss_treat(int kind)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    treat_dirty_ = true;
+    treat_kind_ = std::clamp(kind, 0, 2);
+    mind_.touch(now_ms());
+}
+
+bool FacePlayer::set_accessory(int mode)
+{
+    if (mode < 0 || mode > 3) return false;
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        accessory_ = mode;
+        accessory_dirty_ = true;
+        mind_.touch(now_ms());
+    }
+    accessory_value_.store(mode);
+    return true;
+}
+
+void FacePlayer::trigger_weather_fx(int kind, float duration_sec)
+{
+    const std::lock_guard<std::mutex> lock(mutex_);
+    fx_dirty_ = true;
+    fx_kind_ = std::clamp(kind, 0, 4);
+    fx_dur_ = std::max(duration_sec, 0.5F);
+}
+
+void FacePlayer::set_simon(bool active, int lit_quad, int flash_mode)
+{
+    simon_active_.store(active);
+    simon_lit_.store(lit_quad);
+    simon_flash_.store(flash_mode);
 }
 
 void FacePlayer::set_timer(float progress, bool urgent)
@@ -488,6 +562,15 @@ void FacePlayer::draw_task(void *arg)
         float peek_dur = 6.0F;
         bool dice_to_apply = false;
         PendingDice dice_req{};
+        bool boop_to_apply = false;
+        bool laser_to_apply = false, laser_on = false, laser_auto = false;
+        float laser_x = 180.0F, laser_y = 160.0F, laser_dur = 5.5F;
+        bool treat_to_apply = false;
+        int treat_kind = 0;
+        int acc_to_apply = -1;
+        bool fx_to_apply = false;
+        int fx_kind = 0;
+        float fx_dur = 6.5F;
         {
             const std::lock_guard<std::mutex> lock(self->mutex_);
             look = self->mind_.look(now);
@@ -534,6 +617,34 @@ void FacePlayer::draw_task(void *arg)
                 dice_req = self->pending_dice_;
                 self->dice_dirty_ = false;
             }
+            if (self->boop_dirty_) {
+                boop_to_apply = true;
+                self->boop_dirty_ = false;
+            }
+            if (self->laser_dirty_) {
+                laser_to_apply = true;
+                laser_on = self->laser_on_;
+                laser_auto = self->laser_auto_;
+                laser_x = self->laser_x_;
+                laser_y = self->laser_y_;
+                laser_dur = self->laser_dur_;
+                self->laser_dirty_ = false;
+            }
+            if (self->treat_dirty_) {
+                treat_to_apply = true;
+                treat_kind = self->treat_kind_;
+                self->treat_dirty_ = false;
+            }
+            if (self->accessory_dirty_) {
+                acc_to_apply = self->accessory_;
+                self->accessory_dirty_ = false;
+            }
+            if (self->fx_dirty_) {
+                fx_to_apply = true;
+                fx_kind = self->fx_kind_;
+                fx_dur = self->fx_dur_;
+                self->fx_dirty_ = false;
+            }
             if (self->is_touched_ || std::fabs(self->lean_) < 0.15F) {
                 face_look(self->touch_x_ / 180.0F - 1.0F, self->touch_y_ / 180.0F - 1.0F, self->is_touched_);
             } else {
@@ -573,6 +684,23 @@ void FacePlayer::draw_task(void *arg)
             turbo_bands_sum = 0;
             turbo_start_us = start_us;
         }
+        if (boop_to_apply) {
+            face_boop();
+        }
+        if (laser_to_apply) {
+            if (laser_auto && laser_on) face_laser_auto(laser_dur);
+            else face_laser(laser_x, laser_y, laser_on ? 1 : 0);
+        }
+        if (treat_to_apply) {
+            face_treat(treat_kind);
+        }
+        if (acc_to_apply >= 0) {
+            face_accessory(acc_to_apply);
+        }
+        if (fx_to_apply) {
+            face_weather_fx(fx_kind, fx_dur);
+        }
+        face_simon(self->simon_active_.load() ? 1 : 0, self->simon_lit_.load(), self->simon_flash_.load());
         face_ambient(self->ambient_mode_.load());
         face_clock_mode(self->clock_mode_.load());
         if (self->clock_hour_.load() >= 0) {

@@ -927,6 +927,184 @@ void test_dnd_dice_and_artistic_timepiece()
     }
 }
 
+void test_fun_buddy_and_utility_pack()
+{
+    // 1. Accessory, treat, weather FX, forecast badge & Simon quadrant helpers.
+    assert(parse_accessory("none") == 0 && std::string(accessory_name(0)) == "none");
+    assert(parse_accessory("off") == 0 && parse_accessory("remove") == 0);
+    assert(parse_accessory("sunglasses") == 1 && parse_accessory("shades") == 1 && std::string(accessory_name(1)) == "sunglasses");
+    assert(parse_accessory("glasses") == 2 && parse_accessory("focus") == 2 && parse_accessory("reading") == 2 && std::string(accessory_name(2)) == "glasses");
+    assert(parse_accessory("party") == 3 && parse_accessory("party_hat") == 3 && parse_accessory("birthday") == 3 && std::string(accessory_name(3)) == "party");
+    assert(parse_accessory("wizard") == -1);
+
+    assert(parse_treat_kind("") == 0 && parse_treat_kind("fish") == 0 && parse_treat_kind("salmon") == 0 && std::string(treat_kind_name(0)) == "fish");
+    assert(parse_treat_kind("cookie") == 1 && parse_treat_kind("biscuit") == 1 && std::string(treat_kind_name(1)) == "cookie");
+    assert(parse_treat_kind("berry") == 2 && parse_treat_kind("strawberry") == 2 && std::string(treat_kind_name(2)) == "berry");
+
+    assert(parse_weather_fx("sunny") == 1 && parse_weather_fx("clear") == 1);
+    assert(parse_weather_fx("rain") == 2 && parse_weather_fx("storm") == 2);
+    assert(parse_weather_fx("snow") == 3 && parse_weather_fx("flurries") == 3);
+    assert(parse_weather_fx("disco") == 4 && parse_weather_fx("party") == 4);
+    assert(parse_weather_fx("foggy") == 0);
+
+    assert(format_forecast_badge(72, 51) == "72/51\xC2\xB0" "F");
+    assert(format_forecast_badge(102, 85) == "102/85\xC2\xB0" "F");
+    assert(format_forecast_badge(102, -10) == "102/-10F");
+
+    assert(simon_quadrant_from_xy(180, 180) == -1);
+    assert(simon_quadrant_from_xy(260, 100) == 0);
+    assert(simon_quadrant_from_xy(260, 260) == 1);
+    assert(simon_quadrant_from_xy(100, 260) == 2);
+    assert(simon_quadrant_from_xy(100, 100) == 3);
+
+    // 2. SimonGame full lifecycle: start -> show -> input -> win & new high score -> wrong tap GameOver -> stop.
+    SimonGame sg;
+    sg.set_high_score(0);
+    assert(!sg.is_active());
+    sg.start(0x12345678u, 1000ULL);
+    assert(sg.is_active());
+    int tone = -1;
+    bool won = false, fin = false, over = false, best = false;
+    // Wait for first cue to light up.
+    sg.tick(1350ULL, tone, won, fin);
+    assert(tone >= 0 && tone <= 3 && sg.lit_quad() == tone);
+    const int first_quad = tone;
+    // Advance past lit duration and into WaitingInput.
+    sg.tick(1800ULL, tone, won, fin);
+    assert(sg.lit_quad() == -1);
+    sg.tick(2000ULL, tone, won, fin);
+    assert(sg.lit_quad() == -1);
+    // Tap correct quadrant -> round win + new high score!
+    assert(sg.tap(first_quad, 2100ULL, tone, won, over, best));
+    assert(tone == first_quad && won && !over && best && sg.score() == 1 && sg.high_score() == 1);
+    assert(sg.flash_mode() == 1);
+    // Advance into round 2 showing.
+    sg.tick(2800ULL, tone, won, fin);
+    assert(sg.flash_mode() == 0);
+    sg.tick(3150ULL, tone, won, fin);
+    assert(tone == first_quad);
+    sg.tick(3600ULL, tone, won, fin);
+    sg.tick(3800ULL, tone, won, fin);
+    assert(tone >= 0 && tone <= 3);
+    const int second_quad = tone;
+    sg.tick(4250ULL, tone, won, fin);
+    sg.tick(4450ULL, tone, won, fin);
+    // Wrong tap triggers GameOver!
+    const int wrong_quad = (first_quad + 1) & 3;
+    assert(sg.tap(wrong_quad, 4500ULL, tone, won, over, best));
+    assert(over && !won && sg.flash_mode() == 2 && !sg.is_active());
+    sg.tick(5700ULL, tone, won, fin);
+    assert(fin && sg.flash_mode() == 0);
+    // Restart & stop explicitly.
+    sg.start(99u, 6000ULL);
+    assert(sg.is_active());
+    (void)second_quad;
+    sg.stop();
+    assert(!sg.is_active() && sg.lit_quad() == -1);
+
+    // 3. All 7 new procedural chimes: non-empty, even byte count, click-free fade-in/out.
+    const std::vector<uint8_t> chimes[] = {
+        esp_brookesia::agent::sound_chime::purr_chime(680, 120),
+        esp_brookesia::agent::sound_chime::sneeze_chime(120),
+        esp_brookesia::agent::sound_chime::chomp_chime(120),
+        esp_brookesia::agent::sound_chime::simon_tone_chime(0, 120),
+        esp_brookesia::agent::sound_chime::simon_tone_chime(1, 120),
+        esp_brookesia::agent::sound_chime::simon_tone_chime(2, 120),
+        esp_brookesia::agent::sound_chime::simon_tone_chime(3, 120),
+        esp_brookesia::agent::sound_chime::simon_win_chime(120),
+        esp_brookesia::agent::sound_chime::simon_fail_chime(120),
+        esp_brookesia::agent::sound_chime::party_chime(120),
+    };
+    for (const auto &pcm : chimes) {
+        assert(!pcm.empty() && pcm.size() % 2 == 0);
+        assert(std::abs(get_s16(pcm, 0)) < 50);
+        assert(std::abs(get_s16(pcm, pcm.size() / 2 - 1)) < 50);
+    }
+
+    // 4. ASan/UBSan sweeps of all new face_* Fun Buddy overlays (0 extra polygon shapes/points).
+    static uint16_t sweep[FACE_W * 20];
+    static uint16_t base_fb[FACE_W * FACE_H];
+    static uint16_t fx_fb[FACE_W * FACE_H];
+
+    face_init(901);
+    face_coat(0);
+    face_expression(FACE_NEUTRAL);
+    face_step(1.0F / 30.0F);
+    face_prepare();
+    face_rows(0, FACE_H, base_fb);
+
+    // Accessories (0..3)
+    for (int acc = 1; acc <= 3; ++acc) {
+        face_accessory(acc);
+        assert(face_get_accessory() == acc);
+        face_step(1.0F / 30.0F);
+        face_prepare();
+        assert(face_shapes() <= 80 && face_points() < 450);
+        face_rows(0, FACE_H, fx_fb);
+        int diff = 0;
+        for (size_t i = 0; i < static_cast<size_t>(FACE_W * FACE_H); ++i) {
+            if (fx_fb[i] != base_fb[i]) diff++;
+        }
+        assert(diff > 100);
+    }
+    face_accessory(0);
+    assert(face_get_accessory() == 0);
+
+    // Nose boop
+    face_boop();
+    for (int k = 0; k < 20; ++k) {
+        face_step(0.05F);
+        face_prepare();
+        for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+    }
+
+    // Manual laser & autonomous laser chase
+    face_laser(260.0F, 210.0F, 1);
+    face_step(0.1F);
+    face_prepare();
+    for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+    face_laser(0.0F, 0.0F, 0);
+
+    face_laser_auto(3.0F);
+    for (int k = 0; k < 15; ++k) {
+        face_step(0.22F);
+        face_prepare();
+        for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+    }
+
+    // Treats (fish, cookie, berry)
+    for (int kind = 0; kind <= 2; ++kind) {
+        face_treat(kind);
+        for (int k = 0; k < 10; ++k) {
+            face_step(0.12F);
+            face_prepare();
+            for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+        }
+    }
+
+    // Weather & disco particles (1..4)
+    for (int fx = 1; fx <= 4; ++fx) {
+        face_weather_fx(fx, 4.0F);
+        for (int k = 0; k < 6; ++k) {
+            face_step(0.1F);
+            face_prepare();
+            for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+        }
+    }
+    face_weather_fx(0, 0.0F);
+
+    // Simon Says bezel quadrants + win/fail flash modes
+    for (int flash = 0; flash <= 2; ++flash) {
+        for (int q = -1; q <= 3; ++q) {
+            face_simon(1, q, flash);
+            face_step(0.05F);
+            face_prepare();
+            for (int y = 0; y < FACE_H; y += 20) face_rows(y, y + 20, sweep);
+        }
+    }
+    face_simon(0, -1, 0);
+}
+
 } // namespace
 
 int main()
@@ -938,6 +1116,7 @@ int main()
     test_v4_helpers_modes_chimes_and_visuals();
     test_aaa_studio_visuals_and_helpers();
     test_dnd_dice_and_artistic_timepiece();
+    test_fun_buddy_and_utility_pack();
     std::puts("All EchoEar v2 tests passed");
     return 0;
 }

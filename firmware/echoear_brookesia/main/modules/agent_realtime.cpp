@@ -177,7 +177,9 @@ constexpr const char *FACE_INSTRUCTIONS =
     "studio/demo mode, status, time, or sleep, you MUST call that action tool FIRST before speaking—never say 'let me do that' or claim you did it without invoking the tool. "
     "For normal replies (and after tool results), call show_feeling once with the matching feeling and speak in the same response; never mention function names. "
     "Available capabilities: volume, brightness, fur (apricot/midnight/blossom/snow/mint/rainbow), hero costume (on/off/toggle/next + 14 spectrum colors), "
-    "pitch (100-140%), timers, stopwatch, sleep, sleep timeout, time/date/timezone, live weather/temp/AQI/humidity (get_weather), "
+    "accessories (set_accessory: none/sunglasses/glasses/party), treats (give_treat: fish/cookie/berry), fun buddy stunts (fun_buddy: purr/laser/disco/focus/snow/rain/sunbeams/sneeze/trick), "
+    "Bezel Simon Says memory game (simon_game: start/stop/status), pitch (100-140%), timers, stopwatch, sleep, sleep timeout, time/date/timezone, "
+    "saved home city (set_location), live weather/temp/AQI/humidity/forecast (get_weather with matching face particles), "
     "on-demand collar locket charm (hidden by default even asleep; show_locket flashes any short info like time/date/temp/AQI/battery up to 8 chars, ° OK), "
     "status, interruption mode (normal/sensitive/strict/off), ambient glow (normal/breathing/nightlight), studio/demo mode, "
     "dice/coin rolls, 64 searchable memories, and 12 custom tools (custom_tool). "
@@ -311,14 +313,74 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   },
   {
     "type": "function",
-    "name": "get_weather",
-    "description": "Fetch live temp, humidity, weather, or US AQI (Open-Meteo, no key) and show it on the collar locket.",
+    "name": "set_location",
+    "description": "Geocode and save home city in NVS for weather, forecast, and AQI.",
     "parameters": {
       "type": "object",
       "properties": {
-        "kind": { "type": "string", "enum": ["temp", "aqi", "humidity", "both"] },
+        "city": { "type": "string" }
+      },
+      "required": ["city"]
+    }
+  },
+  {
+    "type": "function",
+    "name": "get_weather",
+    "description": "Fetch live temp, humidity, weather, forecast (hi/lo), or US AQI (Open-Meteo, no key) with locket + matching face particles.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["temp", "aqi", "humidity", "forecast", "both"] },
         "city": { "type": "string" }
       }
+    }
+  },
+  {
+    "type": "function",
+    "name": "set_accessory",
+    "description": "Wear/remove face prop accessory (sunglasses/shades, reading glasses/focus, party hat, or none).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["none", "sunglasses", "glasses", "party"] }
+      },
+      "required": ["mode"]
+    }
+  },
+  {
+    "type": "function",
+    "name": "give_treat",
+    "description": "Toss a treat onto Mango's screen to catch, chomp, and purr!",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "enum": ["fish", "cookie", "berry"] }
+      }
+    }
+  },
+  {
+    "type": "function",
+    "name": "fun_buddy",
+    "description": "Trigger playful cat buddy actions: purr, laser chase, disco, focus (glasses+timer), snow, rain, sunbeams, sneeze, or trick.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["purr", "laser", "disco", "focus", "snow", "rain", "sunbeams", "sneeze", "trick"] },
+        "minutes": { "type": "number" }
+      },
+      "required": ["action"]
+    }
+  },
+  {
+    "type": "function",
+    "name": "simon_game",
+    "description": "Play or check Bezel Simon Says color-memory touch game (saves high score).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": { "type": "string", "enum": ["start", "stop", "status"] }
+      },
+      "required": ["action"]
     }
   },
   {
@@ -480,7 +542,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "custom_tool",
-    "description": "Saved macros (k=v; volume/brightness/coat/costume/color/pitch/timer=sec[:lbl]/stopwatch/sleep/counter/feeling/remember/chime/ambient/clock/locket=txt[:icon[:col[:sec]]]/weather/barge_in/studio/roll/say).",
+    "description": "Saved macros (k=v; volume/brightness/coat/costume/color/accessory/treat/buddy/pitch/timer=sec[:lbl]/stopwatch/sleep/counter/feeling/remember/chime/ambient/clock/locket=txt[:icon[:col[:sec]]]/barge_in/studio/roll/say).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -748,6 +810,10 @@ void RealTimeAgent::on_playback_timer()
             ESP_LOGI(TAG, "Playback timeout, resetting speaking state");
         }
         reset_speaking_state();
+        // Clear residual tail hold immediately on clean turn end for snappy back-to-back commands.
+        barge_in_gate_.on_playback_stopped();
+        barge_in_duck_.store(false);
+        FacePlayer::get_instance().clear_barge_in_listening();
         if (sleep_after_reply_.exchange(false)) {
             request_idle_sleep();
         } else {
@@ -1181,6 +1247,12 @@ void RealTimeAgent::on_shutdown()
     if (countdown_timer_) {
         esp_timer_stop(countdown_timer_);
     }
+    stop_simon_game();
+    if (simon_timer_) {
+        esp_timer_stop(simon_timer_);
+        esp_timer_delete(simon_timer_);
+        simon_timer_ = nullptr;
+    }
     {
         const std::lock_guard<std::mutex> lock(timers_mutex_);
         timers_.cancel("");
@@ -1350,7 +1422,7 @@ void RealTimeAgent::on_screen_touch()
     }
 }
 
-void RealTimeAgent::notice_touch(bool is_poke, bool is_long_press)
+void RealTimeAgent::notice_touch(bool is_poke, bool is_long_press, bool is_nose_boop)
 {
     if (woke_by_touch_.exchange(false)) {
         return;
@@ -1380,20 +1452,132 @@ void RealTimeAgent::notice_touch(bool is_poke, bool is_long_press)
     }
     last_talk_tap_ms_ = 0;
     const uint64_t min_gap = (last_touch_was_poke_ == is_poke) ? 20000ULL : 8000ULL;
-    if (last_touch_notice_ms_ != 0 && now_ms < last_touch_notice_ms_ + min_gap) {
+    if (!is_nose_boop && last_touch_notice_ms_ != 0 && now_ms < last_touch_notice_ms_ + min_gap) {
+        return;
+    }
+    if (is_nose_boop && last_touch_notice_ms_ != 0 && now_ms < last_touch_notice_ms_ + 4000ULL) {
+        play_chime(sound_chime::sneeze_chime(voice_pitch_percent_.load()));
         return;
     }
     last_touch_notice_ms_ = now_ms;
     last_touch_was_poke_ = is_poke;
-    if (!is_poke) {
-        play_chime(sound_chime::pet_chime(voice_pitch_percent_.load()));
+    if (is_nose_boop) {
+        play_chime(sound_chime::sneeze_chime(voice_pitch_percent_.load()));
+    } else if (!is_poke) {
+        play_chime(sound_chime::purr_chime(680, voice_pitch_percent_.load()));
     }
-    const char *text = is_poke ? "[The person poked your face!]" : "[The person gently petted your head.]";
-    char json[256];
+    const char *text = is_nose_boop
+        ? "[The person playfully booped your tiny pink nose and made you do a cute sneeze!]"
+        : (is_poke ? "[The person poked your face!]" : "[The person gently petted your cheeks and you purred!]");
+    char json[288];
     snprintf(json, sizeof(json),
              "{\"type\":\"conversation.item.create\",\"item\":{\"type\":\"message\",\"role\":\"system\","
              "\"content\":[{\"type\":\"input_text\",\"text\":\"%s\"}]}}", text);
     send_control(json);
+}
+
+bool RealTimeAgent::handle_simon_tap(int x, int y)
+{
+    bool active = false;
+    {
+        const std::lock_guard<std::mutex> lock(simon_mutex_);
+        active = simon_.is_active();
+    }
+    if (!active) return false;
+    const int quad = device_tools::simon_quadrant_from_xy(x, y);
+    if (quad < 0) return true;  // swallow center tap while playing
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    int tone = -1;
+    bool round_won = false, game_over = false, new_best = false;
+    int score = 0, best = 0, lit = -1, flash = 0;
+    {
+        const std::lock_guard<std::mutex> lock(simon_mutex_);
+        simon_.tap(quad, now_ms, tone, round_won, game_over, new_best);
+        score = simon_.score();
+        best = simon_.high_score();
+        lit = simon_.lit_quad();
+        flash = simon_.flash_mode();
+    }
+    FacePlayer::get_instance().set_simon(true, lit, flash);
+    const int p = voice_pitch_percent_.load();
+    if (game_over) {
+        play_chime(sound_chime::simon_fail_chime(p));
+        FacePlayer::get_instance().show_locket("SCORE " + std::to_string(score), 9, 0xFF5A5Fu, 4.0F);
+        FacePlayer::get_instance().feel("surprised");
+        ESP_LOGI(TAG, "Simon Says game over: score=%d best=%d", score, best);
+    } else if (round_won) {
+        play_chime(sound_chime::simon_win_chime(p));
+        FacePlayer::get_instance().show_locket(
+            (new_best ? "BEST " : "LVL ") + std::to_string(score), 1, new_best ? 0xFFE066u : 0x34D399u, 2.5F);
+        if (new_best) save_simon_high_nvs(best);
+    } else if (tone >= 0) {
+        play_chime(sound_chime::simon_tone_chime(tone, p));
+    }
+    note_activity();
+    return true;
+}
+
+void RealTimeAgent::on_simon_timer()
+{
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    int tone = -1;
+    bool round_won = false, finished = false, active = false;
+    int lit = -1, flash = 0;
+    {
+        const std::lock_guard<std::mutex> lock(simon_mutex_);
+        simon_.tick(now_ms, tone, round_won, finished);
+        active = simon_.is_active() || simon_.flash_mode() == 2;
+        lit = simon_.lit_quad();
+        flash = simon_.flash_mode();
+    }
+    if (finished || !active) {
+        FacePlayer::get_instance().set_simon(false, -1, 0);
+        if (simon_timer_) esp_timer_stop(simon_timer_);
+        return;
+    }
+    FacePlayer::get_instance().set_simon(true, lit, flash);
+    if (tone >= 0) {
+        play_chime(sound_chime::simon_tone_chime(tone, voice_pitch_percent_.load()));
+    }
+}
+
+void RealTimeAgent::start_simon_game()
+{
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    int best = 0;
+    {
+        const std::lock_guard<std::mutex> lock(simon_mutex_);
+        simon_.start(esp_random(), now_ms);
+        best = simon_.high_score();
+    }
+    FacePlayer::get_instance().set_simon(true, -1, 0);
+    FacePlayer::get_instance().show_locket("BEST " + std::to_string(best), 1, 0xFFD166u, 3.0F);
+    if (!simon_timer_) {
+        esp_timer_create_args_t args{};
+        args.callback = [](void *arg) { static_cast<RealTimeAgent *>(arg)->on_simon_timer(); };
+        args.arg = this;
+        args.name = "simon_tick";
+        if (esp_timer_create(&args, &simon_timer_) != ESP_OK) {
+            simon_timer_ = nullptr;
+        }
+    }
+    if (simon_timer_) {
+        esp_timer_stop(simon_timer_);
+        esp_timer_start_periodic(simon_timer_, 60 * 1000);
+    }
+    note_activity();
+}
+
+void RealTimeAgent::stop_simon_game()
+{
+    {
+        const std::lock_guard<std::mutex> lock(simon_mutex_);
+        simon_.stop();
+    }
+    FacePlayer::get_instance().set_simon(false, -1, 0);
+    if (simon_timer_) {
+        esp_timer_stop(simon_timer_);
+    }
 }
 
 void RealTimeAgent::request_idle_sleep()
@@ -1562,6 +1746,32 @@ void RealTimeAgent::load_preferences()
             FacePlayer::get_instance().set_clock_mode(static_cast<int>(clk_mode));
             ESP_LOGI(TAG, "Loaded saved clock mode from NVS: %s (%ld)",
                      device_tools::clock_mode_name(static_cast<int>(clk_mode)), static_cast<long>(clk_mode));
+        }
+        int32_t acc_mode = 0;
+        if (nvs_get_i32(handle, "acc_mode", &acc_mode) == ESP_OK && acc_mode >= 0 && acc_mode <= 3) {
+            FacePlayer::get_instance().set_accessory(static_cast<int>(acc_mode));
+            ESP_LOGI(TAG, "Loaded saved accessory from NVS: %s (%ld)",
+                     device_tools::accessory_name(static_cast<int>(acc_mode)), static_cast<long>(acc_mode));
+        }
+        int32_t simon_hi = 0;
+        if (nvs_get_i32(handle, "simon_hi", &simon_hi) == ESP_OK && simon_hi > 0) {
+            const std::lock_guard<std::mutex> lock(simon_mutex_);
+            simon_.set_high_score(static_cast<int>(simon_hi));
+            ESP_LOGI(TAG, "Loaded Simon Says high score from NVS: %ld", static_cast<long>(simon_hi));
+        }
+        char loc_buf[48]{};
+        size_t loc_len = sizeof(loc_buf);
+        int32_t lat_i = 0, lon_i = 0;
+        if (nvs_get_str(handle, "loc_name", loc_buf, &loc_len) == ESP_OK &&
+            nvs_get_i32(handle, "loc_lat", &lat_i) == ESP_OK &&
+            nvs_get_i32(handle, "loc_lon", &lon_i) == ESP_OK && loc_buf[0] != '\0') {
+            const std::lock_guard<std::mutex> lock(loc_mutex_);
+            home_city_ = loc_buf;
+            home_lat_ = static_cast<double>(lat_i) / 10000.0;
+            home_lon_ = static_cast<double>(lon_i) / 10000.0;
+            has_home_loc_ = true;
+            ESP_LOGI(TAG, "Loaded saved home location: %s (%.4f, %.4f)",
+                     home_city_.c_str(), home_lat_, home_lon_);
         }
         {
             const std::lock_guard<std::mutex> io_lock(storage_io_mutex_);
@@ -1823,6 +2033,44 @@ void RealTimeAgent::save_clock_mode_nvs(int mode)
         nvs_handle_t handle = 0;
         if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
             nvs_set_i32(handle, "clk_mode", static_cast<int32_t>(std::clamp(mode, 0, 2)));
+            nvs_commit(handle);
+            nvs_close(handle);
+        }
+    });
+}
+
+void RealTimeAgent::save_location_nvs(const std::string &city, double lat, double lon)
+{
+    run_on_internal_stack("NvsIO", 4096, [city, lat, lon]() {
+        nvs_handle_t handle = 0;
+        if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+            nvs_set_str(handle, "loc_name", city.c_str());
+            nvs_set_i32(handle, "loc_lat", static_cast<int32_t>(std::lround(lat * 10000.0)));
+            nvs_set_i32(handle, "loc_lon", static_cast<int32_t>(std::lround(lon * 10000.0)));
+            nvs_commit(handle);
+            nvs_close(handle);
+        }
+    });
+}
+
+void RealTimeAgent::save_accessory_nvs(int mode)
+{
+    run_on_internal_stack("NvsIO", 4096, [mode]() {
+        nvs_handle_t handle = 0;
+        if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+            nvs_set_i32(handle, "acc_mode", static_cast<int32_t>(std::clamp(mode, 0, 3)));
+            nvs_commit(handle);
+            nvs_close(handle);
+        }
+    });
+}
+
+void RealTimeAgent::save_simon_high_nvs(int best)
+{
+    run_on_internal_stack("NvsIO", 4096, [best]() {
+        nvs_handle_t handle = 0;
+        if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+            nvs_set_i32(handle, "simon_hi", static_cast<int32_t>(std::max(0, best)));
             nvs_commit(handle);
             nvs_close(handle);
         }
@@ -2451,6 +2699,173 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
             ESP_LOGI(TAG, "Tool show_locket: '%s' icon=%d col=0x%06lx dur=%.1f",
                      txt, icon, static_cast<unsigned long>(col), dur);
         }
+    } else if (strcmp(name, "set_location") == 0) {
+        const char *city_in = cjson_str_or_empty(args, "city");
+        if (!city_in || city_in[0] == '\0') {
+            out = "Please provide a city name.";
+        } else {
+            std::string geo_body;
+            const std::string geo_url =
+                "http://geocoding-api.open-meteo.com/v1/search?name=" +
+                device_tools::url_encode_simple(city_in) + "&count=1";
+            bool ok = false;
+            std::string resolved;
+            double lat = 0.0, lon = 0.0;
+            if (http_get_json_psram(geo_url, geo_body)) {
+                cJSON *gj = cJSON_Parse(geo_body.c_str());
+                const cJSON *res = gj ? cJSON_GetObjectItemCaseSensitive(gj, "results") : nullptr;
+                const cJSON *first = (res && cJSON_IsArray(res) && cJSON_GetArraySize(res) > 0)
+                    ? cJSON_GetArrayItem(res, 0) : nullptr;
+                const cJSON *jlat = first ? cJSON_GetObjectItemCaseSensitive(first, "latitude") : nullptr;
+                const cJSON *jlon = first ? cJSON_GetObjectItemCaseSensitive(first, "longitude") : nullptr;
+                const cJSON *jname = first ? cJSON_GetObjectItemCaseSensitive(first, "name") : nullptr;
+                if (cJSON_IsNumber(jlat) && cJSON_IsNumber(jlon)) {
+                    lat = jlat->valuedouble;
+                    lon = jlon->valuedouble;
+                    resolved = (jname && cJSON_IsString(jname) && jname->valuestring)
+                        ? jname->valuestring : city_in;
+                    ok = true;
+                }
+                if (gj) cJSON_Delete(gj);
+            }
+            if (ok) {
+                {
+                    const std::lock_guard<std::mutex> lock(loc_mutex_);
+                    home_city_ = resolved;
+                    home_lat_ = lat;
+                    home_lon_ = lon;
+                    has_home_loc_ = true;
+                }
+                save_location_nvs(resolved, lat, lon);
+                std::string short_city = resolved.substr(0, 8);
+                FacePlayer::get_instance().show_locket(short_city, 1, 0x34D399u, 5.0F);
+                out = "Home location saved as " + resolved + ".";
+                if (!is_speaking_.load()) {
+                    play_chime(sound_chime::confirm_chime(voice_pitch_percent_.load()));
+                }
+            } else {
+                out = std::string("Could not find location \"") + city_in + "\".";
+            }
+            ESP_LOGI(TAG, "Tool set_location: %s", out.c_str());
+        }
+    } else if (strcmp(name, "set_accessory") == 0) {
+        const char *mode_str = cjson_str_or_empty(args, "mode");
+        const int mode = device_tools::parse_accessory(mode_str ? mode_str : "");
+        if (mode < 0) {
+            out = "Unknown accessory. Try none, sunglasses, glasses, or party.";
+        } else {
+            FacePlayer::get_instance().set_accessory(mode);
+            save_accessory_nvs(mode);
+            if (!is_speaking_.load()) {
+                play_chime(mode == 3 ? sound_chime::party_chime(voice_pitch_percent_.load())
+                                     : sound_chime::confirm_chime(voice_pitch_percent_.load()));
+            }
+            out = std::string("Accessory set to ") + device_tools::accessory_name(mode) + " and saved.";
+            ESP_LOGI(TAG, "Tool set_accessory: %s (%d)", device_tools::accessory_name(mode), mode);
+        }
+    } else if (strcmp(name, "give_treat") == 0) {
+        const char *kind_str = cjson_str_or_empty(args, "kind");
+        const int kind = device_tools::parse_treat_kind(kind_str ? kind_str : "fish");
+        FacePlayer::get_instance().toss_treat(kind);
+        FacePlayer::get_instance().feel("yummy");
+        FacePlayer::get_instance().show_locket("YUM!", 0, 0xFF7EB6u, 3.2F);
+        if (!is_speaking_.load()) {
+            play_chime(sound_chime::chomp_chime(voice_pitch_percent_.load()));
+        }
+        out = std::string("Tossed Mango a tasty ") + device_tools::treat_kind_name(kind) + " treat! Nom nom!";
+        ESP_LOGI(TAG, "Tool give_treat: %s", device_tools::treat_kind_name(kind));
+    } else if (strcmp(name, "fun_buddy") == 0) {
+        const char *act_str = cjson_str_or_empty(args, "action");
+        const std::string act = (act_str && act_str[0]) ? act_str : "purr";
+        const int p = voice_pitch_percent_.load();
+        if (act == "purr") {
+            FacePlayer::get_instance().feel("proud");
+            FacePlayer::get_instance().show_locket("PURRR", 0, 0xFF7EB6u, 3.5F);
+            if (!is_speaking_.load()) play_chime(sound_chime::purr_chime(900, p));
+            out = "Mango curls up and gives a big cozy purr!";
+        } else if (act == "laser") {
+            FacePlayer::get_instance().trigger_laser_auto(5.5F);
+            FacePlayer::get_instance().show_locket("POUNCE!", 9, 0xFF5A5Fu, 3.5F);
+            if (!is_speaking_.load()) play_chime(sound_chime::wake_chime(p));
+            out = "Laser dot active! Mango is hunting and chasing it across the screen.";
+        } else if (act == "disco") {
+            FacePlayer::get_instance().set_accessory(3);
+            FacePlayer::get_instance().trigger_weather_fx(4, 8.0F);
+            FacePlayer::get_instance().feel("giggling");
+            FacePlayer::get_instance().show_locket("DISCO!", 1, 0xF15BB5u, 4.5F);
+            if (!is_speaking_.load()) play_chime(sound_chime::party_chime(p));
+            out = "Disco party mode started with party hat, rainbow rim, and sparkles!";
+        } else if (act == "focus") {
+            const cJSON *min_item = cJSON_GetObjectItemCaseSensitive(args, "minutes");
+            const int mins = cJSON_IsNumber(min_item) ? std::clamp(min_item->valueint, 1, 120) : 25;
+            FacePlayer::get_instance().set_accessory(2);
+            FacePlayer::get_instance().set_ambient_mode(1);
+            FacePlayer::get_instance().show_locket("FOCUS", 7, 0x38D9FFu, 4.0F);
+            const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+            {
+                const std::lock_guard<std::mutex> lock(timers_mutex_);
+                std::string timer_msg;
+                timers_.add(now_ms, static_cast<uint32_t>(mins) * 60U, "focus", timer_msg);
+            }
+            if (countdown_timer_) {
+                esp_timer_stop(countdown_timer_);
+                esp_timer_start_periodic(countdown_timer_, 500 * 1000);
+            }
+            sync_timer_face(now_ms);
+            if (!is_speaking_.load()) play_chime(sound_chime::confirm_chime(p));
+            out = "Focus mode on: reading glasses equipped, breathing glow on, " + std::to_string(mins) + "-minute timer started.";
+        } else if (act == "sneeze") {
+            FacePlayer::get_instance().boop();
+            if (!is_speaking_.load()) play_chime(sound_chime::sneeze_chime(p));
+            out = "Achoo! Mango did a tiny adorable kitten sneeze!";
+        } else if (act == "snow" || act == "rain" || act == "sunbeams") {
+            const int fx = device_tools::parse_weather_fx(act);
+            FacePlayer::get_instance().trigger_weather_fx(fx, 8.0F);
+            out = "Showing " + act + " effect on Mango's screen.";
+        } else if (act == "trick") {
+            const uint32_t r = esp_random() % 3u;
+            if (r == 0u) {
+                FacePlayer::get_instance().set_accessory(1);
+                FacePlayer::get_instance().feel("smug");
+                FacePlayer::get_instance().show_locket("SO COOL", 1, 0xFFD166u, 3.8F);
+                out = "Mango flips on cool sunglasses and strikes a smug pose!";
+            } else if (r == 1u) {
+                FacePlayer::get_instance().trigger_laser_auto(4.5F);
+                out = "Mango pounces on a surprise red laser dot!";
+            } else {
+                FacePlayer::get_instance().feel("dizzy");
+                FacePlayer::get_instance().trigger_weather_fx(4, 5.0F);
+                out = "Mango does a silly spinning disco dance!";
+            }
+            if (!is_speaking_.load()) play_chime(sound_chime::party_chime(p));
+        } else {
+            out = "Unknown fun buddy action.";
+        }
+        ESP_LOGI(TAG, "Tool fun_buddy: %s -> %s", act.c_str(), out.c_str());
+    } else if (strcmp(name, "simon_game") == 0) {
+        const char *act_str = cjson_str_or_empty(args, "action");
+        const std::string act = (act_str && act_str[0]) ? act_str : "start";
+        if (act == "start") {
+            start_simon_game();
+            int best = 0;
+            { const std::lock_guard<std::mutex> lock(simon_mutex_); best = simon_.high_score(); }
+            out = "Bezel Simon Says started! Watch the glowing rim colors and tap the matching quadrants. High score is " + std::to_string(best) + ".";
+        } else if (act == "stop") {
+            stop_simon_game();
+            out = "Simon Says stopped.";
+        } else {
+            int score = 0, best = 0;
+            bool playing = false;
+            {
+                const std::lock_guard<std::mutex> lock(simon_mutex_);
+                score = simon_.score();
+                best = simon_.high_score();
+                playing = simon_.is_active();
+            }
+            out = std::string(playing ? "Simon Says is active" : "Simon Says is idle") +
+                  ": score=" + std::to_string(score) + ", high score=" + std::to_string(best) + ".";
+        }
+        ESP_LOGI(TAG, "Tool simon_game (%s): %s", act.c_str(), out.c_str());
     } else if (strcmp(name, "get_weather") == 0) {
         const char *kind_str = cjson_str_or_empty(args, "kind");
         const char *city_in = cjson_str_or_empty(args, "city");
@@ -2458,6 +2873,12 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
         double lat = 39.7392, lon = -104.9903;
         std::string city_label;
         {
+            const std::lock_guard<std::mutex> lock(loc_mutex_);
+            if (has_home_loc_) {
+                lat = home_lat_; lon = home_lon_; city_label = home_city_;
+            }
+        }
+        if (city_label.empty()) {
             const std::lock_guard<std::mutex> lock(tz_mutex_);
             device_tools::default_city_for_tz(tz_label_, lat, lon, city_label);
         }
@@ -2498,8 +2919,39 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
             int badge_icon = 8;
             uint32_t badge_col = 0xFFD166u;
             std::string badge_txt;
+            int wx_fx = 0;
 
-            if (kind == "temp" || kind == "humidity" || kind == "both" || kind == "weather") {
+            if (kind == "forecast") {
+                std::string fbody;
+                const std::string furl = std::string("http://api.open-meteo.com/v1/forecast?") + coord +
+                    "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&forecast_days=1&temperature_unit=fahrenheit&timezone=auto";
+                if (http_get_json_psram(furl, fbody)) {
+                    cJSON *fj = cJSON_Parse(fbody.c_str());
+                    const cJSON *dl = fj ? cJSON_GetObjectItemCaseSensitive(fj, "daily") : nullptr;
+                    const cJSON *jhi = dl ? cJSON_GetObjectItemCaseSensitive(dl, "temperature_2m_max") : nullptr;
+                    const cJSON *jlo = dl ? cJSON_GetObjectItemCaseSensitive(dl, "temperature_2m_min") : nullptr;
+                    const cJSON *jpp = dl ? cJSON_GetObjectItemCaseSensitive(dl, "precipitation_probability_max") : nullptr;
+                    const cJSON *jwc = dl ? cJSON_GetObjectItemCaseSensitive(dl, "weather_code") : nullptr;
+                    if (jhi && cJSON_IsArray(jhi) && cJSON_GetArraySize(jhi) > 0 &&
+                        jlo && cJSON_IsArray(jlo) && cJSON_GetArraySize(jlo) > 0) {
+                        any_ok = true;
+                        const int hi = static_cast<int>(std::lround(cJSON_GetArrayItem(jhi, 0)->valuedouble));
+                        const int lo = static_cast<int>(std::lround(cJSON_GetArrayItem(jlo, 0)->valuedouble));
+                        const int pp = (jpp && cJSON_IsArray(jpp) && cJSON_GetArraySize(jpp) > 0)
+                            ? static_cast<int>(std::lround(cJSON_GetArrayItem(jpp, 0)->valuedouble)) : -1;
+                        const int wc = (jwc && cJSON_IsArray(jwc) && cJSON_GetArraySize(jwc) > 0)
+                            ? cJSON_GetArrayItem(jwc, 0)->valueint : 0;
+                        parts = city_label + " forecast: high " + std::to_string(hi) + "°F, low " +
+                                std::to_string(lo) + "°F, " + device_tools::wmo_weather_desc(wc);
+                        if (pp >= 0) parts += ", " + std::to_string(pp) + "% precip chance";
+                        badge_txt = device_tools::format_forecast_badge(hi, lo);
+                        badge_icon = device_tools::wmo_weather_icon(wc, true);
+                        badge_col = hi >= 82 ? 0xFB923Cu : (lo <= 32 ? 0x60A5FAu : 0xFFD166u);
+                        wx_fx = (badge_icon == 1) ? 1 : (badge_icon == 4 ? 2 : ((wc >= 71 && wc <= 77) || wc == 85 || wc == 86 ? 3 : 0));
+                    }
+                    if (fj) cJSON_Delete(fj);
+                }
+            } else if (kind == "temp" || kind == "humidity" || kind == "both" || kind == "weather") {
                 std::string wbody;
                 const std::string wurl = std::string("http://api.open-meteo.com/v1/forecast?") + coord +
                     "&current=temperature_2m,relative_humidity_2m,weather_code,is_day&temperature_unit=fahrenheit";
@@ -2527,6 +2979,9 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                             badge_icon = device_tools::wmo_weather_icon(wcode, is_day);
                             badge_col = tf >= 82 ? 0xFB923Cu : (tf <= 40 ? 0x60A5FAu : 0xFFD166u);
                         }
+                        if (wcode == 0 && is_day) wx_fx = 1;
+                        else if ((wcode >= 51 && wcode <= 67) || (wcode >= 80 && wcode <= 82) || wcode >= 95) wx_fx = 2;
+                        else if ((wcode >= 71 && wcode <= 77) || wcode == 85 || wcode == 86) wx_fx = 3;
                     }
                     if (wj) cJSON_Delete(wj);
                 }
@@ -2557,6 +3012,9 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
             if (any_ok) {
                 if (!badge_txt.empty()) {
                     FacePlayer::get_instance().show_locket(badge_txt, badge_icon, badge_col, 6.5F);
+                }
+                if (wx_fx > 0) {
+                    FacePlayer::get_instance().trigger_weather_fx(wx_fx, 6.5F);
                 }
                 out = parts + ".";
             } else {
@@ -3031,6 +3489,26 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                             ltxt, device_tools::parse_locket_icon(lico),
                             device_tools::parse_locket_color(lcol, 0xFFD166u), lsec);
                         summary += "locket=" + ltxt;
+                    } else if (k == "accessory") {
+                        const int acc = device_tools::parse_accessory(v);
+                        if (acc >= 0) {
+                            FacePlayer::get_instance().set_accessory(acc);
+                            save_accessory_nvs(acc);
+                            summary += std::string("accessory=") + device_tools::accessory_name(acc);
+                        }
+                    } else if (k == "treat") {
+                        const int tk = device_tools::parse_treat_kind(v);
+                        FacePlayer::get_instance().toss_treat(tk);
+                        if (!is_speaking_.load()) play_chime(sound_chime::chomp_chime(voice_pitch_percent_.load()));
+                        summary += std::string("treat=") + device_tools::treat_kind_name(tk);
+                    } else if (k == "buddy") {
+                        const int p = voice_pitch_percent_.load();
+                        if (v == "purr") { FacePlayer::get_instance().feel("proud"); if (!is_speaking_.load()) play_chime(sound_chime::purr_chime(850, p)); }
+                        else if (v == "laser") FacePlayer::get_instance().trigger_laser_auto(5.0F);
+                        else if (v == "disco") { FacePlayer::get_instance().set_accessory(3); FacePlayer::get_instance().trigger_weather_fx(4, 7.0F); if (!is_speaking_.load()) play_chime(sound_chime::party_chime(p)); }
+                        else if (v == "sneeze") { FacePlayer::get_instance().boop(); if (!is_speaking_.load()) play_chime(sound_chime::sneeze_chime(p)); }
+                        else if (v == "snow" || v == "rain" || v == "sunbeams") FacePlayer::get_instance().trigger_weather_fx(device_tools::parse_weather_fx(v), 7.0F);
+                        summary += "buddy=" + v;
                     } else if (k == "barge_in") {
                         const int bm = device_tools::parse_barge_in_mode(v);
                         if (bm >= 0) {
@@ -3219,8 +3697,17 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
               ", coat=" + device_tools::coat_name(FacePlayer::get_instance().coat()) +
               ", costume=" + device_tools::costume_name(FacePlayer::get_instance().coat(), FacePlayer::get_instance().costume()) +
               ", costume_color=" + device_tools::costume_color_name(FacePlayer::get_instance().costume_color()) +
+              ", acc=" + device_tools::accessory_name(FacePlayer::get_instance().accessory()) +
               ", ambient=" + device_tools::ambient_mode_name(FacePlayer::get_instance().ambient_mode()) +
               ", clock=" + device_tools::clock_mode_name(FacePlayer::get_instance().clock_mode()) +
+              [&]() {
+                  std::string l;
+                  { const std::lock_guard<std::mutex> lock(loc_mutex_); if (has_home_loc_) l = ", loc=" + home_city_; }
+                  int sb = 0;
+                  { const std::lock_guard<std::mutex> lock(simon_mutex_); sb = simon_.high_score(); }
+                  if (sb > 0) l += ", simon_best=" + std::to_string(sb);
+                  return l;
+              }() +
               ", barge_in=" + bi_str +
               (demo_mode_.load() ? std::string(", studio=on") : std::string()) +
               ", pitch=" + std::to_string(voice_pitch_percent_.load()) + "%" +

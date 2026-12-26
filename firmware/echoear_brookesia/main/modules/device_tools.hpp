@@ -2025,4 +2025,222 @@ private:
     std::vector<uint64_t> laps_;
 };
 
+// ---------------------------------------------------------------- Fun Buddy Helpers & Simon Says Game
+
+inline const char *accessory_name(int mode)
+{
+    switch (mode) {
+    case 0: return "none";
+    case 1: return "sunglasses";
+    case 2: return "glasses";
+    case 3: return "party";
+    default: return "none";
+    }
+}
+
+inline int parse_accessory(std::string_view input)
+{
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) input.remove_prefix(1);
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) input.remove_suffix(1);
+    if (detail::iequals(input, "none") || detail::iequals(input, "off") ||
+        detail::iequals(input, "clear") || detail::iequals(input, "remove")) return 0;
+    if (detail::iequals(input, "sunglasses") || detail::iequals(input, "shades") ||
+        detail::iequals(input, "cool") || detail::iequals(input, "sun")) return 1;
+    if (detail::iequals(input, "glasses") || detail::iequals(input, "reading") ||
+        detail::iequals(input, "focus") || detail::iequals(input, "study") ||
+        detail::iequals(input, "specs") || detail::iequals(input, "eyeglasses")) return 2;
+    if (detail::iequals(input, "party") || detail::iequals(input, "hat") ||
+        detail::iequals(input, "birthday") || detail::iequals(input, "party_hat")) return 3;
+    return -1;
+}
+
+inline const char *treat_kind_name(int kind)
+{
+    switch (kind) {
+    case 0: return "fish";
+    case 1: return "cookie";
+    case 2: return "berry";
+    default: return "fish";
+    }
+}
+
+inline int parse_treat_kind(std::string_view input)
+{
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) input.remove_prefix(1);
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) input.remove_suffix(1);
+    if (input.empty() || detail::iequals(input, "fish") || detail::iequals(input, "salmon") ||
+        detail::iequals(input, "tuna") || detail::iequals(input, "sardine")) return 0;
+    if (detail::iequals(input, "cookie") || detail::iequals(input, "biscuit") ||
+        detail::iequals(input, "snack") || detail::iequals(input, "treat")) return 1;
+    if (detail::iequals(input, "berry") || detail::iequals(input, "strawberry") ||
+        detail::iequals(input, "fruit")) return 2;
+    return 0;
+}
+
+inline int parse_weather_fx(std::string_view input)
+{
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) input.remove_prefix(1);
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) input.remove_suffix(1);
+    if (detail::iequals(input, "sun") || detail::iequals(input, "sunny") || detail::iequals(input, "sunbeams") || detail::iequals(input, "clear")) return 1;
+    if (detail::iequals(input, "rain") || detail::iequals(input, "rainy") || detail::iequals(input, "drizzle") || detail::iequals(input, "storm")) return 2;
+    if (detail::iequals(input, "snow") || detail::iequals(input, "snowy") || detail::iequals(input, "flurries")) return 3;
+    if (detail::iequals(input, "disco") || detail::iequals(input, "party") || detail::iequals(input, "sparkles")) return 4;
+    return 0;
+}
+
+inline std::string format_forecast_badge(int hi_f, int lo_f)
+{
+    std::string s = std::to_string(hi_f) + "/" + std::to_string(lo_f);
+    if (s.size() + 2 <= 8) return s + "\xC2\xB0" "F";
+    if (s.size() + 1 <= 8) return s + "F";
+    return s.substr(0, 8);
+}
+
+// Maps a tap on the 360x360 round screen into Bezel Simon Says quadrants (0=TR, 1=BR, 2=BL, 3=TL; -1=center deadzone).
+inline int simon_quadrant_from_xy(int x, int y)
+{
+    const int dx = x - 180;
+    const int dy = y - 180;
+    if (dx * dx + dy * dy < 22 * 22) return -1;
+    if (dx >= 0 && dy < 0) return 0;   // Top-Right (Gold)
+    if (dx >= 0 && dy >= 0) return 1;  // Bottom-Right (Emerald)
+    if (dx < 0 && dy >= 0) return 2;   // Bottom-Left (Sky Blue)
+    return 3;                          // Top-Left (Coral Pink)
+}
+
+class SimonGame {
+public:
+    enum class State { Idle = 0, Showing, WaitingInput, RoundClear, GameOver };
+    static constexpr size_t MAX_SEQ = 32;
+
+    void set_high_score(int best) { high_score_ = std::max(0, best); }
+    int high_score() const { return high_score_; }
+    int score() const { return score_; }
+    bool is_active() const { return state_ != State::Idle && state_ != State::GameOver; }
+    int lit_quad() const { return lit_quad_; }
+    int flash_mode() const { return state_ == State::RoundClear ? 1 : (state_ == State::GameOver ? 2 : 0); }
+
+    void start(uint32_t seed, uint64_t now_ms)
+    {
+        rng_ = seed ? seed : 0x51A09123u;
+        seq_len_ = 0;
+        show_idx_ = 0;
+        input_idx_ = 0;
+        score_ = 0;
+        lit_quad_ = -1;
+        state_ = State::Showing;
+        next_step_ms_ = now_ms + 320ULL;
+        lit_until_ms_ = 0ULL;
+        append_step();
+    }
+
+    void stop()
+    {
+        state_ = State::Idle;
+        lit_quad_ = -1;
+        show_idx_ = 0;
+        input_idx_ = 0;
+    }
+
+    // Advances playback / round-clear flashes. Outputs tone_to_play (0..3, or -1 if none) and round_won flag.
+    void tick(uint64_t now_ms, int &tone_to_play, bool &round_won, bool &finished)
+    {
+        tone_to_play = -1;
+        round_won = false;
+        finished = false;
+        if (state_ == State::Showing) {
+            if (lit_quad_ >= 0 && now_ms >= lit_until_ms_) {
+                lit_quad_ = -1;
+                show_idx_++;
+                next_step_ms_ = now_ms + 180ULL;
+            } else if (lit_quad_ < 0 && now_ms >= next_step_ms_) {
+                if (show_idx_ < seq_len_) {
+                    lit_quad_ = static_cast<int>(seq_[show_idx_]);
+                    tone_to_play = lit_quad_;
+                    lit_until_ms_ = now_ms + 420ULL;
+                } else {
+                    state_ = State::WaitingInput;
+                    input_idx_ = 0;
+                    lit_quad_ = -1;
+                }
+            }
+        } else if (state_ == State::WaitingInput) {
+            if (lit_quad_ >= 0 && now_ms >= lit_until_ms_) {
+                lit_quad_ = -1;
+            }
+        } else if (state_ == State::RoundClear) {
+            if (now_ms >= next_step_ms_) {
+                lit_quad_ = -1;
+                if (seq_len_ >= MAX_SEQ) {
+                    state_ = State::Idle;
+                    finished = true;
+                } else {
+                    append_step();
+                    show_idx_ = 0;
+                    state_ = State::Showing;
+                    next_step_ms_ = now_ms + 300ULL;
+                }
+            }
+        } else if (state_ == State::GameOver) {
+            if (now_ms >= next_step_ms_) {
+                lit_quad_ = -1;
+                state_ = State::Idle;
+                finished = true;
+            }
+        }
+    }
+
+    // Handles a user quadrant tap. Returns true if the tap belonged to the active game.
+    bool tap(int quad, uint64_t now_ms, int &tone_to_play, bool &round_won, bool &game_over, bool &new_best)
+    {
+        tone_to_play = -1;
+        round_won = false;
+        game_over = false;
+        new_best = false;
+        if (!is_active() || quad < 0 || quad > 3) return false;
+        if (state_ != State::WaitingInput) return true;  // swallow taps while showing sequence
+        lit_quad_ = quad;
+        lit_until_ms_ = now_ms + 220ULL;
+        if (static_cast<int>(seq_[input_idx_]) != quad) {
+            state_ = State::GameOver;
+            game_over = true;
+            next_step_ms_ = now_ms + 1100ULL;
+            return true;
+        }
+        tone_to_play = quad;
+        input_idx_++;
+        if (input_idx_ >= seq_len_) {
+            score_ = static_cast<int>(seq_len_);
+            if (score_ > high_score_) {
+                high_score_ = score_;
+                new_best = true;
+            }
+            round_won = true;
+            state_ = State::RoundClear;
+            next_step_ms_ = now_ms + 650ULL;
+        }
+        return true;
+    }
+
+private:
+    void append_step()
+    {
+        if (seq_len_ >= MAX_SEQ) return;
+        rng_ ^= rng_ << 13; rng_ ^= rng_ >> 17; rng_ ^= rng_ << 5;
+        seq_[seq_len_++] = static_cast<uint8_t>(rng_ & 3u);
+    }
+
+    State state_ = State::Idle;
+    uint32_t rng_ = 0x51A09123u;
+    uint8_t seq_[MAX_SEQ]{};
+    size_t seq_len_ = 0;
+    size_t show_idx_ = 0;
+    size_t input_idx_ = 0;
+    int score_ = 0;
+    int high_score_ = 0;
+    int lit_quad_ = -1;
+    uint64_t next_step_ms_ = 0ULL;
+    uint64_t lit_until_ms_ = 0ULL;
+};
+
 } // namespace esp_brookesia::agent::device_tools

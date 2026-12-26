@@ -248,4 +248,149 @@ inline std::vector<uint8_t> dice_tumble_chime(
     return render_notes_pcm24k(notes, count, pitch_percent);
 }
 
+// Cozy procedural feline purr (26 Hz fundamental + soft harmonics, ~1.3 Hz inhale/exhale swell, gentle breath texture).
+inline std::vector<uint8_t> purr_chime(int duration_ms = 680, int pitch_percent = 100)
+{
+    static constexpr double SAMPLE_RATE = 24000.0;
+    static constexpr double TWO_PI = 6.28318530717958647692;
+    const int clamped_ms = std::clamp(duration_ms, 180, 2000);
+    const size_t n = static_cast<size_t>(clamped_ms * 24);
+    const size_t fade = std::min<size_t>(25U * 24U, n / 3U);
+    const double pitch_mul = 1.0 - 0.10 * (static_cast<double>(std::clamp(pitch_percent, 100, 140)) - 100.0) / 40.0;
+    const double base_hz = 26.0 * pitch_mul;
+
+    std::vector<uint8_t> out;
+    out.reserve(n * 2);
+    uint32_t rng = 0x7A3D91E5u;
+    double smooth_noise = 0.0;
+    for (size_t s = 0; s < n; ++s) {
+        const double t = static_cast<double>(s) / SAMPLE_RATE;
+        double env = 1.0;
+        if (fade > 0 && s < fade) {
+            env = 0.5 * (1.0 - std::cos(3.14159265358979323846 * static_cast<double>(s) / static_cast<double>(fade)));
+        } else if (fade > 0 && s >= n - fade) {
+            const size_t rem = (n - 1) - s;
+            env = 0.5 * (1.0 - std::cos(3.14159265358979323846 * static_cast<double>(rem) / static_cast<double>(fade)));
+        }
+        // Inhale/exhale breathing modulation (~1.3 Hz cycle).
+        const double swell = 0.62 + 0.38 * std::sin(TWO_PI * 1.32 * t);
+        // Warm low purr motor harmonics (audible on a small 3W speaker via missing-fundamental harmonics).
+        const double p = TWO_PI * base_hz * t;
+        const double motor = (0.30 * std::sin(p) +
+                              0.42 * std::sin(2.0 * p) +
+                              0.32 * std::sin(3.0 * p) +
+                              0.22 * std::sin(4.0 * p) +
+                              0.14 * std::sin(5.0 * p) +
+                              0.08 * std::sin(6.0 * p)) / 1.48;
+        // Soft low-passed breath texture locked to the purr pulse.
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        const double raw_n = (static_cast<double>(rng & 1023U) / 511.5) - 1.0;
+        smooth_noise = smooth_noise * 0.90 + raw_n * 0.10;
+        const double pulse = 0.5 + 0.5 * std::sin(p);
+        const double wave = (motor * 0.85 + smooth_noise * pulse * 0.30) * env * swell * 0.22;
+        const auto sample = static_cast<int16_t>(std::clamp(std::lround(wave * 32767.0), -32768L, 32767L));
+        out.push_back(static_cast<uint8_t>(sample & 0xFF));
+        out.push_back(static_cast<uint8_t>((sample >> 8) & 0xFF));
+    }
+    return out;
+}
+
+// Cute ~260 ms kitten sneeze (soft rising intake -> tiny puff -> giggle pip, click-free).
+inline std::vector<uint8_t> sneeze_chime(int pitch_percent = 100)
+{
+    static constexpr double SAMPLE_RATE = 24000.0;
+    const size_t n = 260U * 24U;
+    const size_t puff_at = 95U * 24U;
+    const size_t puff_end = 175U * 24U;
+    const size_t fade = 10U * 24U;
+    const double scale = static_cast<double>(std::clamp(pitch_percent, 100, 140)) / 100.0;
+    std::vector<uint8_t> out;
+    out.reserve(n * 2);
+    uint32_t rng = 0x12AB34CDu;
+    double lp = 0.0;
+    double phase = 0.0;
+    for (size_t s = 0; s < n; ++s) {
+        double wave = 0.0;
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        const double wn = (static_cast<double>(rng & 1023U) / 511.5) - 1.0;
+        if (s < puff_at) {
+            const double u = static_cast<double>(s) / static_cast<double>(puff_at);
+            lp = lp * 0.85 + wn * 0.15;
+            phase += 6.283185307179586 * (900.0 + 750.0 * u) * scale / SAMPLE_RATE;
+            wave = (std::sin(phase) * 0.55 + lp * 0.45) * (u * u) * 0.14;
+        } else if (s < puff_end) {
+            const double u = static_cast<double>(s - puff_at) / static_cast<double>(puff_end - puff_at);
+            lp = lp * 0.55 + wn * 0.45;
+            const double burst = std::sin(3.141592653589793 * std::min(1.0, u * 1.15)) * (1.0 - 0.55 * u);
+            phase += 6.283185307179586 * (1900.0 - 900.0 * u) * scale / SAMPLE_RATE;
+            wave = (lp * 0.72 + std::sin(phase) * 0.28) * burst * 0.24;
+        } else {
+            const double u = static_cast<double>(s - puff_end) / static_cast<double>(n - puff_end);
+            phase += 6.283185307179586 * (1280.0 + 380.0 * u) * scale / SAMPLE_RATE;
+            const double e = std::sin(3.141592653589793 * u);
+            wave = std::sin(phase) * e * 0.16;
+        }
+        if (s < fade) wave *= static_cast<double>(s) / static_cast<double>(fade);
+        else if (s >= n - fade) wave *= static_cast<double>((n - 1) - s) / static_cast<double>(fade);
+        const auto sample = static_cast<int16_t>(std::clamp(std::lround(wave * 32767.0), -32768L, 32767L));
+        out.push_back(static_cast<uint8_t>(sample & 0xFF));
+        out.push_back(static_cast<uint8_t>((sample >> 8) & 0xFF));
+    }
+    return out;
+}
+
+// Playful ~320 ms double-crunch + happy ascending chirp for treat tosses.
+inline std::vector<uint8_t> chomp_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {523.3F, 45U, 0.20F},   // C5 crunch
+        {392.0F, 35U, 0.14F},   // G4
+        {587.3F, 45U, 0.21F},   // D5 crunch
+        {440.0F, 30U, 0.13F},   // A4
+        {987.8F, 70U, 0.20F},   // B5 yummy!
+        {1318.5F, 95U, 0.23F},  // E6
+    };
+    return render_notes_pcm24k(NOTES, 6, pitch_percent);
+}
+
+// Musical 220 ms tone per Bezel Simon Says quadrant (0=TR, 1=BR, 2=BL, 3=TL).
+inline std::vector<uint8_t> simon_tone_chime(int quad, int pitch_percent = 100)
+{
+    static constexpr float TONES[4] = { 659.3F, 880.0F, 1108.7F, 1318.5F };  // E5, A5, C#6, E6
+    const int q = std::clamp(quad, 0, 3);
+    const Note note{ TONES[q], 220U, 0.24F };
+    return render_notes_pcm24k(&note, 1, pitch_percent);
+}
+
+inline std::vector<uint8_t> simon_win_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {880.0F, 65U, 0.20F},   // A5
+        {1108.7F, 65U, 0.22F},  // C#6
+        {1318.5F, 110U, 0.25F}, // E6
+    };
+    return render_notes_pcm24k(NOTES, 3, pitch_percent);
+}
+
+inline std::vector<uint8_t> simon_fail_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {493.9F, 120U, 0.19F},  // B4
+        {369.9F, 220U, 0.17F},  // F#4 gentle sigh
+    };
+    return render_notes_pcm24k(NOTES, 2, pitch_percent);
+}
+
+inline std::vector<uint8_t> party_chime(int pitch_percent = 100)
+{
+    static constexpr Note NOTES[] = {
+        {784.0F, 55U, 0.19F},   // G5
+        {987.8F, 55U, 0.20F},   // B5
+        {1174.7F, 55U, 0.22F},  // D6
+        {1568.0F, 65U, 0.24F},  // G6
+        {1975.5F, 115U, 0.26F}, // B6
+    };
+    return render_notes_pcm24k(NOTES, 5, pitch_percent);
+}
+
 } // namespace esp_brookesia::agent::sound_chime
