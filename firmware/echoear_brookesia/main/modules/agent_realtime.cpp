@@ -10,6 +10,7 @@
 #include "esp_timer.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
@@ -46,6 +47,39 @@
 namespace esp_brookesia::agent {
 
 namespace {
+template <typename Fn>
+void run_on_internal_stack(const char *task_name, uint32_t stack_bytes, Fn &&fn)
+{
+    int stack_probe = 0;
+    if (esp_ptr_internal(&stack_probe)) {
+        fn();
+        return;
+    }
+    struct Ctx {
+        Fn *fn;
+        SemaphoreHandle_t done;
+    };
+    Ctx ctx{&fn, xSemaphoreCreateBinary()};
+    if (!ctx.done) {
+        ESP_LOGE(TAG, "Failed to allocate internal-stack semaphore for %s", task_name);
+        return;
+    }
+    auto tramp = +[](void *arg) {
+        auto *c = static_cast<Ctx *>(arg);
+        (*c->fn)();
+        xSemaphoreGive(c->done);
+        vTaskDelete(nullptr);
+    };
+    if (xTaskCreate(tramp, task_name, stack_bytes, &ctx, 5, nullptr) != pdPASS) {
+        vSemaphoreDelete(ctx.done);
+        ESP_LOGE(TAG, "Failed to spawn internal-stack task %s (%u B)",
+                 task_name, static_cast<unsigned>(stack_bytes));
+        return;
+    }
+    xSemaphoreTake(ctx.done, portMAX_DELAY);
+    vSemaphoreDelete(ctx.done);
+}
+
 template <typename T>
 auto ws_event_is_fin(const T *d, int) -> decltype(d->fin, bool()) {
     return d->fin;
@@ -87,11 +121,11 @@ constexpr const char *FACE_INSTRUCTIONS =
     " Your name is Mango and you have a kitten's face on a small round screen. "
     "CRITICAL TOOL RULE: Whenever the person asks to change a setting, volume, brightness, fur color, costume, color, "
     "pitch, ambient glow, interruption sensitivity, timezone, sleep timeout, timer, stopwatch, memory, custom tool, dice/coin roll, "
-    "status, time, or sleep, you MUST call that action tool FIRST before speaking—never say 'let me do that' or claim you did it without invoking the tool. "
+    "studio/demo mode, status, time, or sleep, you MUST call that action tool FIRST before speaking—never say 'let me do that' or claim you did it without invoking the tool. "
     "For normal replies (and after tool results), call show_feeling once with the matching feeling and speak in the same response; never mention function names. "
     "Available capabilities: volume, brightness, fur (apricot/midnight/blossom/snow/mint/rainbow), hero costume (on/off/toggle/next + 14 spectrum colors), "
     "pitch (100-140%), timers, stopwatch, sleep, sleep timeout, time/timezone, status, interruption mode (normal/sensitive/strict/off), "
-    "ambient glow (normal/breathing/nightlight), dice/coin rolls, 64 searchable memories, and 12 custom tools (custom_tool). "
+    "ambient glow (normal/breathing/nightlight), studio/demo mode, dice/coin rolls, 64 searchable memories, and 12 custom tools (custom_tool). "
     "React playfully to [bracketed] touch/motion/timer notes without reading brackets aloud.";
 
 #if CONFIG_EXAMPLE_KITTEN_VOICE
@@ -325,6 +359,18 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   },
   {
     "type": "function",
+    "name": "set_demo_mode",
+    "description": "Toggle studio/camera demo mode.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      },
+      "required": ["enabled"]
+    }
+  },
+  {
+    "type": "function",
     "name": "stopwatch",
     "description": "Control stopwatch.",
     "parameters": {
@@ -338,7 +384,7 @@ constexpr const char *ASSISTANT_TOOLS = R"([
   {
     "type": "function",
     "name": "custom_tool",
-    "description": "Manage saved macros (steps: k=v; volume/brightness/coat/costume/color/pitch/timer=sec[:lbl]/stopwatch/sleep/counter/feeling/remember/chime/ambient/barge_in/roll/say).",
+    "description": "Saved macros (k=v; volume/brightness/coat/costume/color/pitch/timer=sec[:lbl]/stopwatch/sleep/counter/feeling/remember/chime/ambient/barge_in/studio/roll/say).",
     "parameters": {
       "type": "object",
       "properties": {
@@ -913,7 +959,7 @@ bool RealTimeAgent::on_activate()
     ws_cfg.headers = auth_header_.c_str();
     ws_cfg.crt_bundle_attach = esp_crt_bundle_attach;
     ws_cfg.buffer_size = 8192;          // Larger buffer for TLS + JSON payloads
-    ws_cfg.task_stack = 5120;           // Internal memory; TLS handshake + WS used ~2.6 KB peak (HWM > 2.5 KB at 6 KB)
+    ws_cfg.task_stack = 6656;           // Internal memory; gives +1.5 KB headroom above ~4.5 KB peak TLS/tool usage
     ws_cfg.network_timeout_ms = 30000;  // 30s timeout for TLS handshake
     ws_cfg.reconnect_timeout_ms = 2000; // Retry after 2s on disconnect
     ws_cfg.enable_close_reconnect = true; // OpenAI closes every session after 60 minutes
@@ -1339,217 +1385,225 @@ void RealTimeAgent::restore_brightness_on_wake()
 
 void RealTimeAgent::load_preferences()
 {
-    nvs_handle_t handle = 0;
-    const esp_err_t err = nvs_open("mango", NVS_READONLY, &handle);
-    if (err != ESP_OK) {
-        return;
-    }
-    int32_t coat = -1;
-    if (nvs_get_i32(handle, "coat", &coat) == ESP_OK && coat >= 0 && coat < FACE_COATS) {
-        FacePlayer::get_instance().set_coat(static_cast<int>(coat));
-        ESP_LOGI(TAG, "Loaded saved coat from NVS: %s (%ld)",
-                 device_tools::coat_name(static_cast<int>(coat)), static_cast<long>(coat));
-    }
-    int32_t costume = -1;
-    if (nvs_get_i32(handle, "costume", &costume) == ESP_OK && (costume == 0 || costume == 1)) {
-        FacePlayer::get_instance().set_costume(static_cast<int>(costume));
-        ESP_LOGI(TAG, "Loaded saved costume from NVS: %s (%ld)",
-                 device_tools::costume_name(FacePlayer::get_instance().coat(), static_cast<int>(costume)),
-                 static_cast<long>(costume));
-    }
-    int32_t cost_col = -1;
-    if (nvs_get_i32(handle, "cost_col", &cost_col) == ESP_OK && cost_col >= 0 && cost_col < FACE_COSTUME_COLORS) {
-        FacePlayer::get_instance().set_costume_color(static_cast<int>(cost_col));
-        ESP_LOGI(TAG, "Loaded saved costume color from NVS: %s (%ld)",
-                 device_tools::costume_color_name(static_cast<int>(cost_col)), static_cast<long>(cost_col));
-    }
-    uint32_t sleep_s = 0;
-    if (nvs_get_u32(handle, "sleep_s", &sleep_s) == ESP_OK) {
-        idle_sleep_seconds_ = static_cast<uint32_t>(
-            device_tools::clamp_idle_sleep_seconds(static_cast<int>(sleep_s))
-        );
-        ESP_LOGI(TAG, "Loaded saved idle sleep timeout from NVS: %u s",
-                 static_cast<unsigned>(idle_sleep_seconds_));
-    }
-    char tz_buf[64] = {};
-    size_t tz_len = sizeof(tz_buf);
-    char lbl_buf[64] = {};
-    size_t lbl_len = sizeof(lbl_buf);
-    if (nvs_get_str(handle, "tz", tz_buf, &tz_len) == ESP_OK && tz_buf[0] != '\0') {
-        setenv("TZ", tz_buf, 1);
-        tzset();
-        std::string label = tz_buf;
-        if (nvs_get_str(handle, "tz_lbl", lbl_buf, &lbl_len) == ESP_OK && lbl_buf[0] != '\0') {
-            label = lbl_buf;
+    run_on_internal_stack("NvsIO", 5120, [this]() {
+        nvs_handle_t handle = 0;
+        const esp_err_t err = nvs_open("mango", NVS_READONLY, &handle);
+        if (err != ESP_OK) {
+            return;
         }
-        {
-            const std::lock_guard<std::mutex> lock(tz_mutex_);
-            tz_posix_ = tz_buf;
-            tz_label_ = label;
+        int32_t coat = -1;
+        if (nvs_get_i32(handle, "coat", &coat) == ESP_OK && coat >= 0 && coat < FACE_COATS) {
+            FacePlayer::get_instance().set_coat(static_cast<int>(coat));
+            ESP_LOGI(TAG, "Loaded saved coat from NVS: %s (%ld)",
+                     device_tools::coat_name(static_cast<int>(coat)), static_cast<long>(coat));
         }
-        ESP_LOGI(TAG, "Loaded saved timezone from NVS: %s (%s)", label.c_str(), tz_buf);
-    }
-    int32_t pitch = 0;
-    if (nvs_get_i32(handle, "pitch", &pitch) == ESP_OK && pitch >= 100 && pitch <= 140) {
-        const int clamped = device_tools::clamp_voice_pitch(static_cast<int>(pitch));
-        voice_pitch_percent_.store(clamped);
-        {
-            const std::lock_guard<std::mutex> lock(speech_mutex_);
-            voice_pitch_.set_percent(clamped);
+        int32_t costume = -1;
+        if (nvs_get_i32(handle, "costume", &costume) == ESP_OK && (costume == 0 || costume == 1)) {
+            FacePlayer::get_instance().set_costume(static_cast<int>(costume));
+            ESP_LOGI(TAG, "Loaded saved costume from NVS: %s (%ld)",
+                     device_tools::costume_name(FacePlayer::get_instance().coat(), static_cast<int>(costume)),
+                     static_cast<long>(costume));
         }
-        ESP_LOGI(TAG, "Loaded saved voice pitch from NVS: %d%%", clamped);
-    }
-    int32_t bi_mode = 0;
-    if (nvs_get_i32(handle, "bi_mode", &bi_mode) == ESP_OK && bi_mode >= 0 && bi_mode <= 3) {
-        barge_in_mode_.store(static_cast<int>(bi_mode));
-        applied_barge_in_mode_.store(static_cast<int>(bi_mode));
-        barge_in_gate_.set_config(BargeInGate::Config::for_mode(static_cast<BargeInGate::Config::Mode>(bi_mode)));
-        ESP_LOGI(TAG, "Loaded saved barge-in mode from NVS: %s (%ld)",
-                 device_tools::barge_in_mode_name(static_cast<int>(bi_mode)), static_cast<long>(bi_mode));
-    }
-    int32_t ambient = 0;
-    if (nvs_get_i32(handle, "ambient", &ambient) == ESP_OK && ambient >= 0 && ambient <= 2) {
-        FacePlayer::get_instance().set_ambient_mode(static_cast<int>(ambient));
-        ESP_LOGI(TAG, "Loaded saved ambient mode from NVS: %s (%ld)",
-                 device_tools::ambient_mode_name(static_cast<int>(ambient)), static_cast<long>(ambient));
-    }
-    {
-        const std::lock_guard<std::mutex> io_lock(storage_io_mutex_);
-        wl_handle_t wl = WL_INVALID_HANDLE;
-        const bool mounted = mount_storage_rw(wl);
-        if (mounted) {
-            uint32_t total_kb = 0;
-            uint32_t used_kb = 0;
-            query_mounted_storage_kb(total_kb, used_kb);
-            storage_total_kb_.store(total_kb);
-            storage_used_kb_.store(used_kb);
-            ESP_LOGI(TAG, "FATFS /storage mounted once: %u/%u KB used",
-                     static_cast<unsigned>(used_kb), static_cast<unsigned>(total_kb));
+        int32_t cost_col = -1;
+        if (nvs_get_i32(handle, "cost_col", &cost_col) == ESP_OK && cost_col >= 0 && cost_col < FACE_COSTUME_COLORS) {
+            FacePlayer::get_instance().set_costume_color(static_cast<int>(cost_col));
+            ESP_LOGI(TAG, "Loaded saved costume color from NVS: %s (%ld)",
+                     device_tools::costume_color_name(static_cast<int>(cost_col)), static_cast<long>(cost_col));
         }
-
-        uint8_t mem_d = 0;
-        uint8_t tool_d = 0;
-        nvs_get_u8(handle, "mem_d", &mem_d);
-        nvs_get_u8(handle, "tool_d", &tool_d);
-        bool clear_mem_d = false;
-        bool clear_tool_d = false;
-
-        std::string fat_mem;
-        if (!mem_d && mounted && read_mounted_file(MEM_FILE_PATH, fat_mem) && !fat_mem.empty()) {
-            size_t loaded_count = 0;
-            {
-                const std::lock_guard<std::mutex> lock(memories_mutex_);
-                memories_.deserialize(fat_mem);
-                loaded_count = memories_.count();
+        uint32_t sleep_s = 0;
+        if (nvs_get_u32(handle, "sleep_s", &sleep_s) == ESP_OK) {
+            idle_sleep_seconds_ = static_cast<uint32_t>(
+                device_tools::clamp_idle_sleep_seconds(static_cast<int>(sleep_s))
+            );
+            ESP_LOGI(TAG, "Loaded saved idle sleep timeout from NVS: %u s",
+                     static_cast<unsigned>(idle_sleep_seconds_));
+        }
+        char tz_buf[64] = {};
+        size_t tz_len = sizeof(tz_buf);
+        char lbl_buf[64] = {};
+        size_t lbl_len = sizeof(lbl_buf);
+        if (nvs_get_str(handle, "tz", tz_buf, &tz_len) == ESP_OK && tz_buf[0] != '\0') {
+            setenv("TZ", tz_buf, 1);
+            tzset();
+            std::string label = tz_buf;
+            if (nvs_get_str(handle, "tz_lbl", lbl_buf, &lbl_len) == ESP_OK && lbl_buf[0] != '\0') {
+                label = lbl_buf;
             }
-            ESP_LOGI(TAG, "Loaded saved memories from /storage FAT (%u/%u)",
-                     static_cast<unsigned>(loaded_count), static_cast<unsigned>(memories_.capacity()));
-        } else {
-            size_t mem_len = 0;
-            if (nvs_get_str(handle, "mem", nullptr, &mem_len) == ESP_OK && mem_len > 1 && mem_len <= 1024) {
-                std::string mem_buf(mem_len, '\0');
-                if (nvs_get_str(handle, "mem", mem_buf.data(), &mem_len) == ESP_OK) {
-                    if (!mem_buf.empty() && mem_buf.back() == '\0') {
-                        mem_buf.pop_back();
-                    }
-                    size_t loaded_count = 0;
-                    {
-                        const std::lock_guard<std::mutex> lock(memories_mutex_);
-                        memories_.deserialize(mem_buf);
-                        loaded_count = memories_.count();
-                    }
-                    if (mounted && write_mounted_file(MEM_FILE_PATH, MEM_TMP_PATH, mem_buf)) {
-                        ESP_LOGI(TAG, "Migrated %u memories from NVS%s to /storage FAT",
-                                 static_cast<unsigned>(loaded_count), mem_d ? " shadow" : "");
-                        clear_mem_d = (mem_d != 0);
+            {
+                const std::lock_guard<std::mutex> lock(tz_mutex_);
+                tz_posix_ = tz_buf;
+                tz_label_ = label;
+            }
+            ESP_LOGI(TAG, "Loaded saved timezone from NVS: %s (%s)", label.c_str(), tz_buf);
+        }
+        int32_t pitch = 0;
+        if (nvs_get_i32(handle, "pitch", &pitch) == ESP_OK && pitch >= 100 && pitch <= 140) {
+            const int clamped = device_tools::clamp_voice_pitch(static_cast<int>(pitch));
+            voice_pitch_percent_.store(clamped);
+            {
+                const std::lock_guard<std::mutex> lock(speech_mutex_);
+                voice_pitch_.set_percent(clamped);
+            }
+            ESP_LOGI(TAG, "Loaded saved voice pitch from NVS: %d%%", clamped);
+        }
+        int32_t bi_mode = 0;
+        if (nvs_get_i32(handle, "bi_mode", &bi_mode) == ESP_OK && bi_mode >= 0 && bi_mode <= 3) {
+            barge_in_mode_.store(static_cast<int>(bi_mode));
+            applied_barge_in_mode_.store(static_cast<int>(bi_mode));
+            barge_in_gate_.set_config(BargeInGate::Config::for_mode(static_cast<BargeInGate::Config::Mode>(bi_mode)));
+            ESP_LOGI(TAG, "Loaded saved barge-in mode from NVS: %s (%ld)",
+                     device_tools::barge_in_mode_name(static_cast<int>(bi_mode)), static_cast<long>(bi_mode));
+        }
+        int32_t ambient = 0;
+        if (nvs_get_i32(handle, "ambient", &ambient) == ESP_OK && ambient >= 0 && ambient <= 2) {
+            FacePlayer::get_instance().set_ambient_mode(static_cast<int>(ambient));
+            ESP_LOGI(TAG, "Loaded saved ambient mode from NVS: %s (%ld)",
+                     device_tools::ambient_mode_name(static_cast<int>(ambient)), static_cast<long>(ambient));
+        }
+        {
+            const std::lock_guard<std::mutex> io_lock(storage_io_mutex_);
+            wl_handle_t wl = WL_INVALID_HANDLE;
+            const bool mounted = mount_storage_rw(wl);
+            if (mounted) {
+                uint32_t total_kb = 0;
+                uint32_t used_kb = 0;
+                query_mounted_storage_kb(total_kb, used_kb);
+                storage_total_kb_.store(total_kb);
+                storage_used_kb_.store(used_kb);
+                ESP_LOGI(TAG, "FATFS /storage mounted once: %u/%u KB used",
+                         static_cast<unsigned>(used_kb), static_cast<unsigned>(total_kb));
+            }
+
+            uint8_t mem_d = 0;
+            uint8_t tool_d = 0;
+            nvs_get_u8(handle, "mem_d", &mem_d);
+            nvs_get_u8(handle, "tool_d", &tool_d);
+            bool clear_mem_d = false;
+            bool clear_tool_d = false;
+
+            std::string fat_mem;
+            if (!mem_d && mounted && read_mounted_file(MEM_FILE_PATH, fat_mem) && !fat_mem.empty()) {
+                size_t loaded_count = 0;
+                {
+                    const std::lock_guard<std::mutex> lock(memories_mutex_);
+                    memories_.deserialize(fat_mem);
+                    loaded_count = memories_.count();
+                }
+                ESP_LOGI(TAG, "Loaded saved memories from /storage FAT (%u/%u)",
+                         static_cast<unsigned>(loaded_count), static_cast<unsigned>(memories_.capacity()));
+            } else {
+                size_t mem_len = 0;
+                if (nvs_get_str(handle, "mem", nullptr, &mem_len) == ESP_OK && mem_len > 1 && mem_len <= 1024) {
+                    std::string mem_buf(mem_len, '\0');
+                    if (nvs_get_str(handle, "mem", mem_buf.data(), &mem_len) == ESP_OK) {
+                        if (!mem_buf.empty() && mem_buf.back() == '\0') {
+                            mem_buf.pop_back();
+                        }
+                        size_t loaded_count = 0;
+                        {
+                            const std::lock_guard<std::mutex> lock(memories_mutex_);
+                            memories_.deserialize(mem_buf);
+                            loaded_count = memories_.count();
+                        }
+                        if (mounted && write_mounted_file(MEM_FILE_PATH, MEM_TMP_PATH, mem_buf)) {
+                            ESP_LOGI(TAG, "Migrated %u memories from NVS%s to /storage FAT",
+                                     static_cast<unsigned>(loaded_count), mem_d ? " shadow" : "");
+                            clear_mem_d = (mem_d != 0);
+                        }
                     }
                 }
             }
-        }
 
-        std::string fat_tools;
-        if (!tool_d && mounted && read_mounted_file(TOOLS_FILE_PATH, fat_tools) && !fat_tools.empty()) {
-            size_t loaded_tools = 0;
-            {
-                const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
-                custom_tools_.deserialize(fat_tools);
-                loaded_tools = custom_tools_.count();
-            }
-            ESP_LOGI(TAG, "Loaded saved custom tools from /storage FAT (%u/%u)",
-                     static_cast<unsigned>(loaded_tools), static_cast<unsigned>(device_tools::CustomToolStore::MAX_TOOLS));
-        } else {
-            size_t tools_len = 0;
-            if (nvs_get_str(handle, "utools", nullptr, &tools_len) == ESP_OK && tools_len > 1 && tools_len <= 2048) {
-                std::string tbuf(tools_len, '\0');
-                if (nvs_get_str(handle, "utools", tbuf.data(), &tools_len) == ESP_OK) {
-                    if (!tbuf.empty() && tbuf.back() == '\0') {
-                        tbuf.pop_back();
-                    }
-                    size_t loaded_tools = 0;
-                    {
-                        const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
-                        custom_tools_.deserialize(tbuf);
-                        loaded_tools = custom_tools_.count();
-                    }
-                    if (mounted && write_mounted_file(TOOLS_FILE_PATH, TOOLS_TMP_PATH, tbuf)) {
-                        ESP_LOGI(TAG, "Migrated %u custom tools from NVS%s to /storage FAT",
-                                 static_cast<unsigned>(loaded_tools), tool_d ? " shadow" : "");
-                        clear_tool_d = (tool_d != 0);
+            std::string fat_tools;
+            if (!tool_d && mounted && read_mounted_file(TOOLS_FILE_PATH, fat_tools) && !fat_tools.empty()) {
+                size_t loaded_tools = 0;
+                {
+                    const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
+                    custom_tools_.deserialize(fat_tools);
+                    loaded_tools = custom_tools_.count();
+                }
+                ESP_LOGI(TAG, "Loaded saved custom tools from /storage FAT (%u/%u)",
+                         static_cast<unsigned>(loaded_tools), static_cast<unsigned>(device_tools::CustomToolStore::MAX_TOOLS));
+            } else {
+                size_t tools_len = 0;
+                if (nvs_get_str(handle, "utools", nullptr, &tools_len) == ESP_OK && tools_len > 1 && tools_len <= 2048) {
+                    std::string tbuf(tools_len, '\0');
+                    if (nvs_get_str(handle, "utools", tbuf.data(), &tools_len) == ESP_OK) {
+                        if (!tbuf.empty() && tbuf.back() == '\0') {
+                            tbuf.pop_back();
+                        }
+                        size_t loaded_tools = 0;
+                        {
+                            const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
+                            custom_tools_.deserialize(tbuf);
+                            loaded_tools = custom_tools_.count();
+                        }
+                        if (mounted && write_mounted_file(TOOLS_FILE_PATH, TOOLS_TMP_PATH, tbuf)) {
+                            ESP_LOGI(TAG, "Migrated %u custom tools from NVS%s to /storage FAT",
+                                     static_cast<unsigned>(loaded_tools), tool_d ? " shadow" : "");
+                            clear_tool_d = (tool_d != 0);
+                        }
                     }
                 }
             }
-        }
 
-        if (mounted) {
-            uint32_t total_kb = 0;
-            uint32_t used_kb = 0;
-            query_mounted_storage_kb(total_kb, used_kb);
-            storage_total_kb_.store(total_kb);
-            storage_used_kb_.store(used_kb);
-            unmount_storage_rw(wl);
-        }
-        if (clear_mem_d || clear_tool_d) {
-            nvs_handle_t rw = 0;
-            if (nvs_open("mango", NVS_READWRITE, &rw) == ESP_OK) {
-                if (clear_mem_d) nvs_set_u8(rw, "mem_d", 0);
-                if (clear_tool_d) nvs_set_u8(rw, "tool_d", 0);
-                nvs_commit(rw);
-                nvs_close(rw);
+            if (mounted) {
+                uint32_t total_kb = 0;
+                uint32_t used_kb = 0;
+                query_mounted_storage_kb(total_kb, used_kb);
+                storage_total_kb_.store(total_kb);
+                storage_used_kb_.store(used_kb);
+                unmount_storage_rw(wl);
+            }
+            if (clear_mem_d || clear_tool_d) {
+                nvs_handle_t rw = 0;
+                if (nvs_open("mango", NVS_READWRITE, &rw) == ESP_OK) {
+                    if (clear_mem_d) nvs_set_u8(rw, "mem_d", 0);
+                    if (clear_tool_d) nvs_set_u8(rw, "tool_d", 0);
+                    nvs_commit(rw);
+                    nvs_close(rw);
+                }
             }
         }
-    }
-    nvs_close(handle);
+        nvs_close(handle);
+    });
 }
 
 void RealTimeAgent::save_coat_nvs(int coat)
 {
-    nvs_handle_t handle = 0;
-    if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
-        nvs_set_i32(handle, "coat", static_cast<int32_t>(coat));
-        nvs_commit(handle);
-        nvs_close(handle);
-    }
+    run_on_internal_stack("NvsIO", 4096, [coat]() {
+        nvs_handle_t handle = 0;
+        if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+            nvs_set_i32(handle, "coat", static_cast<int32_t>(coat));
+            nvs_commit(handle);
+            nvs_close(handle);
+        }
+    });
 }
 
 void RealTimeAgent::save_costume_nvs(int costume)
 {
-    nvs_handle_t handle = 0;
-    if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
-        nvs_set_i32(handle, "costume", static_cast<int32_t>(costume ? 1 : 0));
-        nvs_commit(handle);
-        nvs_close(handle);
-    }
+    run_on_internal_stack("NvsIO", 4096, [costume]() {
+        nvs_handle_t handle = 0;
+        if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+            nvs_set_i32(handle, "costume", static_cast<int32_t>(costume ? 1 : 0));
+            nvs_commit(handle);
+            nvs_close(handle);
+        }
+    });
 }
 
 void RealTimeAgent::save_costume_color_nvs(int color)
 {
     const int clamped = (color >= 0 && color < FACE_COSTUME_COLORS) ? color : 0;
-    nvs_handle_t handle = 0;
-    if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
-        nvs_set_i32(handle, "cost_col", static_cast<int32_t>(clamped));
-        nvs_commit(handle);
-        nvs_close(handle);
-    }
+    run_on_internal_stack("NvsIO", 4096, [clamped]() {
+        nvs_handle_t handle = 0;
+        if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+            nvs_set_i32(handle, "cost_col", static_cast<int32_t>(clamped));
+            nvs_commit(handle);
+            nvs_close(handle);
+        }
+    });
 }
 
 void RealTimeAgent::step_costume_color(int delta)
@@ -1665,72 +1719,74 @@ void RealTimeAgent::flush_dirty_storage(bool allow_nvs_fallback)
     if (!memories_dirty_.load() && !tools_dirty_.load()) {
         return;
     }
-    const std::lock_guard<std::mutex> io_lock(storage_io_mutex_);
-    const bool do_mem = memories_dirty_.exchange(false);
-    const bool do_tools = tools_dirty_.exchange(false);
-    if (!do_mem && !do_tools) {
-        return;
-    }
-    std::string mem_ser;
-    if (do_mem) {
-        const std::lock_guard<std::mutex> lock(memories_mutex_);
-        mem_ser = memories_.serialize();
-    }
-    std::string tools_ser;
-    if (do_tools) {
-        const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
-        tools_ser = custom_tools_.serialize();
-    }
+    run_on_internal_stack("FatFlush", 5120, [this, allow_nvs_fallback]() {
+        const std::lock_guard<std::mutex> io_lock(storage_io_mutex_);
+        const bool do_mem = memories_dirty_.exchange(false);
+        const bool do_tools = tools_dirty_.exchange(false);
+        if (!do_mem && !do_tools) {
+            return;
+        }
+        std::string mem_ser;
+        if (do_mem) {
+            const std::lock_guard<std::mutex> lock(memories_mutex_);
+            mem_ser = memories_.serialize();
+        }
+        std::string tools_ser;
+        if (do_tools) {
+            const std::lock_guard<std::mutex> lock(custom_tools_mutex_);
+            tools_ser = custom_tools_.serialize();
+        }
 
-    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
-    bool mem_ok = !do_mem;
-    bool tools_ok = !do_tools;
-    if (largest >= 16384) {
-        wl_handle_t wl = WL_INVALID_HANDLE;
-        if (mount_storage_rw(wl)) {
-            if (do_mem) {
-                mem_ok = write_mounted_file(MEM_FILE_PATH, MEM_TMP_PATH, mem_ser);
+        const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        bool mem_ok = !do_mem;
+        bool tools_ok = !do_tools;
+        if (largest >= 16384) {
+            wl_handle_t wl = WL_INVALID_HANDLE;
+            if (mount_storage_rw(wl)) {
+                if (do_mem) {
+                    mem_ok = write_mounted_file(MEM_FILE_PATH, MEM_TMP_PATH, mem_ser);
+                }
+                if (do_tools) {
+                    tools_ok = write_mounted_file(TOOLS_FILE_PATH, TOOLS_TMP_PATH, tools_ser);
+                }
+                uint32_t total_kb = 0;
+                uint32_t used_kb = 0;
+                query_mounted_storage_kb(total_kb, used_kb);
+                storage_total_kb_.store(total_kb);
+                storage_used_kb_.store(used_kb);
+                unmount_storage_rw(wl);
             }
-            if (do_tools) {
-                tools_ok = write_mounted_file(TOOLS_FILE_PATH, TOOLS_TMP_PATH, tools_ser);
-            }
-            uint32_t total_kb = 0;
-            uint32_t used_kb = 0;
-            query_mounted_storage_kb(total_kb, used_kb);
-            storage_total_kb_.store(total_kb);
-            storage_used_kb_.store(used_kb);
-            unmount_storage_rw(wl);
         }
-    }
-    if (!mem_ok) {
-        memories_dirty_.store(true);
-    }
-    if (!tools_ok) {
-        tools_dirty_.store(true);
-    }
-    const bool cleared_mem_fat = do_mem && mem_ok;
-    const bool cleared_tools_fat = do_tools && tools_ok;
-    const bool write_nvs_mem = !mem_ok && allow_nvs_fallback && mem_ser.size() <= 1020;
-    const bool write_nvs_tools = !tools_ok && allow_nvs_fallback && tools_ser.size() <= 1980;
-    if (cleared_mem_fat || cleared_tools_fat || write_nvs_mem || write_nvs_tools) {
-        nvs_handle_t handle = 0;
-        if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
-            if (cleared_mem_fat) {
-                nvs_set_u8(handle, "mem_d", 0);
-            } else if (write_nvs_mem) {
-                nvs_set_str(handle, "mem", mem_ser.c_str());
-                nvs_set_u8(handle, "mem_d", 1);
-            }
-            if (cleared_tools_fat) {
-                nvs_set_u8(handle, "tool_d", 0);
-            } else if (write_nvs_tools) {
-                nvs_set_str(handle, "utools", tools_ser.c_str());
-                nvs_set_u8(handle, "tool_d", 1);
-            }
-            nvs_commit(handle);
-            nvs_close(handle);
+        if (!mem_ok) {
+            memories_dirty_.store(true);
         }
-    }
+        if (!tools_ok) {
+            tools_dirty_.store(true);
+        }
+        const bool cleared_mem_fat = do_mem && mem_ok;
+        const bool cleared_tools_fat = do_tools && tools_ok;
+        const bool write_nvs_mem = !mem_ok && allow_nvs_fallback && mem_ser.size() <= 1020;
+        const bool write_nvs_tools = !tools_ok && allow_nvs_fallback && tools_ser.size() <= 1980;
+        if (cleared_mem_fat || cleared_tools_fat || write_nvs_mem || write_nvs_tools) {
+            nvs_handle_t handle = 0;
+            if (nvs_open("mango", NVS_READWRITE, &handle) == ESP_OK) {
+                if (cleared_mem_fat) {
+                    nvs_set_u8(handle, "mem_d", 0);
+                } else if (write_nvs_mem) {
+                    nvs_set_str(handle, "mem", mem_ser.c_str());
+                    nvs_set_u8(handle, "mem_d", 1);
+                }
+                if (cleared_tools_fat) {
+                    nvs_set_u8(handle, "tool_d", 0);
+                } else if (write_nvs_tools) {
+                    nvs_set_str(handle, "utools", tools_ser.c_str());
+                    nvs_set_u8(handle, "tool_d", 1);
+                }
+                nvs_commit(handle);
+                nvs_close(handle);
+            }
+        }
+    });
 }
 
 void RealTimeAgent::save_memories_nvs()
@@ -1771,6 +1827,89 @@ void RealTimeAgent::sync_timer_face(uint64_t now_ms)
         active = timers_.nearest_active_progress(now_ms, progress, rem_s);
     }
     FacePlayer::get_instance().set_timer(active ? progress : 0.0F, active && rem_s <= 10U);
+    if (active && rem_s >= 1U && rem_s <= 10U) {
+        if (last_countdown_badge_sec_.exchange(rem_s) != rem_s) {
+            FacePlayer::get_instance().show_badge(std::to_string(rem_s), 0xFF6B4A, 1.3F);
+        }
+    } else if (!active || rem_s > 10U) {
+        last_countdown_badge_sec_.store(0);
+    }
+}
+
+void RealTimeAgent::sync_clock_face()
+{
+    const time_t now = time(nullptr);
+    if (now < 1700000000) {
+        return;
+    }
+    std::string posix;
+    {
+        const std::lock_guard<std::mutex> lock(tz_mutex_);
+        posix = tz_posix_;
+    }
+    if (!posix.empty()) {
+        const char *cur = getenv("TZ");
+        if (!cur || posix != cur) {
+            setenv("TZ", posix.c_str(), 1);
+            tzset();
+        }
+    }
+    struct tm local_tm {};
+    localtime_r(&now, &local_tm);
+    FacePlayer::get_instance().set_clock(local_tm.tm_hour, local_tm.tm_min, true);
+}
+
+void RealTimeAgent::apply_demo_mode(bool enabled)
+{
+    using DeviceHelper = service::helper::Device;
+    const bool was_enabled = demo_mode_.exchange(enabled);
+    const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+    if (enabled) {
+        if (!was_enabled) {
+            if (DeviceHelper::is_available()) {
+                if (auto got = DeviceHelper::call_function_sync<double>(DeviceHelper::FunctionId::GetDisplayBacklightBrightness)) {
+                    pre_demo_brightness_ = static_cast<int>(got.value());
+                }
+            }
+            const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+            pre_demo_sleep_s_ = idle_sleep_seconds_;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+            idle_sleep_timer_.set_timeout_ms(0);
+            idle_sleep_timer_.disarm();
+        }
+        if (DeviceHelper::is_available()) {
+            DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetDisplayBacklightBrightness, 50);
+            DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetAudioPlayerVolume, 85);
+        }
+        if (!is_sleeping_.load()) {
+            saved_brightness_.store(50);
+        }
+        FacePlayer::get_instance().show_badge("STUDIO", 0x38D9FF, 2.8F);
+        if (!is_speaking_.load()) {
+            play_chime(sound_chime::tool_chime(voice_pitch_percent_.load()));
+        }
+    } else {
+        const int restore_bri = std::clamp(pre_demo_brightness_, 15, 100);
+        if (DeviceHelper::is_available()) {
+            DeviceHelper::call_function_async(DeviceHelper::FunctionId::SetDisplayBacklightBrightness, restore_bri);
+        }
+        if (!is_sleeping_.load()) {
+            saved_brightness_.store(restore_bri);
+        }
+        {
+            const std::lock_guard<std::mutex> lock(idle_sleep_mutex_);
+            idle_sleep_timer_.set_timeout_ms(static_cast<uint64_t>(pre_demo_sleep_s_) * 1000ULL);
+            if (!is_sleeping_.load() && pre_demo_sleep_s_ > 0) {
+                idle_sleep_timer_.arm(now_ms);
+            }
+        }
+        FacePlayer::get_instance().show_badge("NORMAL", 0x34D399, 2.0F);
+        if (!is_speaking_.load()) {
+            play_chime(sound_chime::confirm_chime(voice_pitch_percent_.load()));
+        }
+    }
 }
 
 std::string RealTimeAgent::format_current_time() const
@@ -2287,10 +2426,19 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
     } else if (strcmp(name, "roll_dice") == 0) {
         const char *spec = cjson_str_or_empty(args, "spec");
         device_tools::roll_random_spec(spec ? spec : "d6", esp_random(), out);
+        FacePlayer::get_instance().show_badge(device_tools::format_roll_badge(out), 0xFFD166, 3.5F);
         if (!is_speaking_.load()) {
-            play_chime(sound_chime::confirm_chime(voice_pitch_percent_.load()));
+            play_chime(sound_chime::dice_chime(voice_pitch_percent_.load()));
         }
         ESP_LOGI(TAG, "Tool roll_dice (%s): %s", spec && spec[0] ? spec : "d6", out.c_str());
+    } else if (strcmp(name, "set_demo_mode") == 0) {
+        const cJSON *en_item = cJSON_GetObjectItemCaseSensitive(args, "enabled");
+        const bool enabled = cJSON_IsTrue(en_item);
+        apply_demo_mode(enabled);
+        out = enabled
+            ? "Studio demo mode enabled: brightness set to 50%, volume 85%, auto-sleep paused."
+            : "Studio demo mode disabled: brightness and auto-sleep restored.";
+        ESP_LOGI(TAG, "Tool set_demo_mode: %s", enabled ? "on" : "off");
     } else if (strcmp(name, "stopwatch") == 0) {
         const char *act = cjson_str_or_empty(args, "action");
         const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
@@ -2537,9 +2685,15 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
                             save_barge_in_mode_nvs(bm);
                             summary += std::string("barge_in=") + device_tools::barge_in_mode_name(bm);
                         }
+                    } else if (k == "studio") {
+                        const bool on = (v == "on" || v == "1" || v == "true" || v == "yes");
+                        apply_demo_mode(on);
+                        summary += std::string("studio=") + (on ? "on" : "off");
                     } else if (k == "roll") {
                         std::string rmsg;
                         if (device_tools::roll_random_spec(v, esp_random(), rmsg)) {
+                            FacePlayer::get_instance().show_badge(device_tools::format_roll_badge(rmsg), 0xFFD166, 3.5F);
+                            play_chime(sound_chime::dice_chime(voice_pitch_percent_.load()));
                             summary += rmsg;
                         }
                     } else if (k == "sleep") {
@@ -2669,6 +2823,7 @@ std::string RealTimeAgent::execute_tool_call(const char *name, const char *args_
               ", costume_color=" + device_tools::costume_color_name(FacePlayer::get_instance().costume_color()) +
               ", ambient=" + device_tools::ambient_mode_name(FacePlayer::get_instance().ambient_mode()) +
               ", barge_in=" + bi_str +
+              (demo_mode_.load() ? std::string(", studio=on") : std::string()) +
               ", pitch=" + std::to_string(voice_pitch_percent_.load()) + "%" +
               ", memories=" + std::to_string(mem_count) + "/" + std::to_string(mem_cap) +
               ", custom_tools=" + std::to_string(tool_count) + "/" + std::to_string(device_tools::CustomToolStore::MAX_TOOLS) +
@@ -2978,6 +3133,11 @@ void RealTimeAgent::send_task(void *arg)
     std::string phrase;
     while (true) {
         const uint32_t wait = self->connect_when_ready();
+        const uint64_t loop_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
+        if (loop_ms >= self->last_clock_sync_ms_ + 10000ULL) {
+            self->last_clock_sync_ms_ = loop_ms;
+            self->sync_clock_face();
+        }
         if (self->is_sleeping_.load()) {
             size_t wake_size = 0;
             if (self->wake_ring_) {

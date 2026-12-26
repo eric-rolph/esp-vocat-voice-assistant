@@ -101,6 +101,8 @@ private:
     void flush_dirty_storage(bool allow_nvs_fallback);
     void play_chime(const std::vector<uint8_t> &pcm);
     void sync_timer_face(uint64_t now_ms);
+    void sync_clock_face();
+    void apply_demo_mode(bool enabled);
     std::string format_current_time() const;
     void free_psram_buffers();
 
@@ -208,6 +210,11 @@ private:
     std::atomic<uint32_t> bi_commits_{0};
     std::atomic<uint32_t> bi_false_probes_{0};
     uint64_t last_storage_flush_ms_ = 0;
+    uint64_t last_clock_sync_ms_ = 0;
+    std::atomic<uint32_t> last_countdown_badge_sec_{0};
+    std::atomic<bool> demo_mode_{false};
+    int pre_demo_brightness_ = 80;
+    uint32_t pre_demo_sleep_s_ = 90;
     device_tools::Stopwatch stopwatch_;
     std::mutex stopwatch_mutex_;
     int mic_gain_retries_ = 0;

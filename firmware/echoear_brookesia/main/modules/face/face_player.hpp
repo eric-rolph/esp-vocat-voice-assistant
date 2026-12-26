@@ -68,6 +68,8 @@ public:
     void flash_toast(uint32_t rgb, float progress = 1.0F, float duration_sec = 0.95F, bool rainbow = false);
     bool set_ambient_mode(int mode);
     int ambient_mode() const { return ambient_mode_.load(); }
+    void show_badge(std::string_view text, uint32_t accent_rgb, float duration_sec = 3.2F);
+    void set_clock(int hour24, int minute, bool show);
 
 private:
     FacePlayer() = default;
@@ -88,6 +90,9 @@ private:
     std::atomic<bool> timer_urgent_{false};
     std::atomic<bool> connecting_{false};
     std::atomic<int> ambient_mode_{0};
+    std::atomic<int> clock_hour_{-1};
+    std::atomic<int> clock_minute_{0};
+    std::atomic<bool> clock_show_{false};
 
     std::mutex mutex_;  // for everything below up to the blank line
     FaceMind mind_;
@@ -102,6 +107,10 @@ private:
     float toast_progress_ = 1.0F;
     float toast_duration_ = 0.95F;
     bool toast_rainbow_ = false;
+    bool badge_dirty_ = false;
+    char badge_text_[10]{};
+    uint32_t badge_rgb_ = 0xFFD166;
+    float badge_duration_ = 3.2F;
     float pet_ = 0;
     bool poked_ = false;
     bool is_touched_ = false;

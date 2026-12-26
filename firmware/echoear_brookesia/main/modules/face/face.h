@@ -53,6 +53,8 @@ void face_status(int connecting);  // 1 shows rotating cyan connecting radar arc
 void face_toast(uint32_t rgb, float progress, float duration_sec, int rainbow);
 void face_ambient(int mode);  // 0=normal, 1=breathing, 2=nightlight
 int face_get_ambient(void);
+void face_badge(const char *text, uint32_t accent_rgb, float duration_sec);
+void face_clock(int hour24, int minute, int show);
 
 void face_step(float seconds);  // move on
 void face_prepare(void);        // work out the shapes of this moment
