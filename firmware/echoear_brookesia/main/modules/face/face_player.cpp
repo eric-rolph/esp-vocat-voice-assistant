@@ -150,6 +150,19 @@ bool FacePlayer::set_coat(int coat)
     return true;
 }
 
+bool FacePlayer::set_costume(int costume)
+{
+    const int clamped = costume ? 1 : 0;
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        costume_ = clamped;
+        costume_dirty_ = true;
+        mind_.touch(now_ms());
+    }
+    costume_value_.store(clamped);
+    return true;
+}
+
 void FacePlayer::person_talks(bool talks)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -336,6 +349,7 @@ void FacePlayer::draw_task(void *arg)
         bool poked = false;
         bool is_talking = false;
         int coat_to_apply = -1;
+        int costume_to_apply = -1;
         {
             const std::lock_guard<std::mutex> lock(self->mutex_);
             look = self->mind_.look(now);
@@ -346,6 +360,10 @@ void FacePlayer::draw_task(void *arg)
                 coat_to_apply = self->coat_;
                 self->coat_dirty_ = false;
             }
+            if (self->costume_dirty_) {
+                costume_to_apply = self->costume_;
+                self->costume_dirty_ = false;
+            }
             if (self->is_touched_ || std::fabs(self->lean_) < 0.15F) {
                 face_look(self->touch_x_ / 180.0F - 1.0F, self->touch_y_ / 180.0F - 1.0F, self->is_touched_);
             } else {
@@ -354,6 +372,9 @@ void FacePlayer::draw_task(void *arg)
         }
         if (coat_to_apply >= 0) {
             face_coat(coat_to_apply);
+        }
+        if (costume_to_apply >= 0) {
+            face_costume(costume_to_apply);
         }
         face_expression(look.expression);
         face_talk(look.talk, look.shape);

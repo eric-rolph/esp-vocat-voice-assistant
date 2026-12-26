@@ -92,9 +92,11 @@ bool Display::start(const Config &config)
     if (touch_iface_) {
         // Start gesture detection
         BROOKESIA_CHECK_FALSE_RETURN(start_gesture(config.gesture_thread_config), false, "Failed to start gesture");
-        // The face reacts to touches that start on it. Swipes from the edge still open the settings.
+        // The face reacts to touches outside top/bottom edges. Top-edge swipe down opens settings;
+        // bottom-edge swipe up cycles the hero costume.
         auto is_face_touched = [](const GestureInfo & info) {
-            return (info.start_area == static_cast<uint8_t>(GestureArea::Center)) &&
+            const uint8_t top_or_bottom = to_area_mask(GestureArea::TopEdge) | to_area_mask(GestureArea::BottomEdge);
+            return ((info.start_area & top_or_bottom) == 0) &&
                    FacePlayer::get_instance().is_visible();
         };
         connect_gesture_press_signal([is_face_touched](const GestureInfo & info) {
@@ -120,6 +122,11 @@ bool Display::start(const Config &config)
             if (info.direction != GestureDirection::None) {
                 auto action = get_ui_action_from_gesture(info);
                 if (action == DisplayAction::Max) {
+                    return;
+                }
+                if (FacePlayer::get_instance().is_visible() && action == DisplayAction::EdgeScrollUp) {
+                    esp_brookesia::agent::RealTimeAgent::get_instance().cycle_costume();
+                    is_ui_state_action_triggered_ = true;
                     return;
                 }
 
@@ -597,7 +604,7 @@ Display::GestureData Display::build_default_gesture_data(uint32_t h_res, uint32_
     data.threshold.direction_vertical = std::max(24, static_cast<int>(v_res / 6));
     data.threshold.direction_angle = 45;
     data.threshold.horizontal_edge = std::max(12, static_cast<int>(h_res / 10));
-    data.threshold.vertical_edge = std::max(12, static_cast<int>(v_res / 10));
+    data.threshold.vertical_edge = std::max(16, static_cast<int>(v_res / 7));
     data.threshold.duration_short_ms = 220;
     data.threshold.speed_slow_px_per_ms = 0.6F;
     return data;
@@ -635,10 +642,6 @@ bool Display::start_ui_state_machine()
     BROOKESIA_CHECK_FALSE_RETURN(add_emote_ret, false, "Failed to add state");
 
     // Add transitions between states
-    auto action_scroll_left = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::ScrollLeft);
-    auto action_scroll_right = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::ScrollRight);
-    auto action_scroll_up = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::ScrollUp);
-    auto action_scroll_down = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::ScrollDown);
     auto action_edge_scroll_left = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::EdgeScrollLeft);
     auto action_edge_scroll_right = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::EdgeScrollRight);
     auto action_edge_scroll_up = BROOKESIA_DESCRIBE_TO_STR(DisplayAction::EdgeScrollUp);
@@ -664,42 +667,7 @@ bool Display::start_ui_state_machine()
             screen_settings->get_name(), action_edge_scroll_down, screen_emote->get_name()
         ), false, "Failed to add transition"
     );
-    // screen emote -> screen settings
-    BROOKESIA_CHECK_FALSE_RETURN(
-        ui_state_machine_->add_transition(
-            screen_emote->get_name(), action_scroll_left, screen_settings->get_name()
-        ), false, "Failed to add transition"
-    );
-    BROOKESIA_CHECK_FALSE_RETURN(
-        ui_state_machine_->add_transition(
-            screen_emote->get_name(), action_scroll_right, screen_settings->get_name()
-        ), false, "Failed to add transition"
-    );
-    BROOKESIA_CHECK_FALSE_RETURN(
-        ui_state_machine_->add_transition(
-            screen_emote->get_name(), action_scroll_up, screen_settings->get_name()
-        ), false, "Failed to add transition"
-    );
-    BROOKESIA_CHECK_FALSE_RETURN(
-        ui_state_machine_->add_transition(
-            screen_emote->get_name(), action_scroll_down, screen_settings->get_name()
-        ), false, "Failed to add transition"
-    );
-    BROOKESIA_CHECK_FALSE_RETURN(
-        ui_state_machine_->add_transition(
-            screen_emote->get_name(), action_edge_scroll_left, screen_settings->get_name()
-        ), false, "Failed to add transition"
-    );
-    BROOKESIA_CHECK_FALSE_RETURN(
-        ui_state_machine_->add_transition(
-            screen_emote->get_name(), action_edge_scroll_right, screen_settings->get_name()
-        ), false, "Failed to add transition"
-    );
-    BROOKESIA_CHECK_FALSE_RETURN(
-        ui_state_machine_->add_transition(
-            screen_emote->get_name(), action_edge_scroll_up, screen_settings->get_name()
-        ), false, "Failed to add transition"
-    );
+    // screen emote -> screen settings: ONLY swipe down from the top edge opens Settings.
     BROOKESIA_CHECK_FALSE_RETURN(
         ui_state_machine_->add_transition(
             screen_emote->get_name(), action_edge_scroll_down, screen_settings->get_name()

@@ -88,6 +88,12 @@ jobs:
             -I firmware/echoear_brookesia/main/modules \
             tests/test_face.cpp /tmp/face.o -o /tmp/test_face
           /tmp/test_face
+      - name: Compile & run EchoEar v2 tests (hybrid barge-in, louder DSP, hero costumes)
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I firmware/echoear_brookesia/main/modules \
+            tests/test_echoear_v2.cpp /tmp/face.o -o /tmp/test_echoear_v2
+          /tmp/test_echoear_v2
       - name: Validate Python scripts, emote JSON, TLS defaults & secret hygiene
         run: |
           python - <<'PY'

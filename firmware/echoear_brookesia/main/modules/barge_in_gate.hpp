@@ -21,8 +21,10 @@ public:
         float hpf_alpha = 0.97F;
         // How long after the last speaker audio we still treat residual echo as possible (DMA + room tail).
         uint64_t playback_tail_ms = 360;
-        // Initial AEC convergence window when playback starts from silence (150 ms buffer + ~120 ms DMA + AEC).
+        // Initial AEC convergence window when playback starts from silence.
         uint64_t playback_start_hold_ms = 700;
+        // Hard Stage-1 suppression window right after playback starts (0 keeps legacy behavior).
+        uint64_t hard_start_hold_ms = 0;
         // Extra threshold multiplier during playback_start_hold_ms.
         float start_hold_mult = 1.65F;
         // Minimum HPF RMS (on 16-bit 24 kHz post-VoiceInput audio) to consider barge-in during playback.
@@ -35,11 +37,32 @@ public:
         // Floor proportional to 600 ms peak-held speaker RMS (covers decoder + I2S DMA + room reverb delay).
         float speaker_echo_ratio = 0.24F;
         // Consecutive speech frames (60 ms each) required to confirm barge-in during playback.
-        int confirm_frames_vad = 2;     // 120 ms after AFE VAD already requires 128 ms (~250 ms total)
+        int confirm_frames_vad = 2;     // 120 ms after AFE VAD
         int confirm_frames_no_vad = 4;  // 240 ms when local AFE VAD explicitly reports silence
         // Stage 2: sustained post-duck frames (60 ms each) required before firing response.cancel.
-        int cancel_confirm_frames = 3;  // 180 ms after speaker is ducked -22 dB (echo vanishes, human speech persists)
-        float cancel_min_zcr = 0.030F;  // excludes low-frequency residual speaker thumps (~0.02)
+        int cancel_confirm_frames = 3;  // 180 ms default (live_v2 uses 2 = 120 ms)
+        float cancel_min_zcr = 0.030F;  // live_v2 lowers to 0.022F for warm/deep human voices
+        int post_duck_max_misses = 0;   // live_v2 uses 1-frame syllable dip grace
+        uint64_t post_duck_settle_ms = 0;  // live_v2 waits for I2S DMA to drain pre-duck audio before Stage-2 check
+        uint64_t post_unduck_hold_ms = 0;  // cooldown after a false-echo un-duck while speaker ramps back to unity
+        bool hold_audio_until_cancel = false;  // live_v2 keeps mic held in pre-roll until Stage 2 verifies speech
+
+        static Config live_v2() {
+            Config c;
+            c.playback_start_hold_ms = 750;
+            c.hard_start_hold_ms = 450;
+            c.start_hold_mult = 1.85F;
+            c.min_barge_in_rms = 550.0F;
+            c.speaker_echo_ratio = 0.28F;
+            c.cancel_confirm_frames = 2;
+            c.cancel_min_zcr = 0.022F;
+            c.post_duck_max_misses = 1;
+            c.post_duck_settle_ms = 260;
+            c.post_unduck_hold_ms = 500;
+            c.hold_audio_until_cancel = true;
+            c.max_pre_roll_frames = 12;
+            return c;
+        }
         // Extra RMS multiplier required to override a negative local AFE VAD.
         float no_vad_rms_mult = 1.25F;
         // Hangover to keep streaming after barge-in opens so speech pauses don't clip the user's turn.
@@ -84,10 +107,12 @@ public:
         was_speaking_ = false;
         last_speaking_ms_ = 0;
         playback_start_ms_ = 0;
+        unduck_hold_until_ms_ = 0;
         barge_in_open_ = false;
         last_barge_in_ms_ = 0;
         confirm_frames_ = 0;
         post_duck_frames_ = 0;
+        post_duck_misses_ = 0;
         cancel_fired_ = false;
         echo_floor_ = config_.initial_echo_floor;
         speaker_hist_.fill(0.0F);
@@ -99,9 +124,11 @@ public:
     void on_playback_stopped() {
         was_speaking_ = false;
         last_speaking_ms_ = 0;
+        unduck_hold_until_ms_ = 0;
         barge_in_open_ = false;
         confirm_frames_ = 0;
         post_duck_frames_ = 0;
+        post_duck_misses_ = 0;
         cancel_fired_ = false;
         speaker_hist_.fill(0.0F);
         speaker_hist_pos_ = 0;
@@ -194,9 +221,11 @@ public:
         if (is_speaking) {
             if (!was_speaking_) {
                 playback_start_ms_ = now_ms;
+                unduck_hold_until_ms_ = 0;
                 barge_in_open_ = false;
                 confirm_frames_ = 0;
                 post_duck_frames_ = 0;
+                post_duck_misses_ = 0;
                 cancel_fired_ = false;
                 clear_pre_roll();
             }
@@ -224,13 +253,21 @@ public:
             echo_floor_ * config_.echo_floor_mult,
             peak_speaker_rms * config_.speaker_echo_ratio
         });
-        if (now_ms < playback_start_ms_ + config_.playback_start_hold_ms) {
+        if (now_ms < playback_start_ms_ + config_.playback_start_hold_ms ||
+            now_ms < unduck_hold_until_ms_) {
             thresh *= config_.start_hold_mult;
         }
         stats.threshold = thresh;
 
+        const float post_duck_thresh = std::max({
+            config_.min_barge_in_rms * 0.55F,
+            echo_floor_ * 1.45F,
+            speaker_rms * config_.speaker_echo_ratio
+        });
+        const float active_thresh = barge_in_open_ ? post_duck_thresh : thresh;
+
         int active_subs = 0;
-        const float sub_thresh = thresh * 0.55F;
+        const float sub_thresh = active_thresh * 0.55F;
         for (int k = 0; k < 4; ++k) {
             if (sub_count[k] > 0) {
                 const float s_rms = std::sqrt(sub_energy[k] / static_cast<float>(sub_count[k]));
@@ -241,22 +278,67 @@ public:
         }
         stats.active_subframes = active_subs;
 
-        // If barge-in already opened, stream continuously with hangover and run Stage-2 cancel verification.
+        // If barge-in already opened, run Verify-Before-Send (when hold_audio_until_cancel is enabled)
+        // so zero residual echo ever reaches OpenAI's server VAD before Stage 2 confirms real speech.
         if (barge_in_open_) {
-            if (rms >= thresh * 0.5F || (afe_vad_known && afe_vad_speech)) {
+            if (config_.hold_audio_until_cancel && !cancel_fired_) {
+                push_pre_roll(cleaned_);
+                if (now_ms < barge_in_open_ms_ + config_.post_duck_settle_ms) {
+                    last_barge_in_ms_ = now_ms;
+                    out.assign(samples * 2, 0);
+                    stats.decision = Decision::Suppressed;
+                    return stats;
+                }
+                const bool vad_ok = !afe_vad_known || afe_vad_speech;
+                if (rms >= post_duck_thresh && vad_ok && zcr >= config_.cancel_min_zcr &&
+                    active_subs >= config_.min_active_subframes && hpf_ratio >= config_.min_hpf_energy_ratio) {
+                    post_duck_misses_ = 0;
+                    post_duck_frames_++;
+                    last_barge_in_ms_ = now_ms;
+                    if (post_duck_frames_ >= config_.cancel_confirm_frames) {
+                        cancel_fired_ = true;
+                        stats.should_cancel_response = true;
+                        flush_pre_roll(out);
+                        stats.decision = Decision::PassThrough;
+                        return stats;
+                    }
+                    out.assign(samples * 2, 0);
+                    stats.decision = Decision::Suppressed;
+                    return stats;
+                }
+                post_duck_misses_++;
+                if (post_duck_misses_ > config_.post_duck_max_misses) {
+                    post_duck_frames_ = 0;
+                }
+                if (post_duck_misses_ >= 3) {
+                    // False echo confirmed (silence once speaker ducked): un-duck cleanly with zero bytes leaked.
+                    barge_in_open_ = false;
+                    unduck_hold_until_ms_ = now_ms + config_.post_unduck_hold_ms;
+                    confirm_frames_ = 0;
+                    post_duck_frames_ = 0;
+                    post_duck_misses_ = 0;
+                    clear_pre_roll();
+                }
+                out.assign(samples * 2, 0);
+                stats.decision = Decision::Suppressed;
+                return stats;
+            }
+            if (rms >= post_duck_thresh || (afe_vad_known && afe_vad_speech)) {
                 last_barge_in_ms_ = now_ms;
             }
-            if (!cancel_fired_) {
+            if (!cancel_fired_ && now_ms >= barge_in_open_ms_ + config_.post_duck_settle_ms) {
                 const bool vad_ok = !afe_vad_known || afe_vad_speech;
-                if (rms >= thresh * 0.70F && vad_ok && zcr >= config_.cancel_min_zcr &&
+                if (rms >= post_duck_thresh && vad_ok && zcr >= config_.cancel_min_zcr &&
                     active_subs >= config_.min_active_subframes && hpf_ratio >= config_.min_hpf_energy_ratio) {
+                    post_duck_misses_ = 0;
                     post_duck_frames_++;
                     if (post_duck_frames_ >= config_.cancel_confirm_frames) {
                         cancel_fired_ = true;
                         stats.should_cancel_response = true;
                     }
-                } else {
+                } else if (++post_duck_misses_ > config_.post_duck_max_misses) {
                     post_duck_frames_ = 0;
+                    post_duck_misses_ = 0;
                 }
             }
             out.assign(cleaned_.begin(), cleaned_.end());
@@ -264,6 +346,7 @@ public:
                 barge_in_open_ = false;
                 confirm_frames_ = 0;
                 post_duck_frames_ = 0;
+                post_duck_misses_ = 0;
                 cancel_fired_ = false;
             }
             stats.decision = Decision::PassThrough;
@@ -275,6 +358,7 @@ public:
         const int need_frames = vad_agrees ? config_.confirm_frames_vad : config_.confirm_frames_no_vad;
 
         const bool is_candidate =
+            (now_ms >= playback_start_ms_ + config_.hard_start_hold_ms) &&
             (rms >= req_rms) &&
             (active_subs >= config_.min_active_subframes) &&
             (zcr >= config_.min_zcr && zcr <= config_.max_zcr) &&
@@ -286,10 +370,16 @@ public:
             push_pre_roll(cleaned_);
             if (confirm_frames_ >= need_frames) {
                 barge_in_open_ = true;
+                barge_in_open_ms_ = now_ms;
                 last_barge_in_ms_ = now_ms;
                 post_duck_frames_ = 0;
+                post_duck_misses_ = 0;
                 cancel_fired_ = false;
-                flush_pre_roll(out);
+                if (config_.hold_audio_until_cancel) {
+                    out.assign(samples * 2, 0);
+                } else {
+                    flush_pre_roll(out);
+                }
                 stats.decision = Decision::BargeInTriggered;
                 return stats;
             }
@@ -317,8 +407,7 @@ public:
         return stats;
     }
 
-    // Scales playback PCM (-5.2 dB) and softly limits peaks so the 3 W speaker and enclosure
-    // stay linear for hardware AEC even when board volume is set near maximum.
+    // Scales playback PCM (-5.2 dB default for legacy callers; live PlaySpeech uses limit_duck_and_rms at 0.55F).
     static void limit_playback_for_aec(
         uint8_t *pcm,
         size_t size,
@@ -349,8 +438,8 @@ public:
         }
     }
 
-    // Fused single-pass playback stage: AEC soft limiter + smooth barge-in ducking + subsampled speaker RMS.
-    // Replaces 3 separate passes over PSRAM PCM buffers in PlaySpeech.
+    // Fused single-pass playback stage: verified linear AEC soft limiter (scale=0.55F, knee=12000, ceiling=16000)
+    // keeps the 3 W speaker below the enclosure/ES7210 vibration cliff while Verify-Before-Send blocks any stray echo.
     static float limit_duck_and_rms(
         uint8_t *pcm,
         size_t size,
@@ -436,7 +525,7 @@ public:
     bool is_barge_in_open() const { return barge_in_open_; }
 
 private:
-    static constexpr size_t MAX_SLOTS = 8;
+    static constexpr size_t MAX_SLOTS = 14;
     static constexpr size_t SPEAKER_HIST_FRAMES = 10;  // 600 ms sliding peak covering playback FIFO + room tail
 
     void clear_pre_roll() {
@@ -482,10 +571,13 @@ private:
     bool was_speaking_ = false;
     uint64_t last_speaking_ms_ = 0;
     uint64_t playback_start_ms_ = 0;
+    uint64_t unduck_hold_until_ms_ = 0;
     bool barge_in_open_ = false;
+    uint64_t barge_in_open_ms_ = 0;
     uint64_t last_barge_in_ms_ = 0;
     int confirm_frames_ = 0;
     int post_duck_frames_ = 0;
+    int post_duck_misses_ = 0;
     bool cancel_fired_ = false;
     float echo_floor_ = 180.0F;
     std::array<float, SPEAKER_HIST_FRAMES> speaker_hist_{};
