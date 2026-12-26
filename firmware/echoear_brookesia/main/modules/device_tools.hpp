@@ -462,6 +462,42 @@ inline int parse_ambient_mode(std::string_view input)
     return -1;
 }
 
+inline const char *clock_mode_name(int mode)
+{
+    switch (mode) {
+    case 0: return "bedside";
+    case 1: return "always";
+    case 2: return "off";
+    default: return "unknown";
+    }
+}
+
+inline int parse_clock_mode(std::string_view input)
+{
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) {
+        input.remove_prefix(1);
+    }
+    while (!input.empty() && std::isspace(static_cast<unsigned char>(input.back()))) {
+        input.remove_suffix(1);
+    }
+    if (detail::iequals(input, "bedside") || detail::iequals(input, "sleep") ||
+        detail::iequals(input, "auto") || detail::iequals(input, "default") ||
+        detail::iequals(input, "night")) {
+        return 0;
+    }
+    if (detail::iequals(input, "always") || detail::iequals(input, "on") ||
+        detail::iequals(input, "show") || detail::iequals(input, "desk") ||
+        detail::iequals(input, "visible") || detail::iequals(input, "keep")) {
+        return 1;
+    }
+    if (detail::iequals(input, "off") || detail::iequals(input, "hide") ||
+        detail::iequals(input, "hidden") || detail::iequals(input, "none") ||
+        detail::iequals(input, "never")) {
+        return 2;
+    }
+    return -1;
+}
+
 inline bool parse_level_or_delta(std::string_view val, int current, int min_val, int max_val, int &out)
 {
     while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
